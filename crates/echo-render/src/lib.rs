@@ -4,8 +4,41 @@
 //! - 提供纯安全 Rust 的 [`FrameComposer`]，可在无 GPU 驱动或软件回退路径下完成视频帧转 RGBA8
 //!   与 `libass` [`RgbaBitmapSlice`] 透明叠加，并桥接至 Slint 图像控件。
 
-use aoidos_media::{PixelFormat, Pts, RgbaBitmapSlice, VideoFrame};
+use aoidos_media::{HwAccelBackend, PixelFormat, Pts, RgbaBitmapSlice, VideoFrame};
 use echo_core::AudioMasterClock;
+
+/// 生成一帧动态测试/演示视频帧（用于验证 `VideoFrame -> FrameComposer -> Slint Image` 全链路）。
+#[must_use]
+pub fn generate_demo_video_frame(width: u32, height: u32, pts_ms: i64) -> VideoFrame {
+    let w = width.clamp(2, 1920) as usize;
+    let h = height.clamp(2, 1080) as usize;
+    let mut rgba = vec![0_u8; w * h * 4];
+    let phase = ((pts_ms.max(0) / 16) % (w as i64).max(1)) as usize;
+
+    for y in 0..h {
+        let vy = ((y * 120) / h.max(1)) as u8;
+        for x in 0..w {
+            let shifted = (x + phase) % w;
+            let vx = ((shifted * 140) / w.max(1)) as u8;
+            let bar = if shifted.abs_diff(w / 2) < 6 { 45 } else { 0 };
+            let idx = (y * w + x) * 4;
+            rgba[idx] = 18_u8.saturating_add(vx / 3).saturating_add(bar);
+            rgba[idx + 1] = 24_u8.saturating_add(vy / 2).saturating_add(bar);
+            rgba[idx + 2] = 42_u8.saturating_add(vx / 2).saturating_add(vy / 3);
+            rgba[idx + 3] = 255;
+        }
+    }
+
+    VideoFrame {
+        pts: Pts::from_millis(pts_ms),
+        width: w as u32,
+        height: h as u32,
+        format: PixelFormat::Rgba8,
+        backend: HwAccelBackend::Software,
+        planes: vec![rgba],
+        strides: vec![w * 4],
+    }
+}
 
 /// NV12 转 RGBA8（BT.709 / BT.2020）WGSL 着色器源码。
 pub const NV12_TO_RGBA_WGSL: &str = include_str!("../shaders/nv12_to_rgba.wgsl");

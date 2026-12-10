@@ -96,6 +96,7 @@ impl PlayerController {
     }
 
     pub fn open_video(&mut self, path: PathBuf) {
+        let srt_candidate = path.with_extension("srt");
         let idx = self.playlist.len();
         self.playlist.push(path);
         self.current_index = Some(idx);
@@ -103,6 +104,90 @@ impl PlayerController {
         self.subtitles.set_min_generation(gen_id);
         self.audio.reset_for_seek(0);
         self.clock.play();
+
+        // 若同目录存在同名外挂 .srt，自动解析载入字幕索引
+        if let Ok(srt_text) = std::fs::read_to_string(&srt_candidate)
+            && let Ok(parsed) = echo_models::parse_srt(&srt_text)
+        {
+            for mut seg in parsed {
+                seg.generation = gen_id;
+                self.subtitles.insert(seg);
+            }
+        }
+    }
+
+    /// 载入内置演示双语字幕时间轴（未打开外部字幕时用于预览实时字幕切换与播控联动）。
+    pub fn load_demo_subtitles(&mut self) {
+        let gen_id = self.clock.generation();
+        let demos = [
+            (
+                0,
+                4_000,
+                "Welcome to Aoidos Echo — Offline AI Subtitle Player",
+                "欢迎使用 Aoidos Echo 离线 AI 字幕播放器",
+            ),
+            (
+                4_000,
+                9_000,
+                "Dual Sidecar architecture isolates Whisper ASR and TranslateGemma / Hy-MT2.",
+                "双独立 Sidecar 架构隔离 Whisper 语音识别与 TranslateGemma / Hy-MT2 离线翻译。",
+            ),
+            (
+                9_000,
+                15_000,
+                "Audio master clock keeps video, ASS effects, and bilingual captions in sync.",
+                "音频主时钟驱动视频帧、ASS 特效与双语字幕精准同步。",
+            ),
+        ];
+        for (start_ms, end_ms, src, dst) in demos {
+            self.subtitles.insert(SubtitleSegment {
+                start_ms,
+                end_ms,
+                source_text: src.to_owned(),
+                translated_text: Some(dst.to_owned()),
+                generation: gen_id,
+            });
+        }
+    }
+
+    #[must_use]
+    pub const fn pts_ms(&self) -> i64 {
+        self.clock.pts_ms()
+    }
+
+    #[must_use]
+    pub const fn playback_rate(&self) -> f32 {
+        self.clock.playback_rate()
+    }
+
+    pub fn set_playback_rate(&mut self, rate: f32) {
+        self.clock.set_playback_rate(rate);
+    }
+
+    #[must_use]
+    pub const fn is_muted(&self) -> bool {
+        self.audio.is_muted()
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.audio.set_muted(muted);
+    }
+
+    /// 按桌面定时帧间隔推进播放主时钟，并合成当前时刻的视频+字幕 RGBA8 帧。
+    pub fn step_demo_frame(
+        &mut self,
+        delta_ms: i64,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<ComposedRgbaFrame>, String> {
+        if self.clock.state() == PlaybackState::Playing {
+            let scaled =
+                ((delta_ms.max(0) as f64) * f64::from(self.clock.playback_rate())).round() as i64;
+            let next_pts = self.clock.pts_ms().saturating_add(scaled);
+            self.clock.advance_to(next_pts);
+        }
+        let frame = echo_render::generate_demo_video_frame(width, height, self.clock.pts_ms());
+        self.try_present_video_frame(&frame, &[])
     }
 
     #[must_use]

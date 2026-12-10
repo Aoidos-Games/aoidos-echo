@@ -1,11 +1,10 @@
 //! `aoidos-echo` 工作区开发调度入口（复用 `aoidos-xtask` 核心，并扩展 `fetch-sdk`）。
 
+mod fetch_sdk;
+
 use std::env;
-use std::fs;
 use std::process::ExitCode;
 
-use aoidos_media::{SdkLock, SdkRuntimeLayout, SdkTarget};
-use aoidos_platform::host::HostOs;
 use aoidos_xtask::diagnostics::{self, MiriSpec};
 use aoidos_xtask::layering::{self, LayerSpec, LayeringPolicy};
 use aoidos_xtask::paths::Project;
@@ -69,6 +68,7 @@ const LAYERING_POLICY: LayeringPolicy = LayeringPolicy {
                 "echo-media",
                 "echo-audio",
                 "echo-render",
+                "echo-models",
                 "echo-cli",
             ],
             zero_required_dependencies: false,
@@ -147,7 +147,7 @@ fn dispatch() -> Result {
             command::run(project.cargo().args(["test", "--workspace"]))?;
             hooks::check_build(&project, XTASK_PACKAGE, HOOK_BINARY, false)
         }
-        Some("fetch-sdk") => fetch_sdk(&project, &args[1..]),
+        Some("fetch-sdk") => fetch_sdk::run(&project, &args[1..]),
         Some("ub-check") => {
             reject_extra_args("ub-check", &args[1..])?;
             diagnostics::miri(&project, &MIRI_SPEC)
@@ -179,54 +179,6 @@ fn dispatch() -> Result {
         },
         _ => Err(usage().into()),
     }
-}
-
-fn fetch_sdk(project: &Project, args: &[String]) -> Result {
-    let mut target_override: Option<&str> = None;
-    let mut idx = 0;
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "--target" => {
-                let value = args
-                    .get(idx + 1)
-                    .ok_or("--target 需要指定目标平台（win-x64 / linux-x64 / macos-arm64）")?;
-                target_override = Some(value.as_str());
-                idx += 2;
-            }
-            other => return Err(format!("未知 fetch-sdk 参数：{other}").into()),
-        }
-    }
-
-    let lock_path = project.root().join("sdk-lock.toml");
-    let lock_text = fs::read_to_string(&lock_path)
-        .map_err(|err| format!("读取 {} 失败：{err}", lock_path.display()))?;
-    let lock = SdkLock::parse(&lock_text)?;
-
-    let target = match target_override {
-        Some(raw) => SdkTarget::parse(raw)?,
-        None => SdkTarget::current().ok_or("当前宿主平台不在 aoidos-sdk 支持矩阵内")?,
-    };
-    let artifact = lock
-        .media_for(target)
-        .ok_or_else(|| format!("sdk-lock.toml 未声明目标 {} 的 media 产物", target.as_str()))?;
-
-    let target_os = match target {
-        SdkTarget::WinX64 => HostOs::Windows,
-        SdkTarget::LinuxX64 => HostOs::Linux,
-        SdkTarget::MacOsArm64 => HostOs::Macos,
-    };
-    let sdk_dir = project.root().join(".toolchain").join("sdk");
-    let layout = SdkRuntimeLayout::new(&sdk_dir, target_os);
-    println!(
-        "[xtask] sdk-lock.toml 校验通过：sdk_version={} abi_major={} target={} archive={} sha256={} dest={}",
-        lock.sdk_version,
-        lock.abi_major,
-        target.as_str(),
-        artifact.filename,
-        artifact.sha256,
-        layout.sdk_root().display()
-    );
-    Ok(())
 }
 
 fn usage() -> &'static str {
