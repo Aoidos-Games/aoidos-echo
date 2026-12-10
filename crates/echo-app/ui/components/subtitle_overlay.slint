@@ -1,0 +1,52 @@
+// 悬浮双语字幕叠层：译文主行在上、原文副行在下，附带轻量暗色半透明背板。
+
+import { EchoTheme } from "../tokens.slint";
+
+export component EchoSubtitleOverlay inherits Rectangle {
+    in property <string> primary-subtitle: "";
+    in property <string> secondary-subtitle: "";
+    in property <bool> controls-visible: true;
+
+    background: transparent;
+
+    if root.primary-subtitle != "" || root.secondary-subtitle != "" : VerticalLayout {
+        alignment: end;
+        padding-bottom: root.controls-visible ? 84px : 28px;
+        padding-left: 48px;
+        padding-right: 48px;
+
+        HorizontalLayout {
+            alignment: center;
+
+            Rectangle {
+                border-radius: EchoTheme.radius-lg;
+                background: EchoTheme.surface-subtitle;
+
+                VerticalLayout {
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    spacing: 4px;
+
+                    if root.primary-subtitle != "" : Text {
+                        text: root.primary-subtitle;
+                        color: EchoTheme.text-primary;
+                        font-size: 22px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    if root.secondary-subtitle != "" : Text {
+                        text: root.secondary-subtitle;
+                        color: EchoTheme.text-secondary;
+                        font-size: 15px;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}
