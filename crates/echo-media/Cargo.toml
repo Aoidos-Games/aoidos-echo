@@ -1,0 +1,16 @@
+[package]
+name = "echo-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "aoidos-echo 媒体适配层：消费 aoidos-kit::aoidos-media 安全抽象，本仓零裸 FFI"
+
+[dependencies]
+aoidos-media.workspace = true
+aoidos-platform.workspace = true
+echo-core = { path = "../echo-core" }
+
+[lints]
+workspace = true

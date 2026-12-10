@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  format-and-lint:
+    name: Format, layering, clippy and audit (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - name: Check Rust formatting
+        run: cargo format --check
+
+      - name: Check workspace layering and Clippy
+        run: cargo lint --check
+
+      - name: Verify native Git hooks build
+        run: cargo hooks check
+
+      - name: Verify sdk-lock.toml via fetch-sdk
+        run: |
+          cargo xtask fetch-sdk --target linux-x64
+          cargo xtask fetch-sdk --target macos-arm64
+          cargo xtask fetch-sdk --target win-x64
+
+      - name: Check RustSec advisories, licenses and dependency policy
+        run: cargo dependency-audit
+
+  test:
+    name: Workspace tests (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, windows-2025, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Run workspace unit and doc tests
+        shell: bash
+        run: |
+          cargo test --workspace
+          cargo run --quiet -p echo-cli-bin -- --version
+
+  miri:
+    name: Miri UB check (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Run Miri on pure Rust workspace crates
+        run: cargo ub-check

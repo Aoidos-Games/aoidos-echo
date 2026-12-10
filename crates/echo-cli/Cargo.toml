@@ -1,0 +1,16 @@
+[package]
+name = "echo-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "aoidos-echo 共享无头批处理 CLI 引擎（零 GUI / Slint / wgpu 依赖）"
+
+[dependencies]
+echo-core = { path = "../echo-core" }
+echo-ipc = { path = "../echo-ipc" }
+echo-media = { path = "../echo-media" }
+
+[lints]
+workspace = true

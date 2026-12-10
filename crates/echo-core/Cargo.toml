@@ -1,0 +1,13 @@
+[package]
+name = "echo-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "aoidos-echo 领域核心：播放状态机、音频主时钟、字幕时间区间索引与 .srt 无覆盖落盘"
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,5 @@
+pre-commit
+pre-commit.exe
+pre-push
+pre-push.exe
+.hook.staging.*

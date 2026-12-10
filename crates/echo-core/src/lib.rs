@@ -1,0 +1,297 @@
+//! `echo-core`：播放状态机、音频主同步时钟、混合字幕 `BTreeMap` 区间索引与 `.srt` 安全导出。
+//!
+//! 本 crate 属于 L1 领域核心，仅依赖 `aoidos-platform`，禁止引入媒体、GPU、音频设备或 GUI 依赖。
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+/// 播放器运行状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackState {
+    Stopped,
+    Playing,
+    Paused,
+}
+
+/// 音画同步主时钟与会话代际号（Seek 或切换音轨时递增，用于丢弃旧代际迟到字幕）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioMasterClock {
+    state: PlaybackState,
+    pts_ms: i64,
+    playback_rate: f32,
+    generation: u64,
+}
+
+impl Default for AudioMasterClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioMasterClock {
+    /// 创建初始停止状态的主时钟（默认 1.0x 倍速）。
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: PlaybackState::Stopped,
+            pts_ms: 0,
+            playback_rate: 1.0,
+            generation: 1,
+        }
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> PlaybackState {
+        self.state
+    }
+
+    #[must_use]
+    pub const fn pts_ms(&self) -> i64 {
+        self.pts_ms
+    }
+
+    #[must_use]
+    pub const fn playback_rate(&self) -> f32 {
+        self.playback_rate
+    }
+
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn play(&mut self) {
+        self.state = PlaybackState::Playing;
+    }
+
+    pub fn pause(&mut self) {
+        if self.state == PlaybackState::Playing {
+            self.state = PlaybackState::Paused;
+        }
+    }
+
+    /// 设置倍速并钳位到 `[0.25, 4.0]`。
+    pub fn set_playback_rate(&mut self, rate: f32) {
+        if rate.is_finite() {
+            self.playback_rate = rate.clamp(0.25, 4.0);
+        }
+    }
+
+    /// 响应音频回调推进当前展示时间戳。
+    pub fn advance_to(&mut self, pts_ms: i64) {
+        self.pts_ms = pts_ms.max(0);
+    }
+
+    /// Seek 至目标位置并递增会话代际号，返回新代际号供主进程丢弃旧预读任务结果。
+    pub fn seek(&mut self, target_ms: i64) -> u64 {
+        self.pts_ms = target_ms.max(0);
+        self.generation = self.generation.saturating_add(1);
+        self.generation
+    }
+}
+
+/// 单条双语字幕片段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleSegment {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub source_text: String,
+    pub translated_text: Option<String>,
+    pub generation: u64,
+}
+
+/// 基于 `BTreeMap` 的字幕时间区间索引，支持按当前 PTS 快速检索与 `.srt` 导出。
+#[derive(Debug, Default)]
+pub struct SubtitleIndex {
+    by_start: BTreeMap<i64, Vec<SubtitleSegment>>,
+    min_generation: u64,
+}
+
+impl SubtitleIndex {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            by_start: BTreeMap::new(),
+            min_generation: 0,
+        }
+    }
+
+    /// 记录当前有效会话代际号；低于该代际号的迟到字幕将被自动忽略。
+    pub fn set_min_generation(&mut self, generation: u64) {
+        self.min_generation = generation;
+    }
+
+    /// 插入一条字幕片段；若时间区间非法或属于过时代际则返回 `false`。
+    pub fn insert(&mut self, segment: SubtitleSegment) -> bool {
+        if segment.end_ms <= segment.start_ms || segment.generation < self.min_generation {
+            return false;
+        }
+        self.by_start
+            .entry(segment.start_ms)
+            .or_default()
+            .push(segment);
+        true
+    }
+
+    /// 查询在 `pts_ms` 时刻应当显示的所有字幕片段。
+    #[must_use]
+    pub fn active_at(&self, pts_ms: i64) -> Vec<&SubtitleSegment> {
+        self.by_start
+            .range(..=pts_ms)
+            .flat_map(|(_, items)| items.iter())
+            .filter(|seg| seg.start_ms <= pts_ms && pts_ms < seg.end_ms)
+            .collect()
+    }
+
+    /// 导出标准 `.srt` 文本（`bilingual = true` 时输出双语：译文在上、原文在下）。
+    #[must_use]
+    pub fn export_srt(&self, bilingual: bool) -> String {
+        let mut out = String::new();
+        let mut seq = 1_usize;
+        for segments in self.by_start.values() {
+            for seg in segments {
+                let _ = writeln!(out, "{seq}");
+                let _ = writeln!(
+                    out,
+                    "{} --> {}",
+                    format_srt_ms(seg.start_ms),
+                    format_srt_ms(seg.end_ms)
+                );
+                match (&seg.translated_text, bilingual) {
+                    (Some(trans), true) if !trans.is_empty() => {
+                        let _ = writeln!(out, "{trans}");
+                        let _ = writeln!(out, "{}", seg.source_text);
+                    }
+                    (Some(trans), false) if !trans.is_empty() => {
+                        let _ = writeln!(out, "{trans}");
+                    }
+                    _ => {
+                        let _ = writeln!(out, "{}", seg.source_text);
+                    }
+                }
+                out.push('\n');
+                seq += 1;
+            }
+        }
+        out
+    }
+}
+
+/// 格式化毫秒时间戳为标准 `.srt` 时间码（`HH:MM:SS,mmm`）。
+#[must_use]
+pub fn format_srt_ms(ms: i64) -> String {
+    let clamped = ms.max(0);
+    let millis = clamped % 1_000;
+    let total_secs = clamped / 1_000;
+    let secs = total_secs % 60;
+    let total_mins = total_secs / 60;
+    let mins = total_mins % 60;
+    let hours = total_mins / 60;
+    format!("{hours:02}:{mins:02}:{secs:02},{millis:03}")
+}
+
+/// 按“绝不覆盖已有同名 `.srt`”规则解析自动落盘路径：
+/// 优先 `<stem>.srt`，若已存在则依次回退 `<stem>.aoidos.srt`、`<stem>.aoidos.2.srt`...
+#[must_use]
+pub fn resolve_non_overwriting_srt_path(
+    video_path: &Path,
+    mut exists: impl FnMut(&Path) -> bool,
+) -> PathBuf {
+    let primary = video_path.with_extension("srt");
+    if !exists(&primary) {
+        return primary;
+    }
+
+    let parent = video_path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("subtitle");
+
+    let first_alt = parent.join(format!("{stem}.aoidos.srt"));
+    if !exists(&first_alt) {
+        return first_alt;
+    }
+
+    let mut suffix = 2_u32;
+    loop {
+        let candidate = parent.join(format!("{stem}.aoidos.{suffix}.srt"));
+        if !exists(&candidate) {
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn master_clock_increments_generation_on_seek_and_clamps_rate() {
+        let mut clock = AudioMasterClock::new();
+        assert_eq!(clock.state(), PlaybackState::Stopped);
+        assert_eq!(clock.generation(), 1);
+
+        clock.play();
+        assert_eq!(clock.state(), PlaybackState::Playing);
+        clock.set_playback_rate(10.0);
+        assert!((clock.playback_rate() - 4.0).abs() < f32::EPSILON);
+        clock.set_playback_rate(0.1);
+        assert!((clock.playback_rate() - 0.25).abs() < f32::EPSILON);
+
+        let next_gen = clock.seek(12_500);
+        assert_eq!(next_gen, 2);
+        assert_eq!(clock.pts_ms(), 12_500);
+
+        clock.pause();
+        assert_eq!(clock.state(), PlaybackState::Paused);
+    }
+
+    #[test]
+    fn subtitle_index_filters_stale_generations_and_exports_bilingual_srt() {
+        let mut index = SubtitleIndex::new();
+        index.set_min_generation(2);
+
+        // 旧代际字幕应被丢弃
+        assert!(!index.insert(SubtitleSegment {
+            start_ms: 0,
+            end_ms: 1_000,
+            source_text: "stale".into(),
+            translated_text: None,
+            generation: 1,
+        }));
+
+        assert!(index.insert(SubtitleSegment {
+            start_ms: 1_000,
+            end_ms: 3_500,
+            source_text: "Hello world".into(),
+            translated_text: Some("你好世界".into()),
+            generation: 2,
+        }));
+
+        assert!(index.active_at(999).is_empty());
+        assert_eq!(index.active_at(1_000).len(), 1);
+        assert!(index.active_at(3_500).is_empty());
+
+        let srt = index.export_srt(true);
+        assert!(srt.contains("00:00:01,000 --> 00:00:03,500\n你好世界\nHello world\n"));
+    }
+
+    #[test]
+    fn non_overwriting_srt_path_uses_aoidos_suffix_on_conflict() {
+        let video = Path::new("/videos/episode01.mkv");
+        let existing: HashSet<PathBuf> = [
+            PathBuf::from("/videos/episode01.srt"),
+            PathBuf::from("/videos/episode01.aoidos.srt"),
+        ]
+        .into_iter()
+        .collect();
+
+        let resolved = resolve_non_overwriting_srt_path(video, |p| existing.contains(p));
+        assert_eq!(resolved, PathBuf::from("/videos/episode01.aoidos.2.srt"));
+    }
+}

@@ -1,0 +1,15 @@
+# aoidos-sdk 预编译产物锁定清单（由 cargo xtask fetch-sdk 校验并消费）
+sdk_version = "0.1.0"
+abi_major = 1
+
+[media.linux-x64]
+filename = "aoidos-sdk-media-linux-x64.tar.gz"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[media.macos-arm64]
+filename = "aoidos-sdk-media-macos-arm64.tar.gz"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[media.win-x64]
+filename = "aoidos-sdk-media-win-x64.zip"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"

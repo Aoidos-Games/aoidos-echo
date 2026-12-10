@@ -1,0 +1,141 @@
+//! `echo-cli`：L3 共享无头批处理引擎。
+//!
+//! 同时服务 `aoidos-echo sub ...`（桌面二进制内置无头模式）与独立零 GUI 二进制 `aoidos-echo-cli`。
+//! 严禁在本 crate 引入 `slint`、`wgpu` 或任何窗口系统依赖。
+
+use std::path::PathBuf;
+
+use echo_core::resolve_non_overwriting_srt_path;
+use echo_ipc::WorkerKind;
+use echo_media::DualDemuxConfig;
+
+/// 解析后的无头 CLI 指令。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliCommand {
+    Version,
+    Help,
+    Sub(SubJobSpec),
+}
+
+/// 离线字幕生成批处理任务参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubJobSpec {
+    pub input_video: PathBuf,
+    pub output_srt: PathBuf,
+    pub bilingual: bool,
+}
+
+/// 解析命令行参数（不含 argv[0]），按真实文件系统检测 `.srt` 落盘冲突。
+pub fn parse_args<I, S>(args: I) -> Result<CliCommand, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    parse_args_with(args, |p| p.exists())
+}
+
+/// 解析命令行参数并注入文件存在性判定函数（便于纯内存单测与 Miri 隔离测试）。
+pub fn parse_args_with<I, S>(
+    args: I,
+    exists: impl FnMut(&std::path::Path) -> bool,
+) -> Result<CliCommand, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let tokens: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    match tokens.first().map(String::as_str) {
+        None | Some("-h" | "--help") => Ok(CliCommand::Help),
+        Some("-V" | "--version") => Ok(CliCommand::Version),
+        Some("sub") => parse_sub_args(&tokens[1..], exists),
+        Some(other) => Err(format!("未知子命令：{other}\n{}", usage())),
+    }
+}
+
+fn parse_sub_args(
+    args: &[String],
+    exists: impl FnMut(&std::path::Path) -> bool,
+) -> Result<CliCommand, String> {
+    let mut input: Option<PathBuf> = None;
+    let mut bilingual = true;
+
+    for token in args {
+        match token.as_str() {
+            "--bilingual" => bilingual = true,
+            "--mono" => bilingual = false,
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            flag if flag.starts_with('-') => {
+                return Err(format!("sub 子命令不支持参数：{flag}\n{}", usage()));
+            }
+            path => {
+                if input.is_some() {
+                    return Err(format!("重复的输入视频路径：{path}"));
+                }
+                input = Some(PathBuf::from(path));
+            }
+        }
+    }
+
+    let input_video = input.ok_or_else(|| format!("sub 子命令缺少输入视频路径\n{}", usage()))?;
+    let output_srt = resolve_non_overwriting_srt_path(&input_video, exists);
+    Ok(CliCommand::Sub(SubJobSpec {
+        input_video,
+        output_srt,
+        bilingual,
+    }))
+}
+
+/// 执行无头 CLI 指令并返回标准输出文本。
+pub fn execute(cmd: CliCommand) -> Result<String, String> {
+    match cmd {
+        CliCommand::Version => Ok(format!(
+            "aoidos-echo-cli {} (asr={}, llm={})",
+            env!("CARGO_PKG_VERSION"),
+            WorkerKind::Asr.binary_filename(),
+            WorkerKind::Llm.binary_filename()
+        )),
+        CliCommand::Help => Ok(usage().to_owned()),
+        CliCommand::Sub(spec) => {
+            let _demux = DualDemuxConfig::default();
+            Ok(format!(
+                "已规划无头字幕任务：input={} output={} bilingual={}",
+                spec.input_video.display(),
+                spec.output_srt.display(),
+                spec.bilingual
+            ))
+        }
+    }
+}
+
+#[must_use]
+pub const fn usage() -> &'static str {
+    "用法：aoidos-echo-cli <sub <video> [--bilingual|--mono] | --version | --help>"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_version_help_and_sub_commands() {
+        assert_eq!(
+            parse_args_with(["--version"], |_| false),
+            Ok(CliCommand::Version)
+        );
+        assert_eq!(parse_args_with(["--help"], |_| false), Ok(CliCommand::Help));
+
+        let cmd = match parse_args_with(["sub", "movie.mkv", "--mono"], |_| false) {
+            Ok(CliCommand::Sub(spec)) => spec,
+            other => panic!("预期解析为 Sub 任务，实际：{other:?}"),
+        };
+        assert_eq!(cmd.input_video, PathBuf::from("movie.mkv"));
+        assert!(!cmd.bilingual);
+        assert!(execute(CliCommand::Sub(cmd)).is_ok());
+    }
+
+    #[test]
+    fn rejects_unknown_subcommand_or_missing_input() {
+        assert!(parse_args(["unknown"]).is_err());
+        assert!(parse_args(["sub"]).is_err());
+    }
+}
