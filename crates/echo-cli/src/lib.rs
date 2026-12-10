@@ -8,12 +8,14 @@ use std::path::PathBuf;
 use echo_core::resolve_non_overwriting_srt_path;
 use echo_ipc::{SidecarClient, WorkerKind};
 use echo_media::DualDemuxConfig;
+use echo_models::{HardwareProfile, ModelMirror, recommend_models};
 
 /// 解析后的无头 CLI 指令。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Version,
     Help,
+    Models,
     Sub(SubJobSpec),
 }
 
@@ -49,6 +51,7 @@ where
     match tokens.first().map(String::as_str) {
         None | Some("-h" | "--help") => Ok(CliCommand::Help),
         Some("-V" | "--version") => Ok(CliCommand::Version),
+        Some("models") => Ok(CliCommand::Models),
         Some("sub") => parse_sub_args(&tokens[1..], exists),
         Some(other) => Err(format!("未知子命令：{other}\n{}", usage())),
     }
@@ -123,6 +126,23 @@ pub fn execute(cmd: CliCommand) -> Result<String, String> {
             WorkerKind::Llm.binary_filename()
         )),
         CliCommand::Help => Ok(usage().to_owned()),
+        CliCommand::Models => {
+            let rec = recommend_models(&HardwareProfile {
+                vram_mb: 8_192,
+                system_ram_mb: 16_384,
+                has_vulkan: true,
+                has_metal: false,
+                has_cuda: false,
+            });
+            Ok(format!(
+                "推荐档位：{:?}\n  ASR: {} ({})\n  LLM: {} ({})",
+                rec.tier,
+                rec.asr.id,
+                rec.asr.download_url(&ModelMirror::HuggingFace),
+                rec.llm.id,
+                rec.llm.download_url(&ModelMirror::HuggingFace),
+            ))
+        }
         CliCommand::Sub(spec) => {
             let _demux = DualDemuxConfig::default();
             let mut summary = format!(
@@ -168,7 +188,7 @@ pub fn execute(cmd: CliCommand) -> Result<String, String> {
 
 #[must_use]
 pub const fn usage() -> &'static str {
-    "用法：aoidos-echo-cli <sub <video> [--bilingual|--mono] [--asr-worker <path>] [--llm-worker <path>] | --version | --help>"
+    "用法：aoidos-echo-cli <sub <video> [--bilingual|--mono] [--asr-worker <path>] [--llm-worker <path>] | models | --version | --help>"
 }
 
 #[cfg(test)]

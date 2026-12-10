@@ -49,9 +49,15 @@ const LAYERING_POLICY: LayeringPolicy = LayeringPolicy {
             zero_required_dependencies: false,
         },
         LayerSpec {
+            package: "echo-models",
+            rank: 2,
+            allowed: &["echo-core"],
+            zero_required_dependencies: false,
+        },
+        LayerSpec {
             package: "echo-cli",
             rank: 3,
-            allowed: &["echo-core", "echo-ipc", "echo-media"],
+            allowed: &["echo-core", "echo-ipc", "echo-media", "echo-models"],
             zero_required_dependencies: false,
         },
         LayerSpec {
@@ -101,6 +107,7 @@ const MIRI_SPEC: MiriSpec<'static> = MiriSpec {
         "echo-media",
         "echo-audio",
         "echo-render",
+        "echo-models",
         "echo-cli",
         "echo-app",
     ],

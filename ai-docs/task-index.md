@@ -24,5 +24,5 @@
 | --- | --- | --- | --- | --- |
 | 001 | [Workspace 骨架与 `xtask fetch-sdk`](task/001-workspace-and-sdk-fetch.md) | `done` | 无（`aoidos-sdk` 与 `aoidos-kit` 已就绪） | Cargo Workspace（含 `echo-core`/`echo-ipc`/`echo-media`/`echo-cli`/`echo-cli-bin`/`xtask`）、`sdk-lock.toml`、分层 lint、`fetch-sdk`、`deny.toml`、Git hooks 与基础 CI（随 PR #2 合入） |
 | 002 | [基础播放器：音画同步与 Slint/wgpu/libass 桥接](task/002-media-playback-and-render.md) | `done` | 001 | `echo-audio`、`echo-render`（NV12/P010/ASS WGSL + RGBA8 合成）与 `echo-app`（`cargo run` 启动、`sub` 无头分发、`PlayerController` 与 `ui/main.slint`）（随 PR #3 合入） |
-| 003 | [预读管线、双独立 Sidecar 合流与双形态 CLI](task/003-dual-demuxer-and-sidecar-ipc.md) | `implemented` | 002 | `echo-ipc::SidecarClient` 双进程托管（`stderr` JSONL 排空 + RAII 回收 + `CancelJob`）、`echo-core` 64KB 头尾快速指纹 / 术语表 / 字幕缓存序列化，并完成与 `aoidos-sdk` 实编双 C++20 Worker 的端到端二进制帧 IPC 联调 |
-| 004 | [模型管理、持久化与三端发布](task/004-models-persistence-and-release.md) | `planned` | 003 | `echo-models`（多源镜像 + HTTP `Range` 断点续传 + 显存分级）、JSON Glossary、外挂字幕离线翻译、毛玻璃动效打磨与 DMG/MSI/AppImage 打包 |
+| 003 | [预读管线、双独立 Sidecar 合流与双形态 CLI](task/003-dual-demuxer-and-sidecar-ipc.md) | `done` | 002 | `echo-ipc::SidecarClient` 双进程托管、`echo-core` 快速指纹 / 术语表 / 字幕缓存序列化，并跑通与 `aoidos-sdk` 双 C++20 Worker 实机联调（随 PR #4 合入） |
+| 004 | [模型管理、持久化与三端发布](task/004-models-persistence-and-release.md) | `implemented` | 003 | 新增 L2 `echo-models`（显存自动分级、多源镜像清单、滑动窗口批译与行数漂移逐句回退、BOM/CRLF `.srt` 解析）、`models` CLI 子命令与 CI Rust/工具缓存优化 |

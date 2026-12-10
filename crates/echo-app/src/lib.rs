@@ -38,7 +38,7 @@ where
         None => Ok(LaunchMode::DesktopGui {
             initial_video: None,
         }),
-        Some("sub" | "-V" | "--version" | "-h" | "--help") => {
+        Some("sub" | "models" | "-V" | "--version" | "-h" | "--help") => {
             Ok(LaunchMode::HeadlessCli(echo_cli::parse_args(tokens)?))
         }
         Some(flag) if flag.starts_with('-') => Err(format!("未知参数：{flag}")),
