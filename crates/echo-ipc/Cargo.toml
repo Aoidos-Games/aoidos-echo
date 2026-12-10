@@ -1,0 +1,14 @@
+[package]
+name = "echo-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "aoidos-echo 双独立 AI Sidecar 二进制帧 IPC 协议编解码与进程定位"
+
+[dependencies]
+aoidos-platform.workspace = true
+
+[lints]
+workspace = true

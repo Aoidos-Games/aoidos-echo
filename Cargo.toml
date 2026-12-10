@@ -1,0 +1,30 @@
+[workspace]
+members = [
+    "crates/echo-core",
+    "crates/echo-ipc",
+    "crates/echo-media",
+    "crates/echo-cli",
+    "crates/echo-cli-bin",
+    "crates/xtask",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+repository = "https://github.com/Aoidos-Games/aoidos-echo"
+
+[workspace.dependencies]
+aoidos-platform = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "a9d6de4" }
+aoidos-media = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "a9d6de4" }
+aoidos-xtask = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "a9d6de4" }
+
+[workspace.lints.rust]
+# aoidos-echo 永久保持纯安全 Rust、零裸 FFI；所有媒体纯 C FFI 收口在 aoidos-kit::aoidos-media
+unsafe_code = "forbid"
+warnings = "deny"
+
+[workspace.lints.clippy]
+expect_used = "deny"
+unwrap_used = "deny"

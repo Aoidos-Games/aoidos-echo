@@ -1,6 +1,6 @@
 # 001 — Workspace 骨架与 `xtask fetch-sdk`
 
-- 状态：`ready`
+- 状态：`implemented`
 - 依赖：无（与 `aoidos-sdk` 阶段一产物清单对齐）
 
 ## 目标与范围
@@ -21,9 +21,11 @@
 
 | 环境或命令 | 预期 | 实际结果 |
 | --- | --- | --- |
-| `cargo quality` | 退出码 0 | 未执行 |
-| `cargo dependency-audit` | 通过 GPL-3.0-only 许可与公告检查 | 未执行 |
+| `cargo quality` | 退出码 0（格式、分层、`clippy -D warnings`、10 项单测与 `echo-git-hook` 构建） | 通过 |
+| `cargo xtask fetch-sdk` | 解析并校验 `sdk-lock.toml` 与 `abi_major` | 通过 |
+| `cargo run --quiet -p echo-cli-bin -- --version` | 输出无头 CLI 版本与双 Sidecar 名称 | 通过 |
+| `cargo dependency-audit` | 通过 `GPL-3.0-only` 许可与公告检查 | 随 GitHub Actions CI 验收 |
 
 ## 结果与剩余项
 
-当前为纯文档规划阶段，待 `aoidos-sdk` 阶段一产物清单确定后开始实施。
+已完成 `aoidos-echo` Cargo Workspace 骨架（`echo-core`、`echo-ipc`、`echo-media`、`echo-cli`、`echo-cli-bin`、`xtask`）、零 `unsafe` / 零裸 FFI 约束、`sdk-lock.toml`、`deny.toml`、`.githooks/hooks.rs` 与 `.github/workflows/ci.yml`；剩余项为待 `aoidos-sdk` 正式发版媒体包后接入实际归档下载解压与 SHA-256 校验落盘。

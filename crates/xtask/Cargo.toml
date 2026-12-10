@@ -1,0 +1,25 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+default-run = "xtask"
+description = "aoidos-echo 工作区质量验证、分层检查、Git hooks 与 fetch-sdk 调度工具"
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+
+[[bin]]
+name = "echo-git-hook"
+path = "../../.githooks/hooks.rs"
+
+[dependencies]
+aoidos-media.workspace = true
+aoidos-platform.workspace = true
+aoidos-xtask.workspace = true
+
+[lints]
+workspace = true

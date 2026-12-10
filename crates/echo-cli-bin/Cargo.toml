@@ -1,0 +1,18 @@
+[package]
+name = "echo-cli-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "aoidos-echo 独立零 GUI 无头命令行二进制（aoidos-echo-cli）"
+
+[[bin]]
+name = "aoidos-echo-cli"
+path = "src/main.rs"
+
+[dependencies]
+echo-cli = { path = "../echo-cli" }
+
+[lints]
+workspace = true
