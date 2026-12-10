@@ -1,0 +1,45 @@
+# 分级依赖规范
+
+依赖从使用者指向提供者。每条 workspace 依赖边必须指向**严格更低**的等级，并出现在本页允许清单里。同级、反向和自依赖一律拒绝。沿路径等级严格下降，因此 workspace 依赖图构成有向无环图。模块职责见[分层与双进程架构](../architecture/foundation/layering.md)。
+
+## Workspace 分级（规划）
+
+| 等级 | 成员 | 允许直接依赖的 workspace 成员 | 外部能力边界 |
+| --- | --- | --- | --- |
+| L1 领域核心 | `echo-core` | 无 | `aoidos-platform`（来自 `aoidos-kit`）、`blake3`、`rusqlite`（WAL 缓存）及可选 `serde`。持有状态机、主时钟、时间区间调度、字幕缓存与术语表，禁止引入 FFmpeg、`libass`、GPU、音频设备或 Slint。 |
+| L1 协议契约 | `echo-ipc` | 无 | `aoidos-platform`、`serde` / `postcard`（或 MessagePack），承载 `stdin`/`stdout` 长度前缀二进制帧协议、原始 `f32` PCM 透传与双 Worker 子进程托管。 |
+| L2 媒体适配 | `echo-media` | `echo-core` | 消费 `aoidos-kit` 的 `aoidos-media` 安全抽象（底层对接 `aoidos-sdk` 的 LGPL FFmpeg 与 ISC `libass` 动态库），实现双解复用器、硬解降级与 ASS 字幕光栅化调度；本仓不直接编写裸 C/C++ FFI。 |
+| L2 音频适配 | `echo-audio` | `echo-core` | 封装 `cpal` + `ringbuf` 音频输出与主同步时钟回调。 |
+| L2 渲染适配 | `echo-render` | `echo-core` | 封装 `wgpu` 视频与 ASS RGBA 合成管线、NV12/P010 WGSL 着色器与 Slint 纹理桥接。 |
+| L2 模型管理 | `echo-models` | `echo-core` | GPU 显存分级探测、多源模型下载（HTTP `Range` 断点续传）、SHA-256 校验与本地缓存管理。 |
+| L3 无头批处理 | `echo-cli` | `echo-core`、`echo-ipc`、`echo-media`、`echo-models` | 共享无头批处理引擎（参数解析、队列调度、进度条、`.srt` 自动落盘），**严禁依赖 Slint、`wgpu` 或任何窗口系统库**。 |
+| L4 桌面组合 | `echo-app` | `echo-core`、`echo-ipc`、`echo-media`、`echo-audio`、`echo-render`、`echo-models`、`echo-cli` | 主程序 `aoidos-echo`：终端传 `sub` 子命令在 Slint 初始化前直接分发至 `echo-cli`；无参数启动 Slint GUI 与原生毛玻璃。 |
+| L4 独立 CLI | `echo-cli-bin` | `echo-cli` | 极薄独立无头二进制 `aoidos-echo-cli`（零 GUI/Slint/窗口系统依赖），适用于服务器、Docker 与 NAS。 |
+| L5 工程工具 | `xtask` | 无（复用 `aoidos-kit` 的 `aoidos-xtask`） | 按 `sdk-lock.toml` 执行 `fetch-sdk`、分层检查、格式、Clippy、覆盖率与打包调度。 |
+
+```mermaid
+flowchart TD
+    App["L4 echo-app (aoidos-echo)"] --> Cli["L3 echo-cli"]
+    CliBin["L4 echo-cli-bin (aoidos-echo-cli)"] --> Cli
+    App --> Audio["L2 echo-audio"]
+    App --> Render["L2 echo-render"]
+    App --> Core["L1 echo-core"]
+    App --> Ipc["L1 echo-ipc"]
+    App --> Media["L2 echo-media"]
+    App --> Models["L2 echo-models"]
+    Cli --> Core
+    Cli --> Ipc
+    Cli --> Media
+    Cli --> Models
+    Media --> Core
+    Audio --> Core
+    Render --> Core
+    Models --> Core
+```
+
+## 关键边界约束
+
+- **进程与 FFI 隔离铁律**：主进程 workspace 任意 crate 均**禁止**直接依赖或静态链接 `ggml`、`whisper.cpp`、`llama.cpp`（统一通过 `echo-ipc` 驱动独立的 `aoidos-asr-worker` 与 `aoidos-llm-worker` 纯 C++ Sidecar，AI 侧零 Rust FFI）；同时 `aoidos-echo` **禁止**直接编写裸 C/C++ FFI 或引入 `cxx`，FFmpeg 与 `libass` 的纯 C FFI（预生成 `bindgen` / 薄 `extern "C"`）与 `unsafe` 封装统一收口在 `aoidos-kit`（`aoidos-media`）内。
+- **无头 CLI 零 GUI 铁律**：`echo-cli` 与 `echo-cli-bin` 禁止在普通或构建依赖中引入 `slint`、`wgpu`、`echo-render` 或 `echo-audio`。
+- **L2 适配层互不依赖**：`echo-media`、`echo-audio`、`echo-render`、`echo-models` 同属 L2，彼此禁止直接依赖；跨子系统数据流通过 `echo-core` 领域类型在 L3/L4 组合根装配。
+- **向上游基础仓的单向依赖**：`aoidos-echo`（GPLv3）单向依赖 `aoidos-kit`（Apache-2.0）与 `aoidos-sdk`（Apache-2.0），禁止将 GPL 代码回流至上游仓库。
