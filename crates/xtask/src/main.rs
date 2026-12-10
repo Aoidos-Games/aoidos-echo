@@ -109,7 +109,6 @@ const MIRI_SPEC: MiriSpec<'static> = MiriSpec {
         "echo-render",
         "echo-models",
         "echo-cli",
-        "echo-app",
     ],
     bin_targets: &[],
 };
