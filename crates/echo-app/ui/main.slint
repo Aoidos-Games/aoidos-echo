@@ -9,6 +9,7 @@ export component EchoMainWindow inherits Window {
     min-height: 500px;
     background: #0d1016;
 
+    in-out property <image> video-frame;
     in-out property <string> media-title: "未打开媒体文件 — 传入视频路径或使用 cargo echo <video>";
     in-out property <string> status-badge: "离线 AI 就绪 · 双 Sidecar 隔离";
     in-out property <bool> is-playing: false;
@@ -28,6 +29,14 @@ export component EchoMainWindow inherits Window {
         width: 100%;
         height: 100%;
         background: #0d1016;
+
+        // 真实视频帧与 ASS 特效字幕合成画布（由 echo-render -> Slint Image 实时驱动）
+        Image {
+            width: 100%;
+            height: 100%;
+            source: root.video-frame;
+            image-fit: contain;
+        }
 
         // 顶部状态栏
         Rectangle {

@@ -922,6 +922,7 @@ dependencies = [
  "echo-core",
  "echo-ipc",
  "echo-media",
+ "echo-models",
  "echo-render",
  "slint",
  "slint-build",

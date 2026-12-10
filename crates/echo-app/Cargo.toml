@@ -19,6 +19,7 @@ echo-cli = { path = "../echo-cli" }
 echo-core = { path = "../echo-core" }
 echo-ipc = { path = "../echo-ipc" }
 echo-media = { path = "../echo-media" }
+echo-models = { path = "../echo-models" }
 echo-render = { path = "../echo-render" }
 slint = { version = "1.16", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-femtovg", "std"] }
 

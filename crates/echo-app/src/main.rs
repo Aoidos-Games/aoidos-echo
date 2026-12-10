@@ -6,10 +6,11 @@ use std::cell::RefCell;
 use std::env;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::time::Duration;
 
 use echo_app::{LaunchMode, PlayerController, resolve_launch_mode};
 use echo_core::PlaybackState;
-use slint::ComponentHandle as _;
+use slint::{ComponentHandle as _, Image, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode};
 
 #[allow(unsafe_code, clippy::unwrap_used, clippy::expect_used)]
 mod ui {
@@ -57,15 +58,18 @@ fn run_desktop_gui(initial_video: Option<std::path::PathBuf>) -> Result<(), slin
     let window = ui::EchoMainWindow::new()?;
     let controller = Rc::new(RefCell::new(PlayerController::new()));
     let rate_idx = Rc::new(RefCell::new(1_usize));
-    let pts_ms = Rc::new(RefCell::new(0_i64));
-    let muted = Rc::new(RefCell::new(false));
 
     if let Some(video) = initial_video {
         let title = video.display().to_string();
         controller.borrow_mut().open_video(video);
         window.set_media_title(title.into());
         window.set_is_playing(true);
+    } else {
+        controller.borrow_mut().load_demo_subtitles();
     }
+
+    // 首帧同步刷新画面与字幕
+    sync_ui_frame(&controller, &window, 0);
 
     {
         let ctrl = Rc::clone(&controller);
@@ -81,22 +85,21 @@ fn run_desktop_gui(initial_video: Option<std::path::PathBuf>) -> Result<(), slin
 
     {
         let ctrl = Rc::clone(&controller);
-        let pts = Rc::clone(&pts_ms);
         let weak = window.as_weak();
         window.on_seek_relative(move |delta_ms| {
-            let next = {
-                let mut cur = pts.borrow_mut();
-                *cur = cur.saturating_add(i64::from(delta_ms)).max(0);
-                *cur
-            };
-            let _ = ctrl.borrow_mut().seek_ms(next);
+            {
+                let mut c = ctrl.borrow_mut();
+                let next = c.pts_ms().saturating_add(i64::from(delta_ms)).max(0);
+                let _ = c.seek_ms(next);
+            }
             if let Some(w) = weak.upgrade() {
-                w.set_current_time_label(format_hms(next).into());
+                sync_ui_frame(&ctrl, &w, 0);
             }
         });
     }
 
     {
+        let ctrl = Rc::clone(&controller);
         let idx_cell = Rc::clone(&rate_idx);
         let weak = window.as_weak();
         window.on_cycle_rate(move || {
@@ -105,6 +108,7 @@ fn run_desktop_gui(initial_video: Option<std::path::PathBuf>) -> Result<(), slin
                 *idx = (*idx + 1) % RATE_PRESETS.len();
                 RATE_PRESETS[*idx]
             };
+            ctrl.borrow_mut().set_playback_rate(rate);
             if let Some(w) = weak.upgrade() {
                 w.set_rate_label(format!("{rate:.2}x").into());
             }
@@ -112,13 +116,14 @@ fn run_desktop_gui(initial_video: Option<std::path::PathBuf>) -> Result<(), slin
     }
 
     {
-        let muted_cell = Rc::clone(&muted);
+        let ctrl = Rc::clone(&controller);
         let weak = window.as_weak();
         window.on_toggle_mute(move || {
             let next = {
-                let mut m = muted_cell.borrow_mut();
-                *m = !*m;
-                *m
+                let mut c = ctrl.borrow_mut();
+                let target = !c.is_muted();
+                c.set_muted(target);
+                target
             };
             if let Some(w) = weak.upgrade() {
                 w.set_is_muted(next);
@@ -126,7 +131,51 @@ fn run_desktop_gui(initial_video: Option<std::path::PathBuf>) -> Result<(), slin
         });
     }
 
+    // 30fps 桌面播放驱动定时器：推进音频主时钟、合成视频帧并刷新双语字幕叠层
+    let frame_timer = Timer::default();
+    {
+        let ctrl = Rc::clone(&controller);
+        let weak = window.as_weak();
+        frame_timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
+            if let Some(w) = weak.upgrade() {
+                let playing = ctrl.borrow().state() == PlaybackState::Playing;
+                if playing {
+                    sync_ui_frame(&ctrl, &w, 33);
+                }
+            }
+        });
+    }
+
     window.run()
+}
+
+fn sync_ui_frame(
+    controller: &Rc<RefCell<PlayerController>>,
+    window: &ui::EchoMainWindow,
+    delta_ms: i64,
+) {
+    let mut c = controller.borrow_mut();
+    if let Ok(Some(composed)) = c.step_demo_frame(delta_ms, 320, 180) {
+        let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+            &composed.rgba,
+            composed.width,
+            composed.height,
+        );
+        window.set_video_frame(Image::from_rgba8(buffer));
+    }
+    window.set_current_time_label(format_hms(c.pts_ms()).into());
+    let active = c.active_subtitles();
+    if let Some(seg) = active.first() {
+        let primary = seg
+            .translated_text
+            .as_deref()
+            .unwrap_or(seg.source_text.as_str());
+        window.set_primary_subtitle(primary.into());
+        window.set_secondary_subtitle(seg.source_text.clone().into());
+    } else {
+        window.set_primary_subtitle("".into());
+        window.set_secondary_subtitle("".into());
+    }
 }
 
 fn format_hms(ms: i64) -> String {
