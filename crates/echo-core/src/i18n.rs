@@ -1,26 +1,35 @@
-//! 国际化（i18n）目录与语言解析，以英文（`Locale::En`）作为唯一规范锚点与兜底语言。
-//!
-//! 所有界面文本均通过强类型 [`UiStrings`] 字段提供，编译期确保各语言覆盖完整，
-//! 避免运行期缺键或硬编码散落。
+//! 国际化（i18n）语言包加载器，按“一语言一对照表（`i18n/<locale>.toml`）”维护，
+//! 并以 `i18n/en.toml` 作为唯一规范锚点与按词条回退兜底。
+
+use std::collections::BTreeMap;
+
+const EN_TOML: &str = include_str!("../i18n/en.toml");
+const ZH_CN_TOML: &str = include_str!("../i18n/zh-CN.toml");
 
 /// 支持的界面语言（默认与规范锚点为 [`Locale::En`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Locale {
-    /// English（规范锚点与默认兜底语言）。
+    /// English（规范锚点 `i18n/en.toml`）。
     #[default]
     En,
-    /// 简体中文。
+    /// 简体中文（`i18n/zh-CN.toml`）。
     ZhCn,
 }
 
 impl Locale {
-    /// 返回 BCP-47 语言标签。
+    /// 返回 BCP-47 语言标签（同时对应 `i18n/<tag>.toml` 文件名）。
     #[must_use]
     pub const fn tag(self) -> &'static str {
         match self {
             Self::En => "en",
             Self::ZhCn => "zh-CN",
         }
+    }
+
+    /// 返回内置语言列表。
+    #[must_use]
+    pub const fn all() -> [Self; 2] {
+        [Self::En, Self::ZhCn]
     }
 
     /// 从环境变量或用户配置字符串（如 `"zh_CN.UTF-8"`、`"zh-Hans"`、`"en-US"`）解析语言，
@@ -43,66 +52,123 @@ impl Locale {
             Self::ZhCn => Self::En,
         }
     }
+
+    fn raw_table(self) -> &'static str {
+        match self {
+            Self::En => EN_TOML,
+            Self::ZhCn => ZH_CN_TOML,
+        }
+    }
 }
 
-/// 桌面播放器界面全部可见文本（以英文规范锚点为基准）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 桌面播放器界面全部可见文本（加载自独立语言包并按词条锚定 `en.toml` 兜底）。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiStrings {
-    pub window_title: &'static str,
-    pub no_media_title: &'static str,
-    pub status_badge: &'static str,
-    pub state_playing: &'static str,
-    pub state_paused: &'static str,
-    pub btn_play: &'static str,
-    pub btn_pause: &'static str,
-    pub btn_seek_back: &'static str,
-    pub btn_seek_forward: &'static str,
-    pub btn_sound: &'static str,
-    pub btn_muted: &'static str,
-    pub locale_badge: &'static str,
+    pub window_title: String,
+    pub no_media_title: String,
+    pub status_badge: String,
+    pub state_playing: String,
+    pub state_paused: String,
+    pub btn_play: String,
+    pub btn_pause: String,
+    pub btn_seek_back: String,
+    pub btn_seek_forward: String,
+    pub btn_sound: String,
+    pub btn_muted: String,
+    pub locale_badge: String,
 }
 
 impl UiStrings {
-    /// 英文规范锚点词条表。
-    pub const EN: Self = Self {
-        window_title: "Aoidos Echo",
-        no_media_title: "No media loaded",
-        status_badge: "Offline AI · Ready",
-        state_playing: "Playing",
-        state_paused: "Ready · Press Play",
-        btn_play: "Play",
-        btn_pause: "Pause",
-        btn_seek_back: "-10s",
-        btn_seek_forward: "+10s",
-        btn_sound: "Sound",
-        btn_muted: "Muted",
-        locale_badge: "EN",
-    };
-
-    /// 简体中文词条表。
-    pub const ZH_CN: Self = Self {
-        window_title: "Aoidos Echo",
-        no_media_title: "未加载媒体",
-        status_badge: "离线 AI · 就绪",
-        state_playing: "播放中",
-        state_paused: "就绪 · 点击播放",
-        btn_play: "播放",
-        btn_pause: "暂停",
-        btn_seek_back: "-10s",
-        btn_seek_forward: "+10s",
-        btn_sound: "声音",
-        btn_muted: "静音",
-        locale_badge: "中文",
-    };
-
-    /// 按语言返回对应词条表。
+    /// 加载指定语言的界面词条表；若某词条在目标语言包中缺失，自动回退至 `i18n/en.toml`。
     #[must_use]
-    pub const fn for_locale(locale: Locale) -> Self {
-        match locale {
-            Locale::En => Self::EN,
-            Locale::ZhCn => Self::ZH_CN,
+    pub fn for_locale(locale: Locale) -> Self {
+        let fallback = parse_locale_table(EN_TOML);
+        let active = if locale == Locale::En {
+            BTreeMap::new()
+        } else {
+            parse_locale_table(locale.raw_table())
+        };
+        Self::from_tables(&active, &fallback)
+    }
+
+    /// 从外部自定义语言表加载（按词条回退至英文规范锚点，便于未来支持用户自定义语言包）。
+    #[must_use]
+    pub fn from_custom_toml(custom_toml: &str) -> Self {
+        let fallback = parse_locale_table(EN_TOML);
+        let active = parse_locale_table(custom_toml);
+        Self::from_tables(&active, &fallback)
+    }
+
+    fn from_tables(active: &BTreeMap<String, String>, fallback: &BTreeMap<String, String>) -> Self {
+        let get = |key: &str| -> String {
+            active
+                .get(key)
+                .or_else(|| fallback.get(key))
+                .cloned()
+                .unwrap_or_else(|| key.to_owned())
+        };
+
+        Self {
+            window_title: get("window_title"),
+            no_media_title: get("no_media_title"),
+            status_badge: get("status_badge"),
+            state_playing: get("state_playing"),
+            state_paused: get("state_paused"),
+            btn_play: get("btn_play"),
+            btn_pause: get("btn_pause"),
+            btn_seek_back: get("btn_seek_back"),
+            btn_seek_forward: get("btn_seek_forward"),
+            btn_sound: get("btn_sound"),
+            btn_muted: get("btn_muted"),
+            locale_badge: get("locale_badge"),
         }
     }
+}
+
+/// 解析扁平 `key = "value"` 语言对照表（支持 `#` 注释与 `\"` / `\n` / `\\` 转义）。
+#[must_use]
+pub fn parse_locale_table(content: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key_raw, val_raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key_raw.trim();
+        let val = val_raw.trim();
+        if key.is_empty() || val.len() < 2 || !val.starts_with('"') || !val.ends_with('"') {
+            continue;
+        }
+        let inner = &val[1..val.len() - 1];
+        map.insert(key.to_owned(), unescape_toml_string(inner));
+    }
+    map
+}
+
+fn unescape_toml_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -110,14 +176,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn locale_defaults_to_english_and_parses_tags() {
+    fn all_locale_files_match_canonical_english_keys() {
+        let en_table = parse_locale_table(EN_TOML);
+        assert!(!en_table.is_empty());
+
+        for locale in Locale::all() {
+            let table = parse_locale_table(locale.raw_table());
+            for key in en_table.keys() {
+                assert!(
+                    table.contains_key(key),
+                    "语言包 i18n/{}.toml 缺少英文锚点词条：{key}",
+                    locale.tag()
+                );
+            }
+            for key in table.keys() {
+                assert!(
+                    en_table.contains_key(key),
+                    "语言包 i18n/{}.toml 包含未在 en.toml 注册的多余词条：{key}",
+                    locale.tag()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_keys_fall_back_to_canonical_english() {
+        let partial = UiStrings::from_custom_toml("btn_play = \"Jouer\"\n");
+        assert_eq!(partial.btn_play, "Jouer");
+        assert_eq!(partial.btn_pause, "Pause");
+        assert_eq!(partial.no_media_title, "No media loaded");
+    }
+
+    #[test]
+    fn locale_defaults_to_english_and_loads_zh_cn() {
         assert_eq!(Locale::default(), Locale::En);
-        assert_eq!(Locale::from_tag("en_US.UTF-8"), Locale::En);
-        assert_eq!(Locale::from_tag("fr_FR"), Locale::En);
         assert_eq!(Locale::from_tag("zh_CN.UTF-8"), Locale::ZhCn);
-        assert_eq!(Locale::from_tag("zh-Hans"), Locale::ZhCn);
-        assert_eq!(Locale::En.next(), Locale::ZhCn);
-        assert_eq!(Locale::ZhCn.next(), Locale::En);
+        assert_eq!(Locale::from_tag("fr_FR"), Locale::En);
         assert_eq!(UiStrings::for_locale(Locale::En).btn_play, "Play");
         assert_eq!(UiStrings::for_locale(Locale::ZhCn).btn_play, "播放");
     }

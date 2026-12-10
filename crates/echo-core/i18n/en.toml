@@ -1,0 +1,14 @@
+# Aoidos Echo UI localization — English (canonical anchor)
+
+window_title = "Aoidos Echo"
+no_media_title = "No media loaded"
+status_badge = "Offline AI · Ready"
+state_playing = "Playing"
+state_paused = "Ready · Press Play"
+btn_play = "Play"
+btn_pause = "Pause"
+btn_seek_back = "-10s"
+btn_seek_forward = "+10s"
+btn_sound = "Sound"
+btn_muted = "Muted"
+locale_badge = "EN"
