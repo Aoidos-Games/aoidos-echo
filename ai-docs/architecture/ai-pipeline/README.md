@@ -46,12 +46,12 @@
 
 启动时枚举 GPU（区分 `DiscreteGpu` 与 `IntegratedGpu`）及可用显存/统一内存，预留 **1–2 GB** 给系统合成器与视频硬解缓冲，自动匹配模型档位与两 Worker 后端分配：
 
-| 硬件档位 | 显存 / 统一内存 | 推荐 ASR 模型 | 推荐翻译方案 | 显存与上下文策略 |
+| 硬件档位 | 显存 / 统一内存 | 推荐 ASR 模型 | 推荐专用翻译模型（可按语言对切换） | 显存与上下文策略 |
 | --- | --- | --- | --- | --- |
-| **轻量档** | 4 GB 独显 / 8 GB 核显或 Mac | `whisper-small`（Q5_K） | 轻量 NMT（Opus-MT / NLLB）或 1.5B Q4 | `asr-worker` 优先占 GPU，`llm-worker` 走 CPU 或按剩余显存部分卸载（`n_gpu_layers`） |
-| **主流档** | 6–8 GB 独显 / 16 GB Mac | `whisper-large-v3-turbo`（Q5_K） | 3B 量化 LLM（如 Qwen2.5-3B Q4_K_M） | 全量 GPU，翻译上下文 `n_ctx` 严格限制在 **2048–4096** |
-| **高配档** | 12 GB+ 独显 / 24 GB+ Mac | `whisper-large-v3-turbo`（Q8_0） | 7B 量化 LLM（如 Qwen2.5-7B Q4_K_M） | 全量 GPU，支持更长前文台词上下文润色 |
-| **纯 CPU 档** | 无可用 GPU / 驱动异常 | `whisper-base` / `small` | 轻量 NMT | 全 CPU（AVX2 / NEON），界面提示性能受限 |
+| **轻量档** | 4 GB 独显 / 8 GB 核显或 Mac | `whisper-small`（Q5_1） | `Hy-MT2-1.8B` (Q4_K_M) / 可选 `PLaMo 3 Translate 2B`（日英专项，个人非商业免费） | `asr-worker` 优先占 GPU，`llm-worker` 走 CPU 或按剩余显存部分卸载（`n_gpu_layers`） |
+| **主流档** | 6–10 GB 独显 | `whisper-medium`（Q5_0） | `TranslateGemma-4B` (Q4_K_M，55 语种) / 可选 `Hy-MT2-7B` | 全量 GPU，翻译上下文 `n_ctx` 严格限制在 **2048–4096** |
+| **高配档** | ≥10 GB 独显 / ≥16 GB Mac | `whisper-large-v3-turbo`（Q5_0/Q8_0） | `Hy-MT2-7B` (Q4_K_M) / 可选 `TranslateGemma-12B`、`PLaMo 3 Translate 8B` | 全量 GPU，支持更长前文台词上下文润色 |
+| **纯 CPU 档** | 无可用 GPU / 驱动异常 | `whisper-small`（Q5_1） | `Hy-MT2-1.8B` (Q4_K_M) 或 `PLaMo 3 Translate 2B` | 全 CPU（AVX2 / NEON），界面提示性能受限 |
 
 ## 多源离线模型管理器
 

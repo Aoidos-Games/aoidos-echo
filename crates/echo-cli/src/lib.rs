@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use echo_core::resolve_non_overwriting_srt_path;
 use echo_ipc::{SidecarClient, WorkerKind};
 use echo_media::DualDemuxConfig;
-use echo_models::{HardwareProfile, ModelMirror, recommend_models};
+use echo_models::{HardwareProfile, ModelMirror, builtin_translation_presets, recommend_models};
 
 /// 解析后的无头 CLI 指令。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,14 +134,19 @@ pub fn execute(cmd: CliCommand) -> Result<String, String> {
                 has_metal: false,
                 has_cuda: false,
             });
-            Ok(format!(
-                "推荐档位：{:?}\n  ASR: {} ({})\n  LLM: {} ({})",
+            let mut out = format!(
+                "推荐档位：{:?}\n  ASR: {} ({})\n  翻译: {} ({})\n    说明：{}\n\n内置专用翻译模型预设：",
                 rec.tier,
                 rec.asr.id,
                 rec.asr.download_url(&ModelMirror::HuggingFace),
                 rec.llm.id,
                 rec.llm.download_url(&ModelMirror::HuggingFace),
-            ))
+                rec.llm.license_note,
+            );
+            for preset in builtin_translation_presets() {
+                out.push_str(&format!("\n  - {} | {}", preset.id, preset.license_note));
+            }
+            Ok(out)
         }
         CliCommand::Sub(spec) => {
             let _demux = DualDemuxConfig::default();

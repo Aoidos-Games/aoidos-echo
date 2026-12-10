@@ -45,6 +45,15 @@ fn main() -> ExitCode {
 }
 
 fn run_desktop_gui(initial_video: Option<std::path::PathBuf>) -> Result<(), slint::PlatformError> {
+    // 安装进程级崩溃日志处理器，记录原生图形/媒体崩溃上下文
+    let crash_dir = aoidos_platform::dirs::cache_dir("aoidos-echo")
+        .map(|root| root.join("crash-logs"))
+        .and_then(|p| p.to_str().map(str::to_owned))
+        .unwrap_or_default();
+    if let Err(err) = aoidos_platform::crash::install_crash_handler(&crash_dir, "aoidos-echo") {
+        eprintln!("警告：安装原生崩溃日志处理器失败（{err}），继续启动。");
+    }
+
     let window = ui::EchoMainWindow::new()?;
     let controller = Rc::new(RefCell::new(PlayerController::new()));
     let rate_idx = Rc::new(RefCell::new(1_usize));

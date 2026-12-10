@@ -116,6 +116,11 @@ dependencies = [
 name = "aoidos-platform"
 version = "0.1.0"
 source = "git+https://github.com/Aoidos-Games/aoidos-kit?rev=a9d6de4#a9d6de4447285bca9ff8b82deb00fc50ecef1515"
+dependencies = [
+ "libc",
+ "rustix 1.1.6",
+ "windows-sys 0.101.0",
+]
 
 [[package]]
 name = "aoidos-xtask"
@@ -911,6 +916,7 @@ name = "echo-app"
 version = "0.1.0"
 dependencies = [
  "aoidos-media",
+ "aoidos-platform",
  "echo-audio",
  "echo-cli",
  "echo-core",

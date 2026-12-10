@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 aoidos-media.workspace = true
+aoidos-platform = { workspace = true, features = ["crash-reporting"] }
 echo-audio = { path = "../echo-audio" }
 echo-cli = { path = "../echo-cli" }
 echo-core = { path = "../echo-core" }
