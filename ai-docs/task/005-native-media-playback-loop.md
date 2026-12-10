@@ -27,4 +27,11 @@
 
 ## 结果与剩余项
 
-已完成 `xtask fetch-sdk` 真实 SHA-256 校验与原子解压、Slint 30fps `Image` 视频画布与外挂 `.srt` 自动加载、英文锚点独立语言表（`en`/`zh-Hans`/`zh-Hant`）、模块化 Slint UI 目录拆解与 `aoidos-platform`（`file-publication` + `crash-reporting`）接入（PR #8–#13）；剩余项为接入 `aoidos-sdk-media` 实机动态库、`aoidos-media` FFmpeg/`libass` 帧解码循环、`cpal` 音频流与 `wgpu` GPU 渲染管线。
+已完成：
+- `xtask fetch-sdk` 真实 SHA-256 校验与原子解压；
+- `echo-media::PlaybackPipeline` 双解复用有界队列（视频/音频/16kHz Mono AI 预读）与无 SDK 时的优雅软件降级；
+- `echo-render::FrameComposer` 全像素格式支持（`Rgba8` / `Nv12` / `Yuv420p` / `P010` + ASS RGBA 叠加）；
+- `echo-audio::SharedAudioBridge` 非阻塞实时回调桥接；
+- `echo-app` 桌面播放主循环（`PlayerController::step_playback` 由音频缓冲驱动主时钟、自动载入同目录 `.srt`/`.ass`/`.ssa`）、英文锚定分语言表（`en`/`zh-Hans`/`zh-Hant`）、模块化 Slint UI 拆解与 `aoidos-platform`（`file-publication` + `crash-reporting`）接入。
+
+剩余项：待 `aoidos-sdk` 发布正式 Release 后在 `aoidos-kit::aoidos-media` 补齐真实 FFmpeg/`libass` 帧解码循环，并接入 `cpal` 硬件音频设备与 `wgpu` GPU 纹理渲染。

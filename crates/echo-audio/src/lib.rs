@@ -4,6 +4,8 @@
 //! - 通过 [`AudioEngine`] 根据已消费采样帧数单调推进 [`echo_core::AudioMasterClock`]；
 //! - 严格遵守 L2 隔离：不依赖其他 L2 crate，不引入 `unsafe` 代码。
 
+use std::sync::{Arc, Mutex};
+
 use echo_core::{AudioMasterClock, PlaybackState};
 
 /// 音频输出流参数。
@@ -156,6 +158,12 @@ impl AudioEngine {
         self.muted = muted;
     }
 
+    /// 返回环形缓冲当前剩余可写入的 `f32` 采样槽位数。
+    #[must_use]
+    pub fn available_write(&self) -> usize {
+        self.ring.available_write()
+    }
+
     /// 写入解码后的交错 `f32` PCM 采样。
     pub fn enqueue_samples(&mut self, samples: &[f32]) -> usize {
         self.ring.push_slice(samples)
@@ -192,6 +200,66 @@ impl AudioEngine {
         }
 
         samples_read
+    }
+}
+
+/// 跨线程实时音频输出桥接器（供 `cpal` 等音频设备回调非阻塞消费）。
+///
+/// 回调路径使用 `try_lock`，在锁竞争时直接输出静音而不阻塞音频线程。
+#[derive(Debug, Clone)]
+pub struct SharedAudioBridge {
+    inner: Arc<Mutex<AudioEngine>>,
+}
+
+impl SharedAudioBridge {
+    #[must_use]
+    pub fn new(spec: AudioOutputSpec) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(AudioEngine::new(spec))),
+        }
+    }
+
+    pub fn enqueue_samples(&self, samples: &[f32]) -> usize {
+        self.inner
+            .lock()
+            .map_or(0, |mut guard| guard.enqueue_samples(samples))
+    }
+
+    pub fn reset_for_seek(&self, target_pts_ms: i64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.reset_for_seek(target_pts_ms);
+        }
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.set_volume(volume);
+        }
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.set_muted(muted);
+        }
+    }
+
+    #[must_use]
+    pub fn is_muted(&self) -> bool {
+        self.inner.lock().is_ok_and(|guard| guard.is_muted())
+    }
+
+    /// 非阻塞实时音频回调：若无法立即获取锁则输出全零静音，绝不阻塞实时线程。
+    pub fn render_callback_nonblocking(
+        &self,
+        output: &mut [f32],
+        clock: &mut AudioMasterClock,
+    ) -> usize {
+        if let Ok(mut guard) = self.inner.try_lock() {
+            guard.render_callback(output, clock)
+        } else {
+            output.fill(0.0);
+            0
+        }
     }
 }
 
@@ -243,5 +311,22 @@ mod tests {
         assert_eq!(engine.render_callback(&mut out, &mut clock), 200);
         assert!(out.iter().all(|&s| s == 0.0));
         assert_eq!(clock.pts_ms(), 5_100);
+    }
+
+    #[test]
+    fn shared_audio_bridge_runs_nonblocking_callback() {
+        let bridge = SharedAudioBridge::new(AudioOutputSpec {
+            sample_rate: 1_000,
+            channels: 2,
+        });
+        let mut clock = AudioMasterClock::new();
+        clock.play();
+        assert_eq!(bridge.enqueue_samples(&vec![0.25_f32; 100]), 100);
+        let mut out = vec![0.0_f32; 100];
+        assert_eq!(
+            bridge.render_callback_nonblocking(&mut out, &mut clock),
+            100
+        );
+        assert_eq!(clock.pts_ms(), 50);
     }
 }

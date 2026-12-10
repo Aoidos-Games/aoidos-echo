@@ -178,7 +178,7 @@ fn sync_ui_frame(
     delta_ms: i64,
 ) {
     let mut c = controller.borrow_mut();
-    if let Ok(Some(composed)) = c.step_demo_frame(delta_ms, 320, 180) {
+    if let Ok(Some(composed)) = c.step_playback(delta_ms, 320, 180) {
         let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
             &composed.rgba,
             composed.width,
