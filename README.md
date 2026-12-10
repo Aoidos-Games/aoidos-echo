@@ -4,7 +4,17 @@
 
 本项目采用三仓解耦模式：本仓库负责播放器本体、CLI 与桌面端交互（GPLv3），跨平台 LGPL FFmpeg + ISC `libass`、`ggml` 动态后端与双独立 AI Worker（`aoidos-asr-worker`、`aoidos-llm-worker`）由 `Aoidos-Games/aoidos-sdk`（Apache-2.0）预编译分发（通过 `sdk-lock.toml` 锁定），组织级纯 Rust 跨平台基础能力由 `Aoidos-Games/aoidos-kit`（Apache-2.0）提供。
 
-> 当前仓库处于**纯文档与架构规划阶段**，Cargo Workspace 与源码按[任务索引](ai-docs/task-index.md)分阶段落地。
+> 当前已完成 10 crate Cargo Workspace、Slint（`winit` + `FemtoVG`）模块化桌面窗口、双形态无头 CLI、英文锚点多语言表（`en` / `zh-Hans` / `zh-Hant`）、`fetch-sdk` SHA-256 校验与 `aoidos-sdk` 双 C++20 Sidecar 二进制帧 IPC 联调；后续任务见[任务索引](ai-docs/task-index.md)。
+
+## 快速开始
+
+```bash
+cargo echo                  # 启动桌面端窗口（等同 cargo run）
+cargo echo sub <video>      # 无头字幕任务（不初始化 GUI）
+cargo echo models           # 查看显存分级推荐与专用翻译模型预设
+cargo echo-cli --version    # 运行独立零 GUI 无头二进制
+cargo quality               # 格式、分层、Clippy、全量单测与 Git hooks 验证
+```
 
 | 入口 | 内容 |
 | --- | --- |
