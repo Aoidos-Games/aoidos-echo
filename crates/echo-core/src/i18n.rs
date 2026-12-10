@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 const EN_TOML: &str = include_str!("../i18n/en.toml");
-const ZH_CN_TOML: &str = include_str!("../i18n/zh-CN.toml");
+const ZH_HANS_TOML: &str = include_str!("../i18n/zh-Hans.toml");
+const ZH_HANT_TOML: &str = include_str!("../i18n/zh-Hant.toml");
 
 /// 支持的界面语言（默认与规范锚点为 [`Locale::En`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -12,8 +13,10 @@ pub enum Locale {
     /// English（规范锚点 `i18n/en.toml`）。
     #[default]
     En,
-    /// 简体中文（`i18n/zh-CN.toml`）。
-    ZhCn,
+    /// 简体中文（`i18n/zh-Hans.toml`）。
+    ZhHans,
+    /// 繁體中文（`i18n/zh-Hant.toml`）。
+    ZhHant,
 }
 
 impl Locale {
@@ -22,41 +25,51 @@ impl Locale {
     pub const fn tag(self) -> &'static str {
         match self {
             Self::En => "en",
-            Self::ZhCn => "zh-CN",
+            Self::ZhHans => "zh-Hans",
+            Self::ZhHant => "zh-Hant",
         }
     }
 
     /// 返回内置语言列表。
     #[must_use]
-    pub const fn all() -> [Self; 2] {
-        [Self::En, Self::ZhCn]
+    pub const fn all() -> [Self; 3] {
+        [Self::En, Self::ZhHans, Self::ZhHant]
     }
 
-    /// 从环境变量或用户配置字符串（如 `"zh_CN.UTF-8"`、`"zh-Hans"`、`"en-US"`）解析语言，
+    /// 从环境变量或用户配置字符串（如 `"zh_TW.UTF-8"`、`"zh-Hant"`、`"zh_CN.UTF-8"`、`"en-US"`）解析语言，
     /// 未识别时回退至规范锚点 [`Locale::En`]。
     #[must_use]
     pub fn from_tag(raw: &str) -> Self {
-        let lower = raw.trim().to_ascii_lowercase();
-        if lower.starts_with("zh") {
-            Self::ZhCn
+        let lower = raw.trim().to_ascii_lowercase().replace('_', "-");
+        if !lower.starts_with("zh") {
+            return Self::En;
+        }
+        if lower.contains("hant")
+            || lower.contains("-tw")
+            || lower.contains("-hk")
+            || lower.contains("-mo")
+        {
+            Self::ZhHant
         } else {
-            Self::En
+            Self::ZhHans
         }
     }
 
-    /// 在内置语言之间循环切换（供界面快捷切换按钮使用）。
+    /// 在内置语言之间循环切换（`EN` -> `简中` -> `繁中` -> `EN`）。
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::En => Self::ZhCn,
-            Self::ZhCn => Self::En,
+            Self::En => Self::ZhHans,
+            Self::ZhHans => Self::ZhHant,
+            Self::ZhHant => Self::En,
         }
     }
 
     fn raw_table(self) -> &'static str {
         match self {
             Self::En => EN_TOML,
-            Self::ZhCn => ZH_CN_TOML,
+            Self::ZhHans => ZH_HANS_TOML,
+            Self::ZhHant => ZH_HANT_TOML,
         }
     }
 }
@@ -208,11 +221,15 @@ mod tests {
     }
 
     #[test]
-    fn locale_defaults_to_english_and_loads_zh_cn() {
+    fn locale_defaults_to_english_and_loads_zh_hans_and_zh_hant() {
         assert_eq!(Locale::default(), Locale::En);
-        assert_eq!(Locale::from_tag("zh_CN.UTF-8"), Locale::ZhCn);
+        assert_eq!(Locale::from_tag("zh_CN.UTF-8"), Locale::ZhHans);
+        assert_eq!(Locale::from_tag("zh-Hans"), Locale::ZhHans);
+        assert_eq!(Locale::from_tag("zh_TW.UTF-8"), Locale::ZhHant);
+        assert_eq!(Locale::from_tag("zh-Hant-HK"), Locale::ZhHant);
         assert_eq!(Locale::from_tag("fr_FR"), Locale::En);
-        assert_eq!(UiStrings::for_locale(Locale::En).btn_play, "Play");
-        assert_eq!(UiStrings::for_locale(Locale::ZhCn).btn_play, "播放");
+        assert_eq!(UiStrings::for_locale(Locale::En).btn_pause, "Pause");
+        assert_eq!(UiStrings::for_locale(Locale::ZhHans).btn_pause, "暂停");
+        assert_eq!(UiStrings::for_locale(Locale::ZhHant).btn_pause, "暫停");
     }
 }
