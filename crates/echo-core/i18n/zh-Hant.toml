@@ -1,0 +1,14 @@
+# Aoidos Echo 介面語言包 — 繁體中文（zh-Hant，錨定 en.toml）
+
+window_title = "Aoidos Echo"
+no_media_title = "尚未載入媒體"
+status_badge = "離線 AI · 就緒"
+state_playing = "播放中"
+state_paused = "就緒 · 點擊播放"
+btn_play = "播放"
+btn_pause = "暫停"
+btn_seek_back = "-10s"
+btn_seek_forward = "+10s"
+btn_sound = "聲音"
+btn_muted = "靜音"
+locale_badge = "繁中"
