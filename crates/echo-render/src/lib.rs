@@ -169,11 +169,11 @@ impl FrameComposer {
             PixelFormat::Nv12 => {
                 convert_nv12_to_rgba(video, self.color_space, &mut rgba)?;
             }
-            PixelFormat::Yuv420p | PixelFormat::P010 => {
-                // 其他平面格式在软件回退中填充不透明黑底，实际桌面路径走 wgpu 着色器管线
-                for px in rgba.as_chunks_mut::<4>().0 {
-                    px[3] = 255;
-                }
+            PixelFormat::Yuv420p => {
+                convert_yuv420p_to_rgba(video, self.color_space, &mut rgba)?;
+            }
+            PixelFormat::P010 => {
+                convert_p010_to_rgba(video, self.color_space, &mut rgba)?;
             }
         }
 
@@ -229,18 +229,7 @@ fn convert_nv12_to_rgba(
             let u = (f32::from(uv_plane[uv_idx]) - 128.0) / 224.0;
             let v = (f32::from(uv_plane[uv_idx + 1]) - 128.0) / 224.0;
 
-            let (r, g, b) = match color_space {
-                ColorSpace::Bt709 => (
-                    y_val + 1.5748 * v,
-                    y_val - 0.18732 * u - 0.46812 * v,
-                    y_val + 1.8556 * u,
-                ),
-                ColorSpace::Bt2020 => (
-                    y_val + 1.4746 * v,
-                    y_val - 0.16455 * u - 0.57135 * v,
-                    y_val + 1.8814 * u,
-                ),
-            };
+            let (r, g, b) = yuv_to_rgb(y_val, u, v, color_space);
             let dst = (row * width + col) * 4;
             out_rgba[dst] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
             out_rgba[dst + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -249,6 +238,132 @@ fn convert_nv12_to_rgba(
         }
     }
     Ok(())
+}
+
+fn convert_yuv420p_to_rgba(
+    video: &VideoFrame,
+    color_space: ColorSpace,
+    out_rgba: &mut [u8],
+) -> Result<(), String> {
+    let width = video.width as usize;
+    let height = video.height as usize;
+    let (Some(y_plane), Some(u_plane), Some(v_plane)) = (
+        video.planes.first(),
+        video.planes.get(1),
+        video.planes.get(2),
+    ) else {
+        return Err("YUV420P 视频帧必须包含 Y、U、V 三个平面".into());
+    };
+    let uv_w = width.div_ceil(2);
+    let uv_h = height.div_ceil(2);
+    let y_stride = video.strides.first().copied().unwrap_or(width);
+    let u_stride = video.strides.get(1).copied().unwrap_or(uv_w);
+    let v_stride = video.strides.get(2).copied().unwrap_or(uv_w);
+    let y_req = y_stride
+        .checked_mul(height)
+        .ok_or_else(|| "YUV420P Y 平面长度溢出".to_owned())?;
+    let u_req = u_stride
+        .checked_mul(uv_h)
+        .ok_or_else(|| "YUV420P U 平面长度溢出".to_owned())?;
+    let v_req = v_stride
+        .checked_mul(uv_h)
+        .ok_or_else(|| "YUV420P V 平面长度溢出".to_owned())?;
+    if y_stride < width
+        || u_stride < uv_w
+        || v_stride < uv_w
+        || y_plane.len() < y_req
+        || u_plane.len() < u_req
+        || v_plane.len() < v_req
+    {
+        return Err("YUV420P 平面数据长度或步长不足".into());
+    }
+
+    for row in 0..height {
+        for col in 0..width {
+            let y_val = (f32::from(y_plane[row * y_stride + col]) - 16.0) / 219.0;
+            let u = (f32::from(u_plane[(row / 2) * u_stride + (col / 2)]) - 128.0) / 224.0;
+            let v = (f32::from(v_plane[(row / 2) * v_stride + (col / 2)]) - 128.0) / 224.0;
+            let (r, g, b) = yuv_to_rgb(y_val, u, v, color_space);
+            let dst = (row * width + col) * 4;
+            out_rgba[dst] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out_rgba[dst + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out_rgba[dst + 2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out_rgba[dst + 3] = 255;
+        }
+    }
+    Ok(())
+}
+
+fn convert_p010_to_rgba(
+    video: &VideoFrame,
+    color_space: ColorSpace,
+    out_rgba: &mut [u8],
+) -> Result<(), String> {
+    let width = video.width as usize;
+    let height = video.height as usize;
+    let (Some(y_plane), Some(uv_plane)) = (video.planes.first(), video.planes.get(1)) else {
+        return Err("P010 视频帧必须包含 Y 与 UV 两个 16-bit 平面".into());
+    };
+    let y_min_stride = width
+        .checked_mul(2)
+        .ok_or_else(|| "P010 Y 行步长溢出".to_owned())?;
+    let uv_min_stride = width
+        .div_ceil(2)
+        .checked_mul(4)
+        .ok_or_else(|| "P010 UV 行步长溢出".to_owned())?;
+    let y_stride = video.strides.first().copied().unwrap_or(y_min_stride);
+    let uv_stride = video.strides.get(1).copied().unwrap_or(uv_min_stride);
+    let uv_h = height.div_ceil(2);
+    let y_req = y_stride
+        .checked_mul(height)
+        .ok_or_else(|| "P010 Y 平面长度溢出".to_owned())?;
+    let uv_req = uv_stride
+        .checked_mul(uv_h)
+        .ok_or_else(|| "P010 UV 平面长度溢出".to_owned())?;
+    if y_stride < y_min_stride
+        || uv_stride < uv_min_stride
+        || y_plane.len() < y_req
+        || uv_plane.len() < uv_req
+    {
+        return Err("P010 平面数据长度或步长不足".into());
+    }
+
+    for row in 0..height {
+        for col in 0..width {
+            let y_off = row * y_stride + col * 2;
+            let y10 = u16::from_le_bytes([y_plane[y_off], y_plane[y_off + 1]]) >> 6;
+            let uv_off = (row / 2) * uv_stride + (col / 2) * 4;
+            let u10 = u16::from_le_bytes([uv_plane[uv_off], uv_plane[uv_off + 1]]) >> 6;
+            let v10 = u16::from_le_bytes([uv_plane[uv_off + 2], uv_plane[uv_off + 3]]) >> 6;
+
+            // 10-bit Studio Range：Y [64..940]，UV [64..960] 中心 512
+            let y_val = (f32::from(y10) - 64.0) / 876.0;
+            let u = (f32::from(u10) - 512.0) / 896.0;
+            let v = (f32::from(v10) - 512.0) / 896.0;
+            let (r, g, b) = yuv_to_rgb(y_val, u, v, color_space);
+            let dst = (row * width + col) * 4;
+            out_rgba[dst] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out_rgba[dst + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out_rgba[dst + 2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out_rgba[dst + 3] = 255;
+        }
+    }
+    Ok(())
+}
+
+fn yuv_to_rgb(y_val: f32, u: f32, v: f32, color_space: ColorSpace) -> (f32, f32, f32) {
+    match color_space {
+        ColorSpace::Bt709 => (
+            y_val + 1.5748 * v,
+            y_val - 0.18732 * u - 0.46812 * v,
+            y_val + 1.8556 * u,
+        ),
+        ColorSpace::Bt2020 => (
+            y_val + 1.4746 * v,
+            y_val - 0.16455 * u - 0.57135 * v,
+            y_val + 1.8814 * u,
+        ),
+    }
 }
 
 fn blend_ass_slice(canvas: &mut [u8], canvas_w: usize, canvas_h: usize, slice: &RgbaBitmapSlice) {
@@ -364,5 +479,60 @@ mod tests {
         assert_eq!(&composed.rgba[0..4], &[255, 0, 0, 255]);
         // (1, 0) 保留纯白背景
         assert_eq!(&composed.rgba[4..8], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn composer_converts_yuv420p_and_p010_white_frames() {
+        let mut composer = FrameComposer::new(ColorSpace::Bt2020);
+        // 2x2 纯白 YUV420P
+        let yuv = VideoFrame {
+            pts: Pts::from_millis(200),
+            width: 2,
+            height: 2,
+            format: PixelFormat::Yuv420p,
+            backend: HwAccelBackend::Software,
+            planes: vec![vec![235; 4], vec![128], vec![128]],
+            strides: vec![2, 1, 1],
+        };
+        let composed_yuv = match composer.compose(&yuv, &[]) {
+            Ok(v) => v,
+            Err(err) => panic!("YUV420P 转换失败：{err}"),
+        };
+        assert_eq!(&composed_yuv.rgba[0..4], &[255, 255, 255, 255]);
+
+        // 2x2 纯白 P010（Y10=940 -> <<6, U10=V10=512 -> <<6）
+        let y_le = (940_u16 << 6).to_le_bytes();
+        let uv_le = (512_u16 << 6).to_le_bytes();
+        let p010 = VideoFrame {
+            pts: Pts::from_millis(300),
+            width: 2,
+            height: 2,
+            format: PixelFormat::P010,
+            backend: HwAccelBackend::Software,
+            planes: vec![
+                vec![
+                    y_le[0], y_le[1], y_le[0], y_le[1], y_le[0], y_le[1], y_le[0], y_le[1],
+                ],
+                vec![uv_le[0], uv_le[1], uv_le[0], uv_le[1]],
+            ],
+            strides: vec![4, 4],
+        };
+        let composed_p010 = match composer.compose(&p010, &[]) {
+            Ok(v) => v,
+            Err(err) => panic!("P010 转换失败：{err}"),
+        };
+        assert_eq!(&composed_p010.rgba[0..4], &[255, 255, 255, 255]);
+
+        // 3x3 奇数尺寸 + 填充步长（padded stride）边界验证
+        let odd_yuv = VideoFrame {
+            pts: Pts::from_millis(400),
+            width: 3,
+            height: 3,
+            format: PixelFormat::Yuv420p,
+            backend: HwAccelBackend::Software,
+            planes: vec![vec![235; 4 * 3], vec![128; 4 * 2], vec![128; 4 * 2]],
+            strides: vec![4, 4, 4],
+        };
+        assert!(composer.compose(&odd_yuv, &[]).is_ok());
     }
 }

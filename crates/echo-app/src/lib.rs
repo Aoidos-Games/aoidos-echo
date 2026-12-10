@@ -6,11 +6,11 @@
 
 use std::path::PathBuf;
 
-use aoidos_media::{RgbaBitmapSlice, VideoFrame};
+use aoidos_media::{HwAccelBackend, Pts, RgbaBitmapSlice, VideoFrame};
 use echo_audio::{AudioEngine, AudioOutputSpec};
 use echo_core::{AudioMasterClock, PlaybackState, SubtitleIndex, SubtitleSegment};
 use echo_ipc::{SidecarClient, WorkerKind};
-use echo_media::{DualDemuxConfig, SubtitleOverlayEngine};
+use echo_media::{DualDemuxConfig, PlaybackPipeline, SubtitleOverlayEngine};
 use echo_render::{
     ColorSpace, ComposedRgbaFrame, FrameComposer, FrameSyncDecision, evaluate_frame_sync,
 };
@@ -55,6 +55,7 @@ pub struct PlayerController {
     composer: FrameComposer,
     overlay: SubtitleOverlayEngine,
     demux_config: DualDemuxConfig,
+    pipeline: Option<PlaybackPipeline>,
     subtitles: SubtitleIndex,
     asr_worker: Option<SidecarClient>,
     llm_worker: Option<SidecarClient>,
@@ -77,6 +78,7 @@ impl PlayerController {
             composer: FrameComposer::new(ColorSpace::Bt709),
             overlay: SubtitleOverlayEngine::null(),
             demux_config: DualDemuxConfig::default(),
+            pipeline: None,
             subtitles: SubtitleIndex::new(),
             asr_worker: None,
             llm_worker: None,
@@ -97,6 +99,34 @@ impl PlayerController {
 
     pub fn open_video(&mut self, path: PathBuf) {
         let srt_candidate = path.with_extension("srt");
+        let ass_candidate = path.with_extension("ass");
+        let ssa_candidate = path.with_extension("ssa");
+        let mut pipe = PlaybackPipeline::open_or_fallback(&path, self.demux_config.clone());
+
+        // 切换视频时重置旧 ASS 字幕引擎，避免前一部视频的特效字幕残留
+        self.overlay = SubtitleOverlayEngine::null();
+        if let Some(vs) = pipe.info().video_streams.first() {
+            let _ = self.overlay.resize(vs.width, vs.height);
+        }
+
+        // 按新视频的音频流规格同步音频引擎（保留当前音量与静音状态）
+        if let Some(as_info) = pipe.info().audio_streams.first()
+            && as_info.sample_rate > 0
+            && as_info.channels > 0
+        {
+            let vol = self.audio.volume();
+            let muted = self.audio.is_muted();
+            self.audio = AudioEngine::new(AudioOutputSpec {
+                sample_rate: as_info.sample_rate,
+                channels: as_info.channels,
+            });
+            self.audio.set_volume(vol);
+            self.audio.set_muted(muted);
+        }
+
+        let _ = pipe.pump_playback();
+        self.pipeline = Some(pipe);
+
         let idx = self.playlist.len();
         self.playlist.push(path);
         self.current_index = Some(idx);
@@ -114,6 +144,29 @@ impl PlayerController {
                 self.subtitles.insert(seg);
             }
         }
+
+        // 若同目录存在同名外挂 .ass / .ssa，自动载入特效字幕渲染引擎
+        if let Ok(ass_bytes) =
+            std::fs::read(&ass_candidate).or_else(|_| std::fs::read(&ssa_candidate))
+        {
+            let _ = self.overlay.load_ass(&ass_bytes);
+        }
+    }
+
+    /// 返回当前播放管线实际生效的解码后端（硬解或软件回退）。
+    #[must_use]
+    pub fn active_backend(&self) -> HwAccelBackend {
+        self.pipeline
+            .as_ref()
+            .map_or(HwAccelBackend::Software, PlaybackPipeline::active_backend)
+    }
+
+    /// 若当前处于媒体管线降级模式，返回降级原因摘要。
+    #[must_use]
+    pub fn pipeline_fallback_reason(&self) -> Option<&str> {
+        self.pipeline
+            .as_ref()
+            .and_then(PlaybackPipeline::fallback_reason)
     }
 
     /// 载入内置演示双语字幕时间轴（未打开外部字幕时用于预览实时字幕切换与播控联动）。
@@ -173,6 +226,92 @@ impl PlayerController {
         self.audio.set_muted(muted);
     }
 
+    /// 按桌面定时帧间隔驱动完整播放闭环：
+    /// 若已打开媒体管线，则由音频环形缓冲推进主时钟并从双解复用管线按音画同步容差取帧合成；
+    /// 否则回退至欢迎页演示帧。
+    pub fn step_playback(
+        &mut self,
+        delta_ms: i64,
+        fallback_w: u32,
+        fallback_h: u32,
+    ) -> Result<Option<ComposedRgbaFrame>, String> {
+        let Some(mut pipe) = self.pipeline.take() else {
+            return self.step_demo_frame(delta_ms, fallback_w, fallback_h);
+        };
+
+        let _ = pipe.pump_playback();
+        let _ = pipe.pump_ai_prefetch(&self.clock);
+
+        if self.clock.state() == PlaybackState::Playing && delta_ms > 0 {
+            // 先 peek 确认环形缓冲有足够空间再出队，避免半包丢弃与声道错位
+            while let Some(chunk) = pipe.peek_audio_chunk() {
+                if self.audio.available_write() < chunk.samples.len() {
+                    break;
+                }
+                if let Some(popped) = pipe.pop_audio_chunk() {
+                    let _ = self.audio.enqueue_samples(&popped.samples);
+                }
+            }
+            let spec = self.audio.spec();
+            let frames = ((u64::from(spec.sample_rate) * (delta_ms as u64)) / 1_000) as usize;
+            let sample_count = frames.saturating_mul(usize::from(spec.channels.max(1)));
+            let mut mix_buf = vec![0.0_f32; sample_count];
+            let consumed = self.audio.render_callback(&mut mix_buf, &mut self.clock);
+            if consumed == 0 {
+                let scaled =
+                    ((delta_ms as f64) * f64::from(self.clock.playback_rate())).round() as i64;
+                let next_pts = self.clock.pts_ms().saturating_add(scaled);
+                self.clock.advance_to(next_pts);
+                // 同步重置音频基准，避免音频恢复后主时钟回跳
+                self.audio.reset_for_seek(next_pts);
+            }
+        }
+
+        // 按音频主时钟丢弃过期帧并在命中呈现窗口时合成；无论是否出错都保证归还 self.pipeline
+        let mut result: Result<Option<ComposedRgbaFrame>, String> = Ok(None);
+        let mut pump_retries = 0_u8;
+        loop {
+            let Some(front) = pipe.peek_video_frame() else {
+                if pump_retries < 2 {
+                    pump_retries += 1;
+                    if let Ok(stats) = pipe.pump_playback()
+                        && stats.video_frames_queued > 0
+                    {
+                        continue;
+                    }
+                }
+                break;
+            };
+            match evaluate_frame_sync(front.pts, &self.clock, 20) {
+                FrameSyncDecision::DropLate => {
+                    let _ = pipe.pop_video_frame();
+                }
+                FrameSyncDecision::PresentNow => {
+                    if let Some(frame) = pipe.pop_video_frame() {
+                        result = self.try_present_video_frame(&frame, &[]);
+                    }
+                    break;
+                }
+                FrameSyncDecision::WaitMs(_) => {
+                    // Seek 或打开首帧预览（delta_ms == 0）时直接展示下一可用帧，避免暂停态残留旧画面
+                    if delta_ms == 0
+                        && let Some(frame) = pipe.pop_video_frame()
+                    {
+                        let mut combined = Vec::new();
+                        if let Ok(extra) = self.overlay.render_at(frame.pts.as_millis()) {
+                            combined.extend(extra);
+                        }
+                        result = self.composer.compose(&frame, &combined).map(Some);
+                    }
+                    break;
+                }
+            }
+        }
+
+        self.pipeline = Some(pipe);
+        result
+    }
+
     /// 按桌面定时帧间隔推进播放主时钟，并合成当前时刻的视频+字幕 RGBA8 帧。
     pub fn step_demo_frame(
         &mut self,
@@ -209,9 +348,14 @@ impl PlayerController {
 
     /// 响应 Seek：递增会话代际号、向双 Sidecar 发送 `CancelJob` 抢占重置并清空音频缓冲。
     pub fn seek_ms(&mut self, target_ms: i64) -> u64 {
-        let gen_id = self.clock.seek(target_ms);
+        let clamped = target_ms.max(0);
+        let gen_id = self.clock.seek(clamped);
         self.subtitles.set_min_generation(gen_id);
-        self.audio.reset_for_seek(target_ms);
+        self.audio.reset_for_seek(clamped);
+        if let Some(pipe) = self.pipeline.as_mut() {
+            let _ = pipe.seek(Pts::from_millis(clamped));
+            let _ = pipe.pump_playback();
+        }
         if let Some(asr) = self.asr_worker.as_mut() {
             let _ = asr.cancel_job();
         }
@@ -319,5 +463,14 @@ mod tests {
             Err(err) => panic!("帧合成失败：{err}"),
         };
         assert!(presented.is_some());
+
+        // 验证 step_playback 驱动双解复用管线与音频主时钟推进
+        let stepped = match player.step_playback(33, 320, 180) {
+            Ok(v) => v,
+            Err(err) => panic!("播放步进失败：{err}"),
+        };
+        assert!(stepped.is_some());
+        assert!(player.pts_ms() >= 2_000);
+        assert_eq!(player.active_backend(), HwAccelBackend::Software);
     }
 }

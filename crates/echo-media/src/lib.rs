@@ -10,6 +10,10 @@ use aoidos_media::{
 use aoidos_platform::host::HOST_OS;
 use echo_core::AudioMasterClock;
 
+pub mod pipeline;
+
+pub use pipeline::{PlaybackPipeline, PumpStats, QueueBounds, SyntheticMediaDecoder};
+
 /// AI 预读解复用器默认超前播放窗口（毫秒，契约区间 15–30 秒）。
 pub const DEFAULT_PREFETCH_LOOKAHEAD_MS: i64 = 20_000;
 

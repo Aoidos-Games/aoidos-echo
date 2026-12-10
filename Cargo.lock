@@ -107,7 +107,7 @@ checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 [[package]]
 name = "aoidos-media"
 version = "0.1.0"
-source = "git+https://github.com/Aoidos-Games/aoidos-kit?rev=a9d6de4#a9d6de4447285bca9ff8b82deb00fc50ecef1515"
+source = "git+https://github.com/Aoidos-Games/aoidos-kit?rev=edb5323#edb53237fc60f67ba0da9379fedc6a7263407fe6"
 dependencies = [
  "aoidos-platform",
 ]
@@ -115,7 +115,7 @@ dependencies = [
 [[package]]
 name = "aoidos-platform"
 version = "0.1.0"
-source = "git+https://github.com/Aoidos-Games/aoidos-kit?rev=a9d6de4#a9d6de4447285bca9ff8b82deb00fc50ecef1515"
+source = "git+https://github.com/Aoidos-Games/aoidos-kit?rev=edb5323#edb53237fc60f67ba0da9379fedc6a7263407fe6"
 dependencies = [
  "libc",
  "rustix 1.1.6",
@@ -125,7 +125,7 @@ dependencies = [
 [[package]]
 name = "aoidos-xtask"
 version = "0.1.0"
-source = "git+https://github.com/Aoidos-Games/aoidos-kit?rev=a9d6de4#a9d6de4447285bca9ff8b82deb00fc50ecef1515"
+source = "git+https://github.com/Aoidos-Games/aoidos-kit?rev=edb5323#edb53237fc60f67ba0da9379fedc6a7263407fe6"
 dependencies = [
  "aoidos-platform",
  "serde_json",
@@ -144,7 +144,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
  "x11rb",
 ]
 
@@ -350,7 +350,7 @@ dependencies = [
  "regex",
  "rustc-hash 2.1.4",
  "shlex",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1034,7 +1034,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3565,7 +3565,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4130,7 +4130,7 @@ dependencies = [
  "getrandom",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4941,7 +4941,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
