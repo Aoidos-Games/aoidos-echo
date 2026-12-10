@@ -1,0 +1,14 @@
+# Aoidos Echo 界面语言包 — 简体中文（锚定 en.toml）
+
+window_title = "Aoidos Echo"
+no_media_title = "未加载媒体"
+status_badge = "离线 AI · 就绪"
+state_playing = "播放中"
+state_paused = "就绪 · 点击播放"
+btn_play = "播放"
+btn_pause = "暂停"
+btn_seek_back = "-10s"
+btn_seek_forward = "+10s"
+btn_sound = "声音"
+btn_muted = "静音"
+locale_badge = "中文"
