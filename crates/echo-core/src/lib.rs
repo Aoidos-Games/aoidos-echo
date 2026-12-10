@@ -2,6 +2,13 @@
 //!
 //! 本 crate 属于 L1 领域核心，仅依赖 `aoidos-platform`，禁止引入媒体、GPU、音频设备或 GUI 依赖。
 
+pub mod cache;
+
+pub use cache::{
+    FINGERPRINT_WINDOW_BYTES, Glossary, MediaFingerprint, deserialize_segments_cache,
+    serialize_segments_cache,
+};
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

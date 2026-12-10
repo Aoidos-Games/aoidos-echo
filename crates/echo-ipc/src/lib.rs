@@ -4,6 +4,10 @@
 //! 线协议格式：`[u32_le payload_len][u8 frame_type][payload]`（`stdout` 专用于二进制帧，
 //! `stderr` 专用于 JSON Lines 诊断日志）。
 
+pub mod client;
+
+pub use client::SidecarClient;
+
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -79,13 +83,18 @@ pub struct Frame {
     pub payload: Vec<u8>,
 }
 
-/// IPC 协议编解码错误。
+/// IPC 协议编解码与子进程通信错误。
 #[derive(Debug)]
 pub enum IpcError {
     Io(io::Error),
     PayloadTooLarge(usize),
     UnknownFrameType(u8),
     UnalignedPcmBytes(usize),
+    UnexpectedReply {
+        expected: FrameType,
+        actual: FrameType,
+        detail: String,
+    },
 }
 
 impl fmt::Display for IpcError {
@@ -99,6 +108,14 @@ impl fmt::Display for IpcError {
             Self::UnalignedPcmBytes(len) => {
                 write!(f, "f32 PCM 字节长度未按 4 字节对齐：{len}")
             }
+            Self::UnexpectedReply {
+                expected,
+                actual,
+                detail,
+            } => write!(
+                f,
+                "Sidecar 返回非预期帧类型：预期 {expected:?}，实际 {actual:?}（{detail}）"
+            ),
         }
     }
 }
