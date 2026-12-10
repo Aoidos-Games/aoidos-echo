@@ -5,6 +5,7 @@ members = [
     "crates/echo-media",
     "crates/echo-audio",
     "crates/echo-render",
+    "crates/echo-models",
     "crates/echo-cli",
     "crates/echo-app",
     "crates/echo-cli-bin",

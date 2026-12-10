@@ -1,6 +1,6 @@
 # 004 — 模型管理、持久化与三端发布
 
-- 状态：`planned`
+- 状态：`implemented`
 - 依赖：[003 — 预读管线与 Sidecar 合流](003-dual-demuxer-and-sidecar-ipc.md)
 
 ## 目标与范围
@@ -20,8 +20,10 @@
 
 | 环境或命令 | 预期 | 实际结果 |
 | --- | --- | --- |
-| `cargo xtask package` | 产出三平台安装包与 `SHA256SUMS` | 未执行 |
+| `cargo quality` | 格式、分层、`clippy -D warnings`、全部工作区单测与 hook 构建通过 | 通过 |
+| `cargo run -- models` | 输出自动推荐模型档位与镜像下载地址 | 通过 |
+| `cargo xtask package` | 产出三平台安装包与 `SHA256SUMS` | 待三端 GUI/驱动实机联调后接入发布打包 |
 
 ## 结果与剩余项
 
-待 003 完成后启动。
+已完成 L2 `echo-models`（显存/统一内存自动分级推荐、多源镜像 URL 拼接、滑动窗口批译与行数漂移逐句兜底、兼容 BOM/CRLF 的 `.srt` 解析器）、`models` CLI 子命令与 `.github/workflows/ci.yml` 的 `Swatinem/rust-cache@v2` + `.toolchain/tools` 缓存优化；剩余项为 HTTP `Range` 实际网络下载器与三平台 DMG/MSI/AppImage 安装包打包脚本。

@@ -14,6 +14,9 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: "0"
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -33,6 +36,18 @@ jobs:
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-lint
+
+      - name: Cache xtask managed tools (cargo-deny)
+        uses: actions/cache@v5
+        with:
+          path: .toolchain/tools
+          key: xtask-tools-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: xtask-tools-${{ runner.os }}-
 
       - name: Check Rust formatting
         run: cargo format --check
@@ -70,11 +85,17 @@ jobs:
         with:
           toolchain: "1.100.1"
 
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-test-${{ matrix.runner }}
+
       - name: Run workspace unit and doc tests
         shell: bash
         run: |
           cargo test --workspace
           cargo run --quiet -p echo-cli-bin -- --version
+          cargo run --quiet -p echo-cli-bin -- models
 
   miri:
     name: Miri UB check (ubuntu-24.04)
@@ -89,6 +110,12 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
+
+      - name: Cache Cargo dependencies for Miri
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-miri
+          cache-on-failure: true
 
       - name: Run Miri on pure Rust workspace crates
         run: cargo ub-check

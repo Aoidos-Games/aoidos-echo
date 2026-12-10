@@ -51,6 +51,7 @@ dependencies = [
  "echo-core",
  "echo-ipc",
  "echo-media",
+ "echo-models",
 ]
 
 [[package]]
@@ -76,6 +77,14 @@ name = "echo-media"
 version = "0.1.0"
 dependencies = [
  "aoidos-media",
+ "aoidos-platform",
+ "echo-core",
+]
+
+[[package]]
+name = "echo-models"
+version = "0.1.0"
+dependencies = [
  "aoidos-platform",
  "echo-core",
 ]

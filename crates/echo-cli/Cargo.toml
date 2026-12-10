@@ -11,6 +11,7 @@ description = "aoidos-echo 共享无头批处理 CLI 引擎（零 GUI / Slint / 
 echo-core = { path = "../echo-core" }
 echo-ipc = { path = "../echo-ipc" }
 echo-media = { path = "../echo-media" }
+echo-models = { path = "../echo-models" }
 
 [lints]
 workspace = true

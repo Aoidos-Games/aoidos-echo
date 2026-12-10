@@ -1,0 +1,15 @@
+[package]
+name = "echo-models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "aoidos-echo 模型管理与离线翻译适配层：显存分级、多源镜像清单、滑动窗口批译与 .srt 解析"
+
+[dependencies]
+aoidos-platform.workspace = true
+echo-core = { path = "../echo-core" }
+
+[lints]
+workspace = true
