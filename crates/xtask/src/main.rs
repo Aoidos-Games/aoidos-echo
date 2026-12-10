@@ -37,9 +37,34 @@ const LAYERING_POLICY: LayeringPolicy = LayeringPolicy {
             zero_required_dependencies: false,
         },
         LayerSpec {
+            package: "echo-audio",
+            rank: 2,
+            allowed: &["echo-core"],
+            zero_required_dependencies: false,
+        },
+        LayerSpec {
+            package: "echo-render",
+            rank: 2,
+            allowed: &["echo-core"],
+            zero_required_dependencies: false,
+        },
+        LayerSpec {
             package: "echo-cli",
             rank: 3,
             allowed: &["echo-core", "echo-ipc", "echo-media"],
+            zero_required_dependencies: false,
+        },
+        LayerSpec {
+            package: "echo-app",
+            rank: 4,
+            allowed: &[
+                "echo-core",
+                "echo-ipc",
+                "echo-media",
+                "echo-audio",
+                "echo-render",
+                "echo-cli",
+            ],
             zero_required_dependencies: false,
         },
         LayerSpec {
@@ -70,7 +95,15 @@ const LAYERING_POLICY: LayeringPolicy = LayeringPolicy {
 };
 
 const MIRI_SPEC: MiriSpec<'static> = MiriSpec {
-    lib_packages: &["echo-core", "echo-ipc", "echo-media", "echo-cli"],
+    lib_packages: &[
+        "echo-core",
+        "echo-ipc",
+        "echo-media",
+        "echo-audio",
+        "echo-render",
+        "echo-cli",
+        "echo-app",
+    ],
     bin_targets: &[],
 };
 

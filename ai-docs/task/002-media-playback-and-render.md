@@ -1,6 +1,6 @@
 # 002 — 基础播放器：音画同步与 Slint/wgpu/libass 桥接
 
-- 状态：`planned`
+- 状态：`implemented`
 - 依赖：[001 — Workspace 骨架与 `xtask fetch-sdk`](001-workspace-and-sdk-fetch.md)
 
 ## 目标与范围
@@ -21,8 +21,9 @@
 
 | 环境或命令 | 预期 | 实际结果 |
 | --- | --- | --- |
-| `cargo quality` | 全量检查通过 | 未执行 |
+| `cargo quality` | 格式、分层检查、`clippy -D warnings`、工作区全部单测与 hook 构建通过 | 通过 |
+| `cargo run --quiet -p echo-app -- --version` / `sub` | `sub`/`--version` 在初始化 GUI 前直通 `echo-cli` | 通过 |
 
 ## 结果与剩余项
 
-待 001 完成后启动。
+已完成 `echo-audio`、`echo-render`（含 BT.709/BT.2020 NV12、P010 与 ASS 叠加 WGSL 着色器及纯 Rust RGBA8 软合成回退）与 `echo-app`（`PlayerController`、`ui/main.slint` 与无头 `sub` 分发），并纳入 `xtask` 分层门禁与 `MIRI_SPEC`；剩余项为桌面图形/音频驱动实机联调（接入 `wgpu` 表面、`cpal` 音频流与 Slint 运行时渲染循环）。

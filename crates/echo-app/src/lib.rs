@@ -1,0 +1,218 @@
+//! `echo-app`：L4 桌面播放器组合根。
+//!
+//! - 终端传入 `sub` 子命令时，在初始化任何 GUI/窗口系统前直接分发至 [`echo_cli`]；
+//! - 桌面播放模式由 [`PlayerController`] 统一装配主时钟、音频引擎、视频/ASS 合成器、
+//!   双解复用预读策略、播放列表与字幕区间索引。
+
+use std::path::PathBuf;
+
+use aoidos_media::{RgbaBitmapSlice, VideoFrame};
+use echo_audio::{AudioEngine, AudioOutputSpec};
+use echo_core::{AudioMasterClock, PlaybackState, SubtitleIndex, SubtitleSegment};
+use echo_ipc::WorkerKind;
+use echo_media::{DualDemuxConfig, SubtitleOverlayEngine};
+use echo_render::{
+    ColorSpace, ComposedRgbaFrame, FrameComposer, FrameSyncDecision, evaluate_frame_sync,
+};
+
+/// 声明式 Slint 主窗口源码（供桌面端 Slint 编译与校验引用）。
+pub const MAIN_SLINT_UI: &str = include_str!("../ui/main.slint");
+
+/// 主程序启动模式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchMode {
+    /// 终端直通无头 CLI（不初始化 Slint/窗口系统）。
+    HeadlessCli(echo_cli::CliCommand),
+    /// 启动桌面播放器 GUI（可选携带待打开视频路径）。
+    DesktopGui { initial_video: Option<PathBuf> },
+}
+
+/// 根据命令行参数决定进入无头 CLI 模式还是桌面 GUI 模式。
+pub fn resolve_launch_mode<I, S>(args: I) -> Result<LaunchMode, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let tokens: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    match tokens.first().map(String::as_str) {
+        None => Ok(LaunchMode::DesktopGui {
+            initial_video: None,
+        }),
+        Some("sub" | "-V" | "--version" | "-h" | "--help") => {
+            Ok(LaunchMode::HeadlessCli(echo_cli::parse_args(tokens)?))
+        }
+        Some(flag) if flag.starts_with('-') => Err(format!("未知参数：{flag}")),
+        Some(path) => Ok(LaunchMode::DesktopGui {
+            initial_video: Some(PathBuf::from(path)),
+        }),
+    }
+}
+
+/// 桌面播放器状态与子系统组合根。
+pub struct PlayerController {
+    clock: AudioMasterClock,
+    audio: AudioEngine,
+    composer: FrameComposer,
+    overlay: SubtitleOverlayEngine,
+    demux_config: DualDemuxConfig,
+    subtitles: SubtitleIndex,
+    playlist: Vec<PathBuf>,
+    current_index: Option<usize>,
+}
+
+impl Default for PlayerController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlayerController {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            clock: AudioMasterClock::new(),
+            audio: AudioEngine::new(AudioOutputSpec::default()),
+            composer: FrameComposer::new(ColorSpace::Bt709),
+            overlay: SubtitleOverlayEngine::null(),
+            demux_config: DualDemuxConfig::default(),
+            subtitles: SubtitleIndex::new(),
+            playlist: Vec::new(),
+            current_index: None,
+        }
+    }
+
+    pub fn open_video(&mut self, path: PathBuf) {
+        let idx = self.playlist.len();
+        self.playlist.push(path);
+        self.current_index = Some(idx);
+        let gen_id = self.clock.seek(0);
+        self.subtitles.set_min_generation(gen_id);
+        self.audio.reset_for_seek(0);
+        self.clock.play();
+    }
+
+    #[must_use]
+    pub fn current_video(&self) -> Option<&PathBuf> {
+        self.current_index.and_then(|idx| self.playlist.get(idx))
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> PlaybackState {
+        self.clock.state()
+    }
+
+    pub fn toggle_play_pause(&mut self) {
+        match self.clock.state() {
+            PlaybackState::Playing => self.clock.pause(),
+            PlaybackState::Paused | PlaybackState::Stopped => self.clock.play(),
+        }
+    }
+
+    /// 响应 Seek：递增会话代际号、清空音频缓冲并返回新代际号。
+    pub fn seek_ms(&mut self, target_ms: i64) -> u64 {
+        let gen_id = self.clock.seek(target_ms);
+        self.subtitles.set_min_generation(gen_id);
+        self.audio.reset_for_seek(target_ms);
+        gen_id
+    }
+
+    #[must_use]
+    pub fn prefetch_target_ms(&self) -> i64 {
+        self.demux_config.prefetch_target_ms(&self.clock)
+    }
+
+    pub fn push_subtitle(&mut self, segment: SubtitleSegment) -> bool {
+        self.subtitles.insert(segment)
+    }
+
+    #[must_use]
+    pub fn active_subtitles(&self) -> Vec<&SubtitleSegment> {
+        self.subtitles.active_at(self.clock.pts_ms())
+    }
+
+    /// 按音频主时钟同步并合成一帧视频 + ASS 特效字幕。
+    pub fn try_present_video_frame(
+        &mut self,
+        frame: &VideoFrame,
+        ass_slices: &[RgbaBitmapSlice],
+    ) -> Result<Option<ComposedRgbaFrame>, String> {
+        match evaluate_frame_sync(frame.pts, &self.clock, 20) {
+            FrameSyncDecision::DropLate | FrameSyncDecision::WaitMs(_) => Ok(None),
+            FrameSyncDecision::PresentNow => {
+                let mut combined = ass_slices.to_vec();
+                if let Ok(extra) = self.overlay.render_at(frame.pts.as_millis()) {
+                    combined.extend(extra);
+                }
+                self.composer.compose(frame, &combined).map(Some)
+            }
+        }
+    }
+
+    /// 返回组合根关联的两个独立 Sidecar 可执行文件名。
+    #[must_use]
+    pub fn worker_binaries() -> [String; 2] {
+        [
+            WorkerKind::Asr.binary_filename(),
+            WorkerKind::Llm.binary_filename(),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aoidos_media::{HwAccelBackend, PixelFormat, Pts};
+
+    use super::*;
+
+    #[test]
+    fn sub_command_routes_to_headless_cli_before_gui() {
+        let mode = resolve_launch_mode(["--version"]);
+        assert!(matches!(
+            mode,
+            Ok(LaunchMode::HeadlessCli(echo_cli::CliCommand::Version))
+        ));
+
+        let gui = resolve_launch_mode(["demo.mkv"]);
+        assert_eq!(
+            gui,
+            Ok(LaunchMode::DesktopGui {
+                initial_video: Some(PathBuf::from("demo.mkv"))
+            })
+        );
+        assert!(MAIN_SLINT_UI.contains("EchoMainWindow"));
+    }
+
+    #[test]
+    fn player_controller_coordinates_seek_subtitles_and_frame_presentation() {
+        let mut player = PlayerController::new();
+        player.open_video(PathBuf::from("sample.mkv"));
+        assert_eq!(player.state(), PlaybackState::Playing);
+        assert_eq!(player.current_video(), Some(&PathBuf::from("sample.mkv")));
+
+        let gen_id = player.seek_ms(2_000);
+        assert!(player.prefetch_target_ms() >= 17_000);
+        assert!(player.push_subtitle(SubtitleSegment {
+            start_ms: 1_500,
+            end_ms: 3_000,
+            source_text: "hello".into(),
+            translated_text: Some("你好".into()),
+            generation: gen_id,
+        }));
+        assert_eq!(player.active_subtitles().len(), 1);
+
+        let frame = VideoFrame {
+            pts: Pts::from_millis(2_005),
+            width: 2,
+            height: 2,
+            format: PixelFormat::Rgba8,
+            backend: HwAccelBackend::Software,
+            planes: vec![vec![255; 16]],
+            strides: vec![8],
+        };
+        let presented = match player.try_present_video_frame(&frame, &[]) {
+            Ok(v) => v,
+            Err(err) => panic!("帧合成失败：{err}"),
+        };
+        assert!(presented.is_some());
+    }
+}

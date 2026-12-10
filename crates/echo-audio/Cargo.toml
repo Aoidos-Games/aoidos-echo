@@ -1,0 +1,14 @@
+[package]
+name = "echo-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "aoidos-echo 音频输出适配层：固定容量环形缓冲、音量控制与音频主时钟同步"
+
+[dependencies]
+echo-core = { path = "../echo-core" }
+
+[lints]
+workspace = true

@@ -1,0 +1,24 @@
+[package]
+name = "echo-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "aoidos-echo 桌面端主程序组合根（支持 sub 无头分发与 Slint/wgpu 播放器装配）"
+
+[[bin]]
+name = "aoidos-echo"
+path = "src/main.rs"
+
+[dependencies]
+aoidos-media.workspace = true
+echo-audio = { path = "../echo-audio" }
+echo-cli = { path = "../echo-cli" }
+echo-core = { path = "../echo-core" }
+echo-ipc = { path = "../echo-ipc" }
+echo-media = { path = "../echo-media" }
+echo-render = { path = "../echo-render" }
+
+[lints]
+workspace = true
