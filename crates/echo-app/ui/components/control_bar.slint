@@ -1,0 +1,142 @@
+// 底部半透明播控栏：播放/暂停、-10s/+10s Seek、时间戳、倍速与静音控制。
+
+import { EchoTheme } from "../tokens.slint";
+
+export component EchoControlBar inherits Rectangle {
+    in property <bool> is-playing: false;
+    in property <bool> is-muted: false;
+    in property <string> play-label: "Play";
+    in property <string> pause-label: "Pause";
+    in property <string> seek-back-label: "-10s";
+    in property <string> seek-forward-label: "+10s";
+    in property <string> sound-label: "Sound";
+    in property <string> muted-label: "Muted";
+    in property <string> rate-label: "1.00x";
+    in property <string> current-time-label: "00:00:00";
+
+    callback toggle-play();
+    callback seek-relative(int);
+    callback cycle-rate();
+    callback toggle-mute();
+
+    height: EchoTheme.controlbar-height;
+    background: EchoTheme.surface-controls;
+
+    HorizontalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        spacing: 14px;
+        alignment: space-between;
+
+        HorizontalLayout {
+            spacing: 10px;
+
+            Rectangle {
+                width: 76px;
+                height: 34px;
+                border-radius: EchoTheme.radius-md;
+                background: EchoTheme.accent-primary;
+
+                Text {
+                    text: root.is-playing ? root.pause-label : root.play-label;
+                    color: EchoTheme.text-primary;
+                    font-size: 13px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                TouchArea {
+                    clicked => { root.toggle-play(); }
+                }
+            }
+
+            Rectangle {
+                width: 54px;
+                height: 34px;
+                border-radius: EchoTheme.radius-md;
+                background: EchoTheme.surface-button;
+
+                Text {
+                    text: root.seek-back-label;
+                    color: EchoTheme.text-body;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                TouchArea {
+                    clicked => { root.seek-relative(-10000); }
+                }
+            }
+
+            Rectangle {
+                width: 54px;
+                height: 34px;
+                border-radius: EchoTheme.radius-md;
+                background: EchoTheme.surface-button;
+
+                Text {
+                    text: root.seek-forward-label;
+                    color: EchoTheme.text-body;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                TouchArea {
+                    clicked => { root.seek-relative(10000); }
+                }
+            }
+
+            Text {
+                text: root.current-time-label;
+                color: EchoTheme.text-secondary;
+                font-size: 14px;
+                vertical-alignment: center;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 10px;
+
+            Rectangle {
+                width: 60px;
+                height: 34px;
+                border-radius: EchoTheme.radius-md;
+                background: EchoTheme.surface-button;
+
+                Text {
+                    text: root.rate-label;
+                    color: EchoTheme.text-body;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                TouchArea {
+                    clicked => { root.cycle-rate(); }
+                }
+            }
+
+            Rectangle {
+                width: 68px;
+                height: 34px;
+                border-radius: EchoTheme.radius-md;
+                background: EchoTheme.surface-button;
+
+                Text {
+                    text: root.is-muted ? root.muted-label : root.sound-label;
+                    color: EchoTheme.text-body;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                TouchArea {
+                    clicked => { root.toggle-mute(); }
+                }
+            }
+        }
+    }
+}

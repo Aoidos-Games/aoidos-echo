@@ -1,5 +1,10 @@
-// aoidos-echo 桌面端主窗口声明式布局（Slint winit + FemtoVG 渲染路径，避开 Skia）。
-// 所有可见文本以英文（en）为规范锚点，由 echo_core::UiStrings 统一注入并支持实时切换语言。
+// aoidos-echo 桌面端主窗口组合根（Slint winit + FemtoVG 渲染路径）。
+// 设计 Token 与各子组件分别拆分至 tokens.slint 与 components/，本文件仅做窗口装配与属性透传。
+
+import { EchoTheme } from "tokens.slint";
+import { EchoTopBar } from "components/top_bar.slint";
+import { EchoSubtitleOverlay } from "components/subtitle_overlay.slint";
+import { EchoControlBar } from "components/control_bar.slint";
 
 export component EchoMainWindow inherits Window {
     title: "Aoidos Echo";
@@ -7,7 +12,7 @@ export component EchoMainWindow inherits Window {
     preferred-height: 660px;
     min-width: 840px;
     min-height: 500px;
-    background: #0d1016;
+    background: EchoTheme.canvas-bg;
 
     in-out property <image> video-frame;
     in-out property <string> media-title: "No media loaded";
@@ -39,7 +44,7 @@ export component EchoMainWindow inherits Window {
     Rectangle {
         width: 100%;
         height: 100%;
-        background: #0d1016;
+        background: EchoTheme.canvas-bg;
 
         // 实时视频帧与 ASS 特效字幕合成画布
         Image {
@@ -49,234 +54,64 @@ export component EchoMainWindow inherits Window {
             image-fit: contain;
         }
 
-        // 顶部半透明状态栏
-        Rectangle {
+        // 顶部状态栏
+        EchoTopBar {
             y: 0px;
             width: 100%;
-            height: 44px;
-            background: #0d1016b8;
-
-            HorizontalLayout {
-                padding-left: 20px;
-                padding-right: 16px;
-                spacing: 12px;
-                alignment: space-between;
-
-                Text {
-                    text: root.media-title;
-                    color: #e6edf3;
-                    font-size: 13px;
-                    font-weight: 500;
-                    vertical-alignment: center;
-                }
-
-                HorizontalLayout {
-                    spacing: 10px;
-                    alignment: end;
-
-                    Text {
-                        text: root.status-badge;
-                        color: #7ee787;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                    }
-
-                    Rectangle {
-                        width: 44px;
-                        height: 24px;
-                        border-radius: 5px;
-                        background: #21262dcc;
-                        Text {
-                            text: root.locale-label;
-                            color: #e6edf3;
-                            font-size: 11px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        TouchArea {
-                            clicked => { root.cycle-locale(); }
-                        }
-                    }
-                }
-            }
+            media-title: root.media-title;
+            status-badge: root.status-badge;
+            locale-label: root.locale-label;
+            cycle-locale => { root.cycle-locale(); }
         }
 
-        // 暂停/空载时的极简中央提示（播放时隐藏，保持纯粹观影画面）
+        // 暂停/空载中央提示
         if !root.is-playing : VerticalLayout {
             alignment: center;
             spacing: 8px;
 
             Text {
                 text: "AOIDOS ECHO";
-                color: #e6edf326;
+                color: EchoTheme.text-watermark;
                 font-size: 40px;
                 font-weight: 700;
                 horizontal-alignment: center;
             }
+
             Text {
                 text: root.state-paused-label;
-                color: #9aa7b8;
+                color: EchoTheme.text-muted;
                 font-size: 13px;
                 horizontal-alignment: center;
             }
         }
 
-        // 悬浮双语字幕叠层（带轻量暗色半透明背板，兼顾亮暗画面可读性）
-        if root.primary-subtitle != "" || root.secondary-subtitle != "" : VerticalLayout {
-            alignment: end;
-            padding-bottom: root.controls-visible ? 84px : 28px;
-            padding-left: 48px;
-            padding-right: 48px;
-
-            HorizontalLayout {
-                alignment: center;
-
-                Rectangle {
-                    border-radius: 10px;
-                    background: #0b0e14b8;
-
-                    VerticalLayout {
-                        padding-top: 10px;
-                        padding-bottom: 10px;
-                        padding-left: 18px;
-                        padding-right: 18px;
-                        spacing: 4px;
-
-                        if root.primary-subtitle != "" : Text {
-                            text: root.primary-subtitle;
-                            color: #ffffff;
-                            font-size: 22px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            wrap: word-wrap;
-                        }
-                        if root.secondary-subtitle != "" : Text {
-                            text: root.secondary-subtitle;
-                            color: #cfd8e3;
-                            font-size: 15px;
-                            horizontal-alignment: center;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-            }
+        // 悬浮双语字幕叠层
+        EchoSubtitleOverlay {
+            width: 100%;
+            height: 100%;
+            primary-subtitle: root.primary-subtitle;
+            secondary-subtitle: root.secondary-subtitle;
+            controls-visible: root.controls-visible;
         }
 
-        // 底部半透明播控栏
-        if root.controls-visible : Rectangle {
-            y: parent.height - 64px;
+        // 底部播控栏
+        if root.controls-visible : EchoControlBar {
+            y: parent.height - EchoTheme.controlbar-height;
             width: 100%;
-            height: 64px;
-            background: #10151fd9;
-
-            HorizontalLayout {
-                padding-left: 20px;
-                padding-right: 20px;
-                spacing: 14px;
-                alignment: space-between;
-
-                HorizontalLayout {
-                    spacing: 10px;
-
-                    Rectangle {
-                        width: 76px;
-                        height: 34px;
-                        border-radius: 7px;
-                        background: #238636;
-                        Text {
-                            text: root.is-playing ? root.pause-label : root.play-label;
-                            color: #ffffff;
-                            font-size: 13px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        TouchArea {
-                            clicked => { root.toggle-play(); }
-                        }
-                    }
-
-                    Rectangle {
-                        width: 54px;
-                        height: 34px;
-                        border-radius: 7px;
-                        background: #21262d;
-                        Text {
-                            text: root.seek-back-label;
-                            color: #e6edf3;
-                            font-size: 13px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        TouchArea {
-                            clicked => { root.seek-relative(-10000); }
-                        }
-                    }
-
-                    Rectangle {
-                        width: 54px;
-                        height: 34px;
-                        border-radius: 7px;
-                        background: #21262d;
-                        Text {
-                            text: root.seek-forward-label;
-                            color: #e6edf3;
-                            font-size: 13px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        TouchArea {
-                            clicked => { root.seek-relative(10000); }
-                        }
-                    }
-
-                    Text {
-                        text: root.current-time-label;
-                        color: #cfd8e3;
-                        font-size: 14px;
-                        vertical-alignment: center;
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 10px;
-
-                    Rectangle {
-                        width: 60px;
-                        height: 34px;
-                        border-radius: 7px;
-                        background: #21262d;
-                        Text {
-                            text: root.rate-label;
-                            color: #e6edf3;
-                            font-size: 13px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        TouchArea {
-                            clicked => { root.cycle-rate(); }
-                        }
-                    }
-
-                    Rectangle {
-                        width: 68px;
-                        height: 34px;
-                        border-radius: 7px;
-                        background: #21262d;
-                        Text {
-                            text: root.is-muted ? root.muted-label : root.sound-label;
-                            color: #e6edf3;
-                            font-size: 13px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        TouchArea {
-                            clicked => { root.toggle-mute(); }
-                        }
-                    }
-                }
-            }
+            is-playing: root.is-playing;
+            is-muted: root.is-muted;
+            play-label: root.play-label;
+            pause-label: root.pause-label;
+            seek-back-label: root.seek-back-label;
+            seek-forward-label: root.seek-forward-label;
+            sound-label: root.sound-label;
+            muted-label: root.muted-label;
+            rate-label: root.rate-label;
+            current-time-label: root.current-time-label;
+            toggle-play => { root.toggle-play(); }
+            seek-relative(delta) => { root.seek-relative(delta); }
+            cycle-rate => { root.cycle-rate(); }
+            toggle-mute => { root.toggle-mute(); }
         }
     }
 }
