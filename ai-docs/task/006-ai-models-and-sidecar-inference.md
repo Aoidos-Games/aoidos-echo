@@ -18,7 +18,11 @@
        - `Quality`（≥10 GB 显存或 ≥16 GB Apple Silicon 统一内存）：`ggml-large-v3-turbo-q5_0.bin`（~574 MB）
      - 目标实时率：**RTF < 0.3**；GPU 探测失败自动回退 `ggml-cpu`（AVX2 / NEON）。
    - **离线翻译（`aoidos-llm-worker` + `llama.cpp` + `GGML_BACKEND_DL`）**：
-     - 硬件档位自动选择：`Qwen2.5-1.5B-Instruct (Q4_K_M)` / `Qwen2.5-3B-Instruct (Q4_K_M)` / `Qwen2.5-7B-Instruct (Q4_K_M)`；支持独立配置 `n_gpu_layers`，允许低显存机器 `asr-worker` 跑 GPU、`llm-worker` 跑 CPU 避免显存争抢 OOM。
+     - 优先采用 **翻译专用开源模型** 替代通用对话模型，按显存自动分档并提供多模型预设供用户按目标语言对小规模实测切换：
+       - `Lightweight`（<6 GB 显存或 CPU）：**`Hy-MT2-1.8B` (Q4_K_M)**（FLORES-200 多语言表现强劲；日英互译可选 **`PLaMo 3 Translate 2B`**，注意社区非商业许可条款）
+       - `Standard`（6–10 GB 显存）：**`TranslateGemma-4B` (Q4_K_M)**（Google Gemma 3 架构，覆盖 55 语种，效率高）
+       - `Quality`（≥10 GB 显存或 ≥16 GB 统一内存）：**`Hy-MT2-7B` (Q4_K_M)**（默认主力，可选切换 **`TranslateGemma-12B`** 或 **`PLaMo 3 Translate 8B`**）
+     - 支持独立配置 `n_gpu_layers`，允许低显存机器 `asr-worker` 跑 GPU、`llm-worker` 跑 CPU 避免显存争抢 OOM。
      - 质量与对齐保障：固定 **3–6 句滑动窗口 + 3 句上文上下文 + JSON Glossary 术语表**，输出严格 JSON/编号行映射；出现行数漂移时自动触发 `echo-models` 逐句回退重试，绝不破坏字幕时间轴。
 2. **多源模型下载与完整性校验（`echo-models`）**：
    - 支持 HuggingFace 官方源、HF 国内镜像（`hf-mirror.com`）、ModelScope 与自定义 URL 模板一键切换。
