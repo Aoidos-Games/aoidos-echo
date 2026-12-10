@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use echo_app::{LaunchMode, PlayerController, resolve_launch_mode};
-use echo_core::PlaybackState;
+use echo_core::{Locale, PlaybackState, UiStrings};
 use slint::{ComponentHandle as _, Image, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode};
 
 #[allow(unsafe_code, clippy::unwrap_used, clippy::expect_used)]
@@ -58,9 +58,17 @@ fn run_desktop_gui(initial_video: Option<std::path::PathBuf>) -> Result<(), slin
     let window = ui::EchoMainWindow::new()?;
     let controller = Rc::new(RefCell::new(PlayerController::new()));
     let rate_idx = Rc::new(RefCell::new(1_usize));
+    // 默认锚定英文（en）；可通过右上角语言胶囊实时切换 EN / 中文
+    let locale = Rc::new(RefCell::new(Locale::En));
+    let has_media = initial_video.is_some();
+
+    apply_locale(&window, *locale.borrow(), has_media);
 
     if let Some(video) = initial_video {
-        let title = video.display().to_string();
+        let title = video
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map_or_else(|| video.display().to_string(), str::to_owned);
         controller.borrow_mut().open_video(video);
         window.set_media_title(title.into());
         window.set_is_playing(true);
@@ -70,6 +78,21 @@ fn run_desktop_gui(initial_video: Option<std::path::PathBuf>) -> Result<(), slin
 
     // 首帧同步刷新画面与字幕
     sync_ui_frame(&controller, &window, 0);
+
+    {
+        let loc = Rc::clone(&locale);
+        let weak = window.as_weak();
+        window.on_cycle_locale(move || {
+            let next = {
+                let mut cur = loc.borrow_mut();
+                *cur = cur.next();
+                *cur
+            };
+            if let Some(w) = weak.upgrade() {
+                apply_locale(&w, next, has_media);
+            }
+        });
+    }
 
     {
         let ctrl = Rc::clone(&controller);
@@ -176,6 +199,23 @@ fn sync_ui_frame(
         window.set_primary_subtitle("".into());
         window.set_secondary_subtitle("".into());
     }
+}
+
+fn apply_locale(window: &ui::EchoMainWindow, locale: Locale, has_media: bool) {
+    let s = UiStrings::for_locale(locale);
+    if !has_media {
+        window.set_media_title(s.no_media_title.into());
+    }
+    window.set_status_badge(s.status_badge.into());
+    window.set_state_playing_label(s.state_playing.into());
+    window.set_state_paused_label(s.state_paused.into());
+    window.set_play_label(s.btn_play.into());
+    window.set_pause_label(s.btn_pause.into());
+    window.set_seek_back_label(s.btn_seek_back.into());
+    window.set_seek_forward_label(s.btn_seek_forward.into());
+    window.set_sound_label(s.btn_sound.into());
+    window.set_muted_label(s.btn_muted.into());
+    window.set_locale_label(s.locale_badge.into());
 }
 
 fn format_hms(ms: i64) -> String {
