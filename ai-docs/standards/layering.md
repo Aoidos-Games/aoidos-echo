@@ -2,20 +2,20 @@
 
 依赖从使用者指向提供者。每条 workspace 依赖边必须指向**严格更低**的等级，并出现在本页允许清单里。同级、反向和自依赖一律拒绝。沿路径等级严格下降，因此 workspace 依赖图构成有向无环图。模块职责见[分层与双进程架构](../architecture/foundation/layering.md)。
 
-## Workspace 分级（规划）
+## Workspace 分级
 
 | 等级 | 成员 | 允许直接依赖的 workspace 成员 | 外部能力边界 |
 | --- | --- | --- | --- |
-| L1 领域核心 | `echo-core` | 无 | `aoidos-platform`（来自 `aoidos-kit`）、`blake3`、`rusqlite`（WAL 缓存）及可选 `serde`。持有状态机、主时钟、时间区间调度、字幕缓存与术语表，禁止引入 FFmpeg、`libass`、GPU、音频设备或 Slint。 |
-| L1 协议契约 | `echo-ipc` | 无 | `aoidos-platform`、`serde` / `postcard`（或 MessagePack），承载 `stdin`/`stdout` 长度前缀二进制帧协议、原始 `f32` PCM 透传与双 Worker 子进程托管。 |
-| L2 媒体适配 | `echo-media` | `echo-core` | 消费 `aoidos-kit` 的 `aoidos-media` 安全抽象（底层对接 `aoidos-sdk` 的 LGPL FFmpeg 与 ISC `libass` 动态库），实现双解复用器、硬解降级与 ASS 字幕光栅化调度；本仓不直接编写裸 C/C++ FFI。 |
-| L2 音频适配 | `echo-audio` | `echo-core` | 封装 `cpal` + `ringbuf` 音频输出与主同步时钟回调。 |
-| L2 渲染适配 | `echo-render` | `echo-core` | 封装 `wgpu` 视频与 ASS RGBA 合成管线、NV12/P010 WGSL 着色器与 Slint 纹理桥接。 |
-| L2 模型管理 | `echo-models` | `echo-core` | GPU 显存分级探测、多源模型下载（HTTP `Range` 断点续传）、SHA-256 校验与本地缓存管理。 |
-| L3 无头批处理 | `echo-cli` | `echo-core`、`echo-ipc`、`echo-media`、`echo-models` | 共享无头批处理引擎（参数解析、队列调度、进度条、`.srt` 自动落盘），**严禁依赖 Slint、`wgpu` 或任何窗口系统库**。 |
-| L4 桌面组合 | `echo-app` | `echo-core`、`echo-ipc`、`echo-media`、`echo-audio`、`echo-render`、`echo-models`、`echo-cli` | 主程序 `aoidos-echo`：终端传 `sub` 子命令在 Slint 初始化前直接分发至 `echo-cli`；无参数启动 Slint GUI 与原生毛玻璃。 |
+| L1 领域核心 | `echo-core` | 无 | 纯标准库（后续按任务 007 接入 `blake3` 与 `rusqlite` WAL）；承载播放状态机、主时钟、时间区间调度、快速指纹、术语表、字幕缓存序列化与英文锚点独立语言表（`i18n/{en,zh-Hans,zh-Hant}.toml`），禁止引入媒体、GPU、音频设备或 Slint。 |
+| L1 协议契约 | `echo-ipc` | 无 | `aoidos-platform`，承载 `stdin`/`stdout` 长度前缀二进制帧协议、原始 `f32` PCM 透传与 `SidecarClient` 双 Worker 子进程托管（含 Windows `CREATE_NO_WINDOW` 与 `stderr` JSONL 排空）。 |
+| L2 媒体适配 | `echo-media` | `echo-core` | 消费 `aoidos-kit::aoidos-media` 安全抽象（零裸 FFI / 零 `cxx`），实现双解复用器预读窗口规划与 ASS 字幕光栅化调度。 |
+| L2 音频适配 | `echo-audio` | `echo-core` | 固定容量零堆分配消费 `AudioRingBuffer` 与增量倍速主时钟驱动 `AudioEngine`（后续任务 005 接入 `cpal` 音频流）。 |
+| L2 渲染适配 | `echo-render` | `echo-core` | 消费 `aoidos-media` 帧/位图类型，内置 BT.709/BT.2020 NV12、P010 与 ASS 叠加 WGSL 着色器及纯安全 Rust RGBA8 软合成回退 `FrameComposer`。 |
+| L2 模型管理 | `echo-models` | `echo-core` | `aoidos-platform`（启用 `file-publication` 原子无覆盖发布），提供显存分级推荐（`Hy-MT2` / `TranslateGemma` / `PLaMo 3 Translate`）、多源镜像清单、滑动窗口批译与行数漂移回退、`.srt` 解析与无覆盖落盘。 |
+| L3 无头批处理 | `echo-cli` | `echo-core`、`echo-ipc`、`echo-media`、`echo-models` | 共享无头批处理引擎（`sub` / `models` / `--version`），**严禁依赖 Slint、`wgpu` 或任何窗口系统库**。 |
+| L4 桌面组合 | `echo-app` | `echo-core`、`echo-ipc`、`echo-media`、`echo-audio`、`echo-render`、`echo-models`、`echo-cli` | 主程序 `aoidos-echo`：`slint`（`backend-winit` + `renderer-femtovg`，无 Skia）+ `aoidos-platform`（启用 `crash-reporting` 原生崩溃日志）；终端传 `sub` / `models` 在 Slint 初始化前直通 `echo-cli`。 |
 | L4 独立 CLI | `echo-cli-bin` | `echo-cli` | 极薄独立无头二进制 `aoidos-echo-cli`（零 GUI/Slint/窗口系统依赖），适用于服务器、Docker 与 NAS。 |
-| L5 工程工具 | `xtask` | 无（复用 `aoidos-kit` 的 `aoidos-xtask`） | 按 `sdk-lock.toml` 执行 `fetch-sdk`、分层检查、格式、Clippy、覆盖率与打包调度。 |
+| L5 工程工具 | `xtask` | 无（复用 `aoidos-kit::aoidos-xtask`、`aoidos-media`、`aoidos-platform`） | 执行 `fetch-sdk`（SHA-256 校验与原子解压）、分层检查、格式、Clippy、Miri、覆盖率、依赖审计与 Git hooks 调度。 |
 
 ```mermaid
 flowchart TD

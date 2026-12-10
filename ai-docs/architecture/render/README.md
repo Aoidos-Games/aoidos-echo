@@ -1,4 +1,4 @@
-# 渲染与界面架构（规划）
+# 渲染与界面架构
 
 ## Slint + `wgpu` 视频合成与一期 `libass` 分层字幕管线
 
@@ -16,9 +16,15 @@
 - **首版通路（通用稳定）**：硬解后经 `av_hwframe_transfer_data` 将 `NV12` / `P010` 帧读回系统内存，通过 `wgpu::Queue::write_texture` 上传至 Y/UV 纹理，在 WGSL Fragment Shader 中完成色彩空间转换（BT.709 / BT.2020）并与 `libass` RGBA 叠加纹理合成，将输出纹理桥接至 Slint 图像控件渲染。
 - **后续演进（显存零拷贝）**：在通用通路稳定后，按平台逐步引入显存零拷贝导入（Windows `ID3D11Texture2D`、Linux `DMA-BUF`、macOS `IOSurface`），保持 `echo-render` 对外帧提交流程不变。
 
-## 桌面视觉体验
+## 桌面视觉体验与模块化 Slint 结构
 
-- 结合 Slint 原生属性动画与平台原生毛玻璃效果（Windows Mica/Acrylic、macOS Vibrancy），打造轻量化悬浮控制栏与侧边栏字幕列表。
+- 结合 Slint 原生属性动画与平台原生毛玻璃效果（Windows Mica/Acrylic、macOS Vibrancy），打造轻量化悬浮控制栏与侧边栏抽屉。
+- `crates/echo-app/ui/` 采用模块化目录拆分（`build.rs` 监听整个 `ui/` 目录）：
+  - `ui/tokens.slint`：`EchoTheme` 全局视觉设计 Token（色彩、玻璃层阶、圆角、高度）；
+  - `ui/components/top_bar.slint`：`EchoTopBar`（媒体标题、状态徽章与语言切换胶囊）；
+  - `ui/components/subtitle_overlay.slint`：`EchoSubtitleOverlay`（悬浮双语字幕叠层与半透明暗色背板）；
+  - `ui/components/control_bar.slint`：`EchoControlBar`（底部播控栏）；
+  - `ui/main.slint`：薄窗口组合根 `EchoMainWindow`。
 
 ## 国际化（i18n）与文本规范
 

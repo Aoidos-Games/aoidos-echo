@@ -1,6 +1,6 @@
 # 005 — 原生媒体播放闭环与真实音画驱动
 
-- 状态：`ready`
+- 状态：`in-progress`
 - 依赖：[002 — 基础播放器：音画同步与 Slint/wgpu/libass 桥接](002-media-playback-and-render.md)
 
 ## 目标与范围
@@ -27,4 +27,4 @@
 
 ## 结果与剩余项
 
-待启动（后端第一优先级）。
+已完成 `xtask fetch-sdk` 真实 SHA-256 校验与原子解压、Slint 30fps `Image` 视频画布与外挂 `.srt` 自动加载、英文锚点独立语言表（`en`/`zh-Hans`/`zh-Hant`）、模块化 Slint UI 目录拆解与 `aoidos-platform`（`file-publication` + `crash-reporting`）接入（PR #8–#13）；剩余项为接入 `aoidos-sdk-media` 实机动态库、`aoidos-media` FFmpeg/`libass` 帧解码循环、`cpal` 音频流与 `wgpu` GPU 渲染管线。
