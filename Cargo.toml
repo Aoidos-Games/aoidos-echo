@@ -3,10 +3,14 @@ members = [
     "crates/echo-core",
     "crates/echo-ipc",
     "crates/echo-media",
+    "crates/echo-audio",
+    "crates/echo-render",
     "crates/echo-cli",
+    "crates/echo-app",
     "crates/echo-cli-bin",
     "crates/xtask",
 ]
+default-members = ["crates/echo-app"]
 resolver = "3"
 
 [workspace.package]

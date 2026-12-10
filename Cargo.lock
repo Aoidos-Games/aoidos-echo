@@ -25,6 +25,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "echo-app"
+version = "0.1.0"
+dependencies = [
+ "aoidos-media",
+ "echo-audio",
+ "echo-cli",
+ "echo-core",
+ "echo-ipc",
+ "echo-media",
+ "echo-render",
+]
+
+[[package]]
+name = "echo-audio"
+version = "0.1.0"
+dependencies = [
+ "echo-core",
+]
+
+[[package]]
 name = "echo-cli"
 version = "0.1.0"
 dependencies = [
@@ -57,6 +77,14 @@ version = "0.1.0"
 dependencies = [
  "aoidos-media",
  "aoidos-platform",
+ "echo-core",
+]
+
+[[package]]
+name = "echo-render"
+version = "0.1.0"
+dependencies = [
+ "aoidos-media",
  "echo-core",
 ]
 

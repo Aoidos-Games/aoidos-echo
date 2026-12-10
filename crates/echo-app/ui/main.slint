@@ -1,0 +1,82 @@
+// aoidos-echo 桌面端主窗口声明式布局（Slint wgpu/FemtoVG 渲染路径）。
+// 底部控制栏与悬浮双语字幕叠层采用半透明毛玻璃配色，配合鼠标空闲自动隐藏。
+
+export component EchoMainWindow inherits Window {
+    title: "Aoidos Echo";
+    min-width: 960px;
+    min-height: 540px;
+    background: #0d1016;
+
+    in-out property <bool> is-playing: false;
+    in-out property <float> playback-rate: 1.0;
+    in-out property <float> volume: 1.0;
+    in-out property <string> current-time-label: "00:00:00";
+    in-out property <string> primary-subtitle: "";
+    in-out property <string> secondary-subtitle: "";
+    in-out property <bool> controls-visible: true;
+
+    callback toggle-play();
+    callback seek-relative(int);
+    callback set-volume(float);
+    callback set-rate(float);
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #0d1016;
+
+        // 交互式双语字幕叠层（译文在上，原文在下）
+        VerticalLayout {
+            alignment: end;
+            padding-bottom: root.controls-visible ? 84px : 28px;
+            padding-left: 48px;
+            padding-right: 48px;
+            spacing: 6px;
+
+            if root.primary-subtitle != "" : Text {
+                text: root.primary-subtitle;
+                color: #ffffff;
+                font-size: 24px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            if root.secondary-subtitle != "" : Text {
+                text: root.secondary-subtitle;
+                color: #cfd8e3;
+                font-size: 18px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+
+        // 底部半透明播控栏
+        if root.controls-visible : Rectangle {
+            y: parent.height - 64px;
+            width: parent.width;
+            height: 64px;
+            background: #141922cc;
+
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                spacing: 16px;
+                alignment: space-between;
+
+                Text {
+                    text: root.is-playing ? "⏸ 暂停" : "▶ 播放";
+                    color: #ffffff;
+                    vertical-alignment: center;
+                    TouchArea {
+                        clicked => { root.toggle-play(); }
+                    }
+                }
+
+                Text {
+                    text: root.current-time-label;
+                    color: #cfd8e3;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

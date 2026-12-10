@@ -1,0 +1,15 @@
+[package]
+name = "echo-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "aoidos-echo 视频与 ASS 特效字幕合成管线（NV12/P010 WGSL 着色器与 RGBA8 软渲染回退）"
+
+[dependencies]
+aoidos-media.workspace = true
+echo-core = { path = "../echo-core" }
+
+[lints]
+workspace = true
