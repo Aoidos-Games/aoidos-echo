@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use aoidos_media::{RgbaBitmapSlice, VideoFrame};
 use echo_audio::{AudioEngine, AudioOutputSpec};
 use echo_core::{AudioMasterClock, PlaybackState, SubtitleIndex, SubtitleSegment};
-use echo_ipc::WorkerKind;
+use echo_ipc::{SidecarClient, WorkerKind};
 use echo_media::{DualDemuxConfig, SubtitleOverlayEngine};
 use echo_render::{
     ColorSpace, ComposedRgbaFrame, FrameComposer, FrameSyncDecision, evaluate_frame_sync,
@@ -56,6 +56,8 @@ pub struct PlayerController {
     overlay: SubtitleOverlayEngine,
     demux_config: DualDemuxConfig,
     subtitles: SubtitleIndex,
+    asr_worker: Option<SidecarClient>,
+    llm_worker: Option<SidecarClient>,
     playlist: Vec<PathBuf>,
     current_index: Option<usize>,
 }
@@ -76,9 +78,21 @@ impl PlayerController {
             overlay: SubtitleOverlayEngine::null(),
             demux_config: DualDemuxConfig::default(),
             subtitles: SubtitleIndex::new(),
+            asr_worker: None,
+            llm_worker: None,
             playlist: Vec::new(),
             current_index: None,
         }
+    }
+
+    /// 挂载已启动的 `aoidos-asr-worker` 客户端。
+    pub fn attach_asr_worker(&mut self, worker: SidecarClient) {
+        self.asr_worker = Some(worker);
+    }
+
+    /// 挂载已启动的 `aoidos-llm-worker` 客户端。
+    pub fn attach_llm_worker(&mut self, worker: SidecarClient) {
+        self.llm_worker = Some(worker);
     }
 
     pub fn open_video(&mut self, path: PathBuf) {
@@ -108,11 +122,17 @@ impl PlayerController {
         }
     }
 
-    /// 响应 Seek：递增会话代际号、清空音频缓冲并返回新代际号。
+    /// 响应 Seek：递增会话代际号、向双 Sidecar 发送 `CancelJob` 抢占重置并清空音频缓冲。
     pub fn seek_ms(&mut self, target_ms: i64) -> u64 {
         let gen_id = self.clock.seek(target_ms);
         self.subtitles.set_min_generation(gen_id);
         self.audio.reset_for_seek(target_ms);
+        if let Some(asr) = self.asr_worker.as_mut() {
+            let _ = asr.cancel_job();
+        }
+        if let Some(llm) = self.llm_worker.as_mut() {
+            let _ = llm.cancel_job();
+        }
         gen_id
     }
 

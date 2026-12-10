@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use echo_core::resolve_non_overwriting_srt_path;
-use echo_ipc::WorkerKind;
+use echo_ipc::{SidecarClient, WorkerKind};
 use echo_media::DualDemuxConfig;
 
 /// 解析后的无头 CLI 指令。
@@ -23,6 +23,8 @@ pub struct SubJobSpec {
     pub input_video: PathBuf,
     pub output_srt: PathBuf,
     pub bilingual: bool,
+    pub asr_worker: Option<PathBuf>,
+    pub llm_worker: Option<PathBuf>,
 }
 
 /// 解析命令行参数（不含 argv[0]），按真实文件系统检测 `.srt` 落盘冲突。
@@ -58,11 +60,34 @@ fn parse_sub_args(
 ) -> Result<CliCommand, String> {
     let mut input: Option<PathBuf> = None;
     let mut bilingual = true;
+    let mut asr_worker: Option<PathBuf> = None;
+    let mut llm_worker: Option<PathBuf> = None;
 
-    for token in args {
-        match token.as_str() {
-            "--bilingual" => bilingual = true,
-            "--mono" => bilingual = false,
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--bilingual" => {
+                bilingual = true;
+                idx += 1;
+            }
+            "--mono" => {
+                bilingual = false;
+                idx += 1;
+            }
+            "--asr-worker" => {
+                let path = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "--asr-worker 需要指定可执行文件路径".to_owned())?;
+                asr_worker = Some(PathBuf::from(path));
+                idx += 2;
+            }
+            "--llm-worker" => {
+                let path = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "--llm-worker 需要指定可执行文件路径".to_owned())?;
+                llm_worker = Some(PathBuf::from(path));
+                idx += 2;
+            }
             "-h" | "--help" => return Ok(CliCommand::Help),
             flag if flag.starts_with('-') => {
                 return Err(format!("sub 子命令不支持参数：{flag}\n{}", usage()));
@@ -72,6 +97,7 @@ fn parse_sub_args(
                     return Err(format!("重复的输入视频路径：{path}"));
                 }
                 input = Some(PathBuf::from(path));
+                idx += 1;
             }
         }
     }
@@ -82,6 +108,8 @@ fn parse_sub_args(
         input_video,
         output_srt,
         bilingual,
+        asr_worker,
+        llm_worker,
     }))
 }
 
@@ -97,19 +125,50 @@ pub fn execute(cmd: CliCommand) -> Result<String, String> {
         CliCommand::Help => Ok(usage().to_owned()),
         CliCommand::Sub(spec) => {
             let _demux = DualDemuxConfig::default();
-            Ok(format!(
+            let mut summary = format!(
                 "已规划无头字幕任务：input={} output={} bilingual={}",
                 spec.input_video.display(),
                 spec.output_srt.display(),
                 spec.bilingual
-            ))
+            );
+
+            if let Some(asr_path) = &spec.asr_worker {
+                let mut client = SidecarClient::spawn(WorkerKind::Asr, asr_path)
+                    .map_err(|err| format!("启动 ASR Sidecar 失败：{err}"))?;
+                let hello = client
+                    .hello()
+                    .map_err(|err| format!("ASR Sidecar 握手失败：{err}"))?;
+                let _ = client
+                    .ping(b"echo-cli")
+                    .map_err(|err| format!("ASR Sidecar 心跳失败：{err}"))?;
+                let pcm_reply = client
+                    .send_audio_pcm_16k(&[0.0, 0.25, -0.25, 0.5])
+                    .map_err(|err| format!("ASR Sidecar PCM 发送失败：{err}"))?;
+                let _ = client.shutdown();
+                summary.push_str(&format!("\n  asr_hello={hello}\n  asr_pcm={pcm_reply}"));
+            }
+
+            if let Some(llm_path) = &spec.llm_worker {
+                let mut client = SidecarClient::spawn(WorkerKind::Llm, llm_path)
+                    .map_err(|err| format!("启动 LLM Sidecar 失败：{err}"))?;
+                let hello = client
+                    .hello()
+                    .map_err(|err| format!("LLM Sidecar 握手失败：{err}"))?;
+                let trans_reply = client
+                    .send_translate_batch(br#"{"lines":["hello"]}"#)
+                    .map_err(|err| format!("LLM Sidecar 批译失败：{err}"))?;
+                let _ = client.shutdown();
+                summary.push_str(&format!("\n  llm_hello={hello}\n  llm_batch={trans_reply}"));
+            }
+
+            Ok(summary)
         }
     }
 }
 
 #[must_use]
 pub const fn usage() -> &'static str {
-    "用法：aoidos-echo-cli <sub <video> [--bilingual|--mono] | --version | --help>"
+    "用法：aoidos-echo-cli <sub <video> [--bilingual|--mono] [--asr-worker <path>] [--llm-worker <path>] | --version | --help>"
 }
 
 #[cfg(test)]

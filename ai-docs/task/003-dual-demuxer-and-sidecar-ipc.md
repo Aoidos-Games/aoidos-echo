@@ -1,6 +1,6 @@
 # 003 — 预读管线、双独立 Sidecar 合流与双形态 CLI
 
-- 状态：`planned`
+- 状态：`implemented`
 - 依赖：[002 — 基础播放器：音画同步与 Slint/wgpu/libass 桥接](002-media-playback-and-render.md)
 
 ## 目标与范围
@@ -21,8 +21,9 @@
 
 | 环境或命令 | 预期 | 实际结果 |
 | --- | --- | --- |
-| `cargo quality` | 全量检查通过 | 未执行 |
+| `cargo quality` | 格式、分层、`clippy -D warnings`、全部单测与 hook 构建通过 | 通过 |
+| `cargo run -- sub demo.mkv --asr-worker ../aoidos-sdk/build/... --llm-worker ../aoidos-sdk/build/...` | Rust 主进程与实编 C++20 `aoidos-asr-worker` / `aoidos-llm-worker` 完成二进制帧握手、心跳、PCM 与批译往返 | 通过 |
 
 ## 结果与剩余项
 
-待 002 与 `aoidos-sdk` 的 `ai-worker` 协议稳定后启动。
+已完成 `echo-ipc::SidecarClient`（Windows `CREATE_NO_WINDOW`、后台排空 `stderr` JSONL、RAII 回收与 Seek `CancelJob`）、`echo-core` 快速指纹/术语表/字幕缓存序列化、`echo-cli` 与 `echo-app` 联动，并实机跑通与 `aoidos-sdk` 双 C++20 Worker 的跨进程二进制帧 IPC；剩余项为待 `aoidos-sdk` 接入真实 Whisper/Llama 权重模型后进行端到端字幕推理联调。
