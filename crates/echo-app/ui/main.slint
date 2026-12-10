@@ -1,5 +1,5 @@
 // aoidos-echo 桌面端主窗口声明式布局（Slint winit + FemtoVG 渲染路径，避开 Skia）。
-// 采用暗色影院画布、半透明毛玻璃底部播控栏与悬浮双语字幕叠层。
+// 所有可见文本以英文（en）为规范锚点，由 echo_core::UiStrings 统一注入并支持实时切换语言。
 
 export component EchoMainWindow inherits Window {
     title: "Aoidos Echo";
@@ -10,27 +10,38 @@ export component EchoMainWindow inherits Window {
     background: #0d1016;
 
     in-out property <image> video-frame;
-    in-out property <string> media-title: "未打开媒体文件 — 传入视频路径或使用 cargo echo <video>";
-    in-out property <string> status-badge: "离线 AI 就绪 · 双 Sidecar 隔离";
+    in-out property <string> media-title: "No media loaded";
+    in-out property <string> status-badge: "Offline AI · Ready";
+    in-out property <string> state-playing-label: "Playing";
+    in-out property <string> state-paused-label: "Ready · Press Play";
+    in-out property <string> play-label: "Play";
+    in-out property <string> pause-label: "Pause";
+    in-out property <string> seek-back-label: "-10s";
+    in-out property <string> seek-forward-label: "+10s";
+    in-out property <string> sound-label: "Sound";
+    in-out property <string> muted-label: "Muted";
+    in-out property <string> locale-label: "EN";
+
     in-out property <bool> is-playing: false;
     in-out property <bool> is-muted: false;
-    in-out property <string> rate-label: "1.0x";
+    in-out property <string> rate-label: "1.00x";
     in-out property <string> current-time-label: "00:00:00";
-    in-out property <string> primary-subtitle: "欢迎使用 Aoidos Echo 离线 AI 字幕播放器";
-    in-out property <string> secondary-subtitle: "Welcome to Aoidos Echo — Offline AI Subtitle Player";
+    in-out property <string> primary-subtitle: "";
+    in-out property <string> secondary-subtitle: "";
     in-out property <bool> controls-visible: true;
 
     callback toggle-play();
     callback seek-relative(int);
     callback cycle-rate();
     callback toggle-mute();
+    callback cycle-locale();
 
     Rectangle {
         width: 100%;
         height: 100%;
         background: #0d1016;
 
-        // 真实视频帧与 ASS 特效字幕合成画布（由 echo-render -> Slint Image 实时驱动）
+        // 实时视频帧与 ASS 特效字幕合成画布
         Image {
             width: 100%;
             height: 100%;
@@ -38,85 +49,126 @@ export component EchoMainWindow inherits Window {
             image-fit: contain;
         }
 
-        // 顶部状态栏
+        // 顶部半透明状态栏
         Rectangle {
             y: 0px;
             width: 100%;
             height: 44px;
-            background: #141922aa;
+            background: #0d1016b8;
 
             HorizontalLayout {
                 padding-left: 20px;
-                padding-right: 20px;
+                padding-right: 16px;
+                spacing: 12px;
                 alignment: space-between;
 
                 Text {
                     text: root.media-title;
                     color: #e6edf3;
-                    font-size: 14px;
+                    font-size: 13px;
+                    font-weight: 500;
                     vertical-alignment: center;
                 }
 
-                Text {
-                    text: root.status-badge;
-                    color: #7ee787;
-                    font-size: 12px;
-                    vertical-alignment: center;
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+
+                    Text {
+                        text: root.status-badge;
+                        color: #7ee787;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        width: 44px;
+                        height: 24px;
+                        border-radius: 5px;
+                        background: #21262dcc;
+                        Text {
+                            text: root.locale-label;
+                            color: #e6edf3;
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            clicked => { root.cycle-locale(); }
+                        }
+                    }
                 }
             }
         }
 
-        // 中央视频视口提示区
-        VerticalLayout {
+        // 暂停/空载时的极简中央提示（播放时隐藏，保持纯粹观影画面）
+        if !root.is-playing : VerticalLayout {
             alignment: center;
-            spacing: 10px;
+            spacing: 8px;
 
             Text {
                 text: "AOIDOS ECHO";
-                color: #2b3445;
-                font-size: 42px;
+                color: #e6edf326;
+                font-size: 40px;
                 font-weight: 700;
                 horizontal-alignment: center;
             }
             Text {
-                text: root.is-playing ? "播放中（音频主时钟驱动）" : "已暂停 — 点击下方播放或使用播控按钮预览";
-                color: #6e7b8f;
-                font-size: 14px;
+                text: root.state-paused-label;
+                color: #9aa7b8;
+                font-size: 13px;
                 horizontal-alignment: center;
             }
         }
 
-        // 交互式双语字幕叠层（译文在上，原文在下）
-        VerticalLayout {
+        // 悬浮双语字幕叠层（带轻量暗色半透明背板，兼顾亮暗画面可读性）
+        if root.primary-subtitle != "" || root.secondary-subtitle != "" : VerticalLayout {
             alignment: end;
-            padding-bottom: root.controls-visible ? 86px : 28px;
+            padding-bottom: root.controls-visible ? 84px : 28px;
             padding-left: 48px;
             padding-right: 48px;
-            spacing: 6px;
 
-            if root.primary-subtitle != "" : Text {
-                text: root.primary-subtitle;
-                color: #ffffff;
-                font-size: 24px;
-                font-weight: 600;
-                horizontal-alignment: center;
-                wrap: word-wrap;
-            }
-            if root.secondary-subtitle != "" : Text {
-                text: root.secondary-subtitle;
-                color: #cfd8e3;
-                font-size: 17px;
-                horizontal-alignment: center;
-                wrap: word-wrap;
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    border-radius: 10px;
+                    background: #0b0e14b8;
+
+                    VerticalLayout {
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        spacing: 4px;
+
+                        if root.primary-subtitle != "" : Text {
+                            text: root.primary-subtitle;
+                            color: #ffffff;
+                            font-size: 22px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        if root.secondary-subtitle != "" : Text {
+                            text: root.secondary-subtitle;
+                            color: #cfd8e3;
+                            font-size: 15px;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
             }
         }
 
-        // 底部半透明毛玻璃播控栏
+        // 底部半透明播控栏
         if root.controls-visible : Rectangle {
             y: parent.height - 64px;
             width: 100%;
             height: 64px;
-            background: #141922d9;
+            background: #10151fd9;
 
             HorizontalLayout {
                 padding-left: 20px;
@@ -125,17 +177,18 @@ export component EchoMainWindow inherits Window {
                 alignment: space-between;
 
                 HorizontalLayout {
-                    spacing: 12px;
+                    spacing: 10px;
 
                     Rectangle {
-                        width: 78px;
+                        width: 76px;
                         height: 34px;
-                        border-radius: 6px;
+                        border-radius: 7px;
                         background: #238636;
                         Text {
-                            text: root.is-playing ? "暂停" : "播放";
+                            text: root.is-playing ? root.pause-label : root.play-label;
                             color: #ffffff;
                             font-size: 13px;
+                            font-weight: 600;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -145,12 +198,12 @@ export component EchoMainWindow inherits Window {
                     }
 
                     Rectangle {
-                        width: 56px;
+                        width: 54px;
                         height: 34px;
-                        border-radius: 6px;
+                        border-radius: 7px;
                         background: #21262d;
                         Text {
-                            text: "-10s";
+                            text: root.seek-back-label;
                             color: #e6edf3;
                             font-size: 13px;
                             horizontal-alignment: center;
@@ -162,12 +215,12 @@ export component EchoMainWindow inherits Window {
                     }
 
                     Rectangle {
-                        width: 56px;
+                        width: 54px;
                         height: 34px;
-                        border-radius: 6px;
+                        border-radius: 7px;
                         background: #21262d;
                         Text {
-                            text: "+10s";
+                            text: root.seek-forward-label;
                             color: #e6edf3;
                             font-size: 13px;
                             horizontal-alignment: center;
@@ -187,12 +240,12 @@ export component EchoMainWindow inherits Window {
                 }
 
                 HorizontalLayout {
-                    spacing: 12px;
+                    spacing: 10px;
 
                     Rectangle {
-                        width: 58px;
+                        width: 60px;
                         height: 34px;
-                        border-radius: 6px;
+                        border-radius: 7px;
                         background: #21262d;
                         Text {
                             text: root.rate-label;
@@ -207,12 +260,12 @@ export component EchoMainWindow inherits Window {
                     }
 
                     Rectangle {
-                        width: 64px;
+                        width: 68px;
                         height: 34px;
-                        border-radius: 6px;
+                        border-radius: 7px;
                         background: #21262d;
                         Text {
-                            text: root.is-muted ? "静音" : "声音";
+                            text: root.is-muted ? root.muted-label : root.sound-label;
                             color: #e6edf3;
                             font-size: 13px;
                             horizontal-alignment: center;
