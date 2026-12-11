@@ -13,11 +13,9 @@ native-media = ["echo-media/native-media"]
 
 [dependencies]
 echo-core = { path = "../echo-core" }
+echo-inference = { path = "../echo-inference" }
 echo-ipc = { path = "../echo-ipc" }
 echo-media = { path = "../echo-media" }
 echo-models = { path = "../echo-models" }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-
 [lints]
 workspace = true

@@ -22,6 +22,7 @@ aoidos-platform = { workspace = true, features = ["crash-reporting"] }
 echo-audio = { path = "../echo-audio" }
 echo-cli = { path = "../echo-cli" }
 echo-core = { path = "../echo-core" }
+echo-inference = { path = "../echo-inference" }
 echo-ipc = { path = "../echo-ipc" }
 echo-media = { path = "../echo-media" }
 echo-models = { path = "../echo-models" }

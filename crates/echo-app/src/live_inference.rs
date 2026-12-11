@@ -1,19 +1,21 @@
 //! 在播放器线程之外运行两个独立的推理会话。
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use echo_cli::{
-    AsrSegment, AsrSession, CliError, LlmSession, TranslationRequest, WorkerFactory, load_glossary,
-};
 use echo_core::{AudioMasterClock, SubtitleSegment};
+use echo_inference::{
+    AsrSegment, AsrSession, InferenceError, LlmSession, TranslationRequest, WorkerFactory,
+    load_glossary,
+};
 use echo_ipc::SidecarCancellation;
-use echo_media::{AsrAudioBatch, AsrAudioBatcher, PlaybackPipeline};
+use echo_media::{AsrAudioBatch, BackgroundAsrPrefetch};
 
-type Reply<T> = (u64, Result<T, CliError>);
+type Reply<T> = (u64, Result<T, InferenceError>);
 
 struct Request<I> {
     generation: u64,
@@ -35,9 +37,11 @@ struct Worker<I, O> {
 impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
     fn start<S>(
         name: &str,
-        spawn: impl Fn(&dyn Fn(&SidecarCancellation) -> bool) -> Result<S, CliError> + Send + 'static,
+        spawn: impl Fn(&dyn Fn(&SidecarCancellation) -> bool) -> Result<S, InferenceError>
+        + Send
+        + 'static,
         handle: fn(&S) -> &SidecarCancellation,
-        run: fn(&mut S, &I) -> Result<O, CliError>,
+        run: fn(&mut S, &I) -> Result<O, InferenceError>,
     ) -> std::io::Result<Self>
     where
         S: 'static,
@@ -162,7 +166,7 @@ type TranslateWorker = Worker<Translation, Vec<SubtitleSegment>>;
 pub(crate) struct LiveInference {
     asr: Worker<AsrAudioBatch, Vec<AsrSegment>>,
     llm: Option<TranslateWorker>,
-    audio: AsrAudioBatcher,
+    prefetch: BackgroundAsrPrefetch,
     translations: VecDeque<SubtitleSegment>,
     context: VecDeque<String>,
     source_language: String,
@@ -173,11 +177,14 @@ pub(crate) struct LiveInference {
 }
 
 impl LiveInference {
-    pub(crate) fn discover(generation: u64) -> Option<Self> {
+    pub(crate) fn discover(path: PathBuf, generation: u64) -> Option<Self> {
         let factory = WorkerFactory::discover().ok()?;
         if !factory.config().asr.model.is_file() {
             return None;
         }
+        let prefetch = BackgroundAsrPrefetch::start(path, generation)
+            .map_err(|err| eprintln!("启动 AI 音频预读失败：{err}"))
+            .ok()?;
         let source_language = factory.config().asr.source_language.as_str().to_owned();
         let target_language =
             std::env::var("AOIDOS_TARGET_LANGUAGE").unwrap_or_else(|_| "zh".into());
@@ -203,7 +210,7 @@ impl LiveInference {
         let mut live = Self {
             asr,
             llm,
-            audio: AsrAudioBatcher::default(),
+            prefetch,
             translations: VecDeque::new(),
             context: VecDeque::new(),
             source_language,
@@ -226,18 +233,18 @@ impl LiveInference {
         self.generation = generation;
         self.seek_ms = seek_ms;
         self.asr.seek(generation);
+        self.prefetch.seek(generation, seek_ms);
         if let Some(llm) = &self.llm {
             llm.seek(generation);
         }
         self.translations.clear();
         self.context.clear();
-        let _ = self.audio.finish();
     }
 
     pub(crate) fn step(
         &mut self,
-        pipe: &mut PlaybackPipeline,
         clock: &AudioMasterClock,
+        prefetch_target_ms: i64,
     ) -> (Vec<SubtitleSegment>, Vec<SubtitleSegment>) {
         let mut original = Vec::new();
         if let Some(segments) = current_reply(&mut self.asr, self.generation) {
@@ -261,24 +268,25 @@ impl LiveInference {
                 self.translations.truncate(64);
             }
         }
-        if !self.asr.busy {
-            if let Err(err) = pipe.pump_ai_prefetch(clock) {
-                eprintln!("AI 音频预读失败：{err}");
-            } else {
-                let batch = std::iter::from_fn(|| pipe.pop_asr_chunk())
-                    .find_map(|chunk| self.audio.push(chunk))
-                    .or_else(|| pipe.asr_finished().then(|| self.audio.finish()).flatten());
-                if let Some(batch) = batch {
+        if !self.asr.busy
+            && let Some(result) = self.prefetch.poll(prefetch_target_ms)
+        {
+            match result {
+                Ok(batch) => {
                     self.asr.submit(self.generation, batch);
                 }
+                Err(err) => eprintln!("AI 音频预读失败：{err}"),
             }
         }
         let mut translated = Vec::new();
         if let Some(llm) = &mut self.llm {
             translated = current_reply(llm, self.generation).unwrap_or_default();
             if !llm.busy && !self.translations.is_empty() {
-                let count = self.translations.len().min(4);
-                let segments: Vec<_> = self.translations.drain(..count).collect();
+                let Some(segments) =
+                    take_current_translation_batch(&mut self.translations, clock.pts_ms())
+                else {
+                    return (original, translated);
+                };
                 let lines: Vec<_> = segments.iter().map(|seg| seg.source_text.clone()).collect();
                 let mut request = TranslationRequest::new(
                     self.source_language.clone(),
@@ -296,6 +304,18 @@ impl LiveInference {
         }
         (original, translated)
     }
+}
+
+fn take_current_translation_batch(
+    translations: &mut VecDeque<SubtitleSegment>,
+    pts_ms: i64,
+) -> Option<Vec<SubtitleSegment>> {
+    translations.retain(|segment| segment.end_ms > pts_ms);
+    if translations.is_empty() {
+        return None;
+    }
+    let count = translations.len().min(4);
+    Some(translations.drain(..count).collect())
 }
 
 fn current_reply<I: Send + 'static, O: Send + 'static>(
@@ -318,7 +338,7 @@ fn current_reply<I: Send + 'static, O: Send + 'static>(
 fn translate(
     session: &mut LlmSession,
     job: &Translation,
-) -> Result<Vec<SubtitleSegment>, CliError> {
+) -> Result<Vec<SubtitleSegment>, InferenceError> {
     let lines = session.translate_window(job.request.clone())?;
     Ok(job
         .segments
@@ -348,7 +368,7 @@ mod tests {
     fn spawn_script(
         script: &str,
         register: &dyn Fn(&SidecarCancellation) -> bool,
-    ) -> Result<Session, CliError> {
+    ) -> Result<Session, InferenceError> {
         let mut client = SidecarClient::spawn_with_args(
             WorkerKind::Asr,
             Path::new("/bin/sh"),
@@ -361,7 +381,7 @@ mod tests {
         Ok(Session(client, handle))
     }
 
-    fn wait_for_reply(worker: &mut Worker<(), ()>) -> (u64, Result<Option<()>, CliError>) {
+    fn wait_for_reply(worker: &mut Worker<(), ()>) -> (u64, Result<Option<()>, InferenceError>) {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if let Some(response) = worker.poll() {
@@ -391,7 +411,7 @@ mod tests {
                 })
             },
             |session| &session.1,
-            |session, _| session.0.hello().map(drop).map_err(CliError::from),
+            |session, _| session.0.hello().map(drop).map_err(InferenceError::from),
         )?;
         assert!(worker.submit(0, ()), "启动旧代任务");
         launching.recv_timeout(Duration::from_secs(3))?;
@@ -423,7 +443,7 @@ mod tests {
                     spawn_script(script, register)
                 },
                 |session| &session.1,
-                |session, _| session.0.hello().map(drop).map_err(CliError::from),
+                |session, _| session.0.hello().map(drop).map_err(InferenceError::from),
             )?;
             assert!(worker.submit(0, ()), "提交待推理窗口");
             let (generation, result) = wait_for_reply(&mut worker);
@@ -431,5 +451,40 @@ mod tests {
             assert_eq!(result?, Some(()), "新进程完成原任务");
         }
         Ok(())
+    }
+
+    #[test]
+    fn drops_translation_windows_that_expire_while_llm_is_busy() {
+        let mut translations = VecDeque::from([
+            SubtitleSegment {
+                start_ms: 100,
+                end_ms: 300,
+                source_text: "过期字幕一".into(),
+                translated_text: None,
+                generation: 1,
+            },
+            SubtitleSegment {
+                start_ms: 300,
+                end_ms: 500,
+                source_text: "过期字幕二".into(),
+                translated_text: None,
+                generation: 1,
+            },
+            SubtitleSegment {
+                start_ms: 600,
+                end_ms: 900,
+                source_text: "当前字幕".into(),
+                translated_text: None,
+                generation: 1,
+            },
+        ]);
+
+        // LLM 忙碌期间，播放器越过前两条字幕，随后没有新的 ASR 结果可触发清理。
+        let Some(batch) = take_current_translation_batch(&mut translations, 550) else {
+            panic!("应提交仍有效的当前字幕");
+        };
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].source_text, "当前字幕");
+        assert!(translations.is_empty());
     }
 }

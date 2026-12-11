@@ -19,7 +19,7 @@
 | `cargo lint [clippy\|layering] --check` | 执行分层依赖校验与全目标 Clippy（`-D warnings`）检查。 | 已实现 |
 | `cargo test --locked --workspace` | 运行 workspace 全部单元测试与文档测试。 | 已实现 |
 | `cargo quality` | 聚合只读格式、分层检查、Clippy、全量测试与 Git hooks 编译检查。 | 已实现 |
-| `cargo ub-check` | 使用 Miri 检查 L1–L3 全部纯 Rust crate（`echo-core`、`echo-ipc`、`echo-media`、`echo-audio`、`echo-render`、`echo-models`、`echo-cli`）。 | 已实现 |
+| `cargo ub-check` | 使用 Miri 检查 L1–L4 全部纯 Rust crate（`echo-core`、`echo-ipc`、`echo-media`、`echo-audio`、`echo-render`、`echo-models`、`echo-inference`、`echo-cli`）。 | 已实现 |
 | `cargo dependency-audit` | 运行 `cargo-deny` 审计公告、GPLv3 兼容许可证与依赖来源。 | 已实现 |
 | `cargo hooks <install\|check>` | 编译并启用本地原生 Rust Git hooks（`echo-git-hook`）。 | 已实现 |
 | `cargo xtask package` | 组装目标平台的 DMG / MSI / AppImage 安装包（附带 `THIRD_PARTY_LICENSES/`）。 | 规划（任务 010） |

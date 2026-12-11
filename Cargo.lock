@@ -958,6 +958,7 @@ dependencies = [
  "echo-audio",
  "echo-cli",
  "echo-core",
+ "echo-inference",
  "echo-ipc",
  "echo-media",
  "echo-models",
@@ -978,11 +979,10 @@ name = "echo-cli"
 version = "0.1.0"
 dependencies = [
  "echo-core",
+ "echo-inference",
  "echo-ipc",
  "echo-media",
  "echo-models",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -995,6 +995,16 @@ dependencies = [
 [[package]]
 name = "echo-core"
 version = "0.1.0"
+
+[[package]]
+name = "echo-inference"
+version = "0.1.0"
+dependencies = [
+ "echo-ipc",
+ "echo-models",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "echo-ipc"

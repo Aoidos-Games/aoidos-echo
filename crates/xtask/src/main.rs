@@ -54,17 +54,30 @@ const LAYERING_POLICY: LayeringPolicy = LayeringPolicy {
             zero_required_dependencies: false,
         },
         LayerSpec {
-            package: "echo-cli",
+            package: "echo-inference",
             rank: 3,
-            allowed: &["echo-core", "echo-ipc", "echo-media", "echo-models"],
+            allowed: &["echo-ipc", "echo-models"],
             zero_required_dependencies: false,
         },
         LayerSpec {
-            package: "echo-app",
+            package: "echo-cli",
             rank: 4,
             allowed: &[
                 "echo-core",
                 "echo-ipc",
+                "echo-inference",
+                "echo-media",
+                "echo-models",
+            ],
+            zero_required_dependencies: false,
+        },
+        LayerSpec {
+            package: "echo-app",
+            rank: 6,
+            allowed: &[
+                "echo-core",
+                "echo-ipc",
+                "echo-inference",
                 "echo-media",
                 "echo-audio",
                 "echo-render",
@@ -75,18 +88,18 @@ const LAYERING_POLICY: LayeringPolicy = LayeringPolicy {
         },
         LayerSpec {
             package: "echo-cli-bin",
-            rank: 4,
+            rank: 5,
             allowed: &["echo-cli"],
             zero_required_dependencies: false,
         },
         LayerSpec {
             package: "xtask",
-            rank: 5,
+            rank: 6,
             allowed: &[],
             zero_required_dependencies: false,
         },
     ],
-    // L1-L3（含无头 CLI）严禁出现 GUI/渲染引擎与裸 C/C++ FFI 或静态 AI 推理库
+    // L1–L5（含独立无头入口）严禁引入 GUI 引擎、裸 C/C++ FFI 和静态 AI 推理库。
     forbidden_engine_prefixes: &[
         "slint",
         "wgpu",
@@ -96,7 +109,7 @@ const LAYERING_POLICY: LayeringPolicy = LayeringPolicy {
         "whisper-rs",
         "llama-cpp",
     ],
-    max_engine_free_rank: 3,
+    max_engine_free_rank: 5,
     forbidden_product_prefixes: &["historia-"],
 };
 
@@ -108,6 +121,7 @@ const MIRI_SPEC: MiriSpec<'static> = MiriSpec {
         "echo-audio",
         "echo-render",
         "echo-models",
+        "echo-inference",
         "echo-cli",
     ],
     bin_targets: &[],

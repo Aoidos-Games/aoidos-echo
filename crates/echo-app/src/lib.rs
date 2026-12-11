@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use aoidos_media::{HwAccelBackend, Pts, RgbaBitmapSlice, VideoFrame};
 use echo_audio::{AudioEngine, AudioOutputSpec};
 use echo_core::{AudioMasterClock, PlaybackState, SubtitleIndex, SubtitleSegment};
-use echo_ipc::{SidecarClient, WorkerKind};
+use echo_ipc::WorkerKind;
 use echo_media::{DualDemuxConfig, PlaybackPipeline, SubtitleOverlayEngine};
 use echo_render::{
     ColorSpace, ComposedRgbaFrame, FrameComposer, FrameSyncDecision, evaluate_frame_sync,
@@ -63,8 +63,6 @@ pub struct PlayerController {
     subtitles: SubtitleIndex,
     file_subtitles: Vec<SubtitleSegment>,
     live_inference: Option<LiveInference>,
-    asr_worker: Option<SidecarClient>,
-    llm_worker: Option<SidecarClient>,
     playlist: Vec<PathBuf>,
     current_index: Option<usize>,
 }
@@ -88,21 +86,9 @@ impl PlayerController {
             subtitles: SubtitleIndex::new(),
             file_subtitles: Vec::new(),
             live_inference: None,
-            asr_worker: None,
-            llm_worker: None,
             playlist: Vec::new(),
             current_index: None,
         }
-    }
-
-    /// 挂载已启动的 `aoidos-asr-worker` 客户端。
-    pub fn attach_asr_worker(&mut self, worker: SidecarClient) {
-        self.asr_worker = Some(worker);
-    }
-
-    /// 挂载已启动的 `aoidos-llm-worker` 客户端。
-    pub fn attach_llm_worker(&mut self, worker: SidecarClient) {
-        self.llm_worker = Some(worker);
     }
 
     pub fn open_video(&mut self, path: PathBuf) {
@@ -110,7 +96,8 @@ impl PlayerController {
         let srt_candidate = path.with_extension("srt");
         let ass_candidate = path.with_extension("ass");
         let ssa_candidate = path.with_extension("ssa");
-        let mut pipe = PlaybackPipeline::open_or_fallback(&path, self.demux_config.clone());
+        let mut pipe =
+            PlaybackPipeline::open_playback_or_fallback(&path, self.demux_config.clone());
 
         // 切换视频时重置旧 ASS 字幕引擎（优先原生 libass，不可用时自动降级）
         let (init_w, init_h) = pipe
@@ -138,9 +125,6 @@ impl PlayerController {
         let _ = pipe.pump_playback();
         self.pipeline = Some(pipe);
 
-        let idx = self.playlist.len();
-        self.playlist.push(path);
-        self.current_index = Some(idx);
         let gen_id = self.clock.seek(0);
         self.audio.reset_for_seek(0);
         self.clock.play();
@@ -152,7 +136,7 @@ impl PlayerController {
             .unwrap_or_default();
         self.reset_subtitles(gen_id);
         if self.file_subtitles.is_empty() && self.pipeline_fallback_reason().is_none() {
-            self.live_inference = LiveInference::discover(gen_id);
+            self.live_inference = LiveInference::discover(path.clone(), gen_id);
         }
 
         // 若同目录存在同名外挂 .ass / .ssa，自动载入特效字幕渲染引擎
@@ -161,6 +145,8 @@ impl PlayerController {
         {
             let _ = self.overlay.load_ass(&ass_bytes);
         }
+        self.current_index = Some(self.playlist.len());
+        self.playlist.push(path);
     }
 
     /// 返回当前播放管线实际生效的解码后端（硬解或软件回退）。
@@ -324,8 +310,9 @@ impl PlayerController {
 
     /// 更新后台字幕，暂停期间也可接收 Seek 后的新结果。
     pub fn poll_live_subtitles(&mut self) {
-        if let (Some(inference), Some(pipe)) = (&mut self.live_inference, &mut self.pipeline) {
-            let (original, translated) = inference.step(pipe, &self.clock);
+        if let Some(inference) = &mut self.live_inference {
+            let target_ms = self.demux_config.prefetch_target_ms(&self.clock);
+            let (original, translated) = inference.step(&self.clock, target_ms);
             for segment in original {
                 self.subtitles.insert(segment);
             }
@@ -381,12 +368,6 @@ impl PlayerController {
         if let Some(pipe) = self.pipeline.as_mut() {
             let _ = pipe.seek(Pts::from_millis(clamped));
             let _ = pipe.pump_playback();
-        }
-        if let Some(asr) = self.asr_worker.as_mut() {
-            let _ = asr.cancel_job();
-        }
-        if let Some(llm) = self.llm_worker.as_mut() {
-            let _ = llm.cancel_job();
         }
         gen_id
     }

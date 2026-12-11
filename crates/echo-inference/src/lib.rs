@@ -1,4 +1,4 @@
-//! 可供桌面后台任务与无头 CLI 共用的 Sidecar 会话。
+//! 桌面与无头 CLI 共用的 Sidecar 推理会话与运行时配置。
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -9,42 +9,43 @@ use std::path::{Path, PathBuf};
 use echo_ipc::{SidecarCancellation, SidecarClient, WorkerKind};
 use serde::{Deserialize, Serialize};
 
-/// CLI 与后台推理统一使用的错误；第三方错误类型不越过 crate 边界。
+/// 桌面与 CLI 推理统一使用的错误；第三方错误类型不越过 crate 边界。
 #[derive(Debug)]
-pub struct CliError(String);
+pub struct InferenceError(String);
 
-impl CliError {
-    fn new(message: impl Into<String>) -> Self {
+impl InferenceError {
+    pub fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }
 }
 
-impl fmt::Display for CliError {
+impl fmt::Display for InferenceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for CliError {}
+impl std::error::Error for InferenceError {}
 
-impl From<echo_ipc::IpcError> for CliError {
+impl From<echo_ipc::IpcError> for InferenceError {
     fn from(err: echo_ipc::IpcError) -> Self {
         Self::new(err.to_string())
     }
 }
 
 /// 从 JSON 对象文件读取共享术语映射，供 CLI 与桌面推理设置复用。
-pub fn load_glossary(path: &Path) -> Result<BTreeMap<String, String>, CliError> {
-    let bytes = fs::read(path)
-        .map_err(|err| CliError::new(format!("读取术语表失败（{}）：{err}", path.display())))?;
+pub fn load_glossary(path: &Path) -> Result<BTreeMap<String, String>, InferenceError> {
+    let bytes = fs::read(path).map_err(|err| {
+        InferenceError::new(format!("读取术语表失败（{}）：{err}", path.display()))
+    })?;
     let glossary: BTreeMap<String, String> = serde_json::from_slice(&bytes).map_err(|err| {
-        CliError::new(format!("解析术语表 JSON 失败（{}）：{err}", path.display()))
+        InferenceError::new(format!("解析术语表 JSON 失败（{}）：{err}", path.display()))
     })?;
     if glossary
         .iter()
         .any(|(source, target)| source.trim().is_empty() || target.trim().is_empty())
     {
-        return Err(CliError::new("术语表不能包含空原文或空译文"));
+        return Err(InferenceError::new("术语表不能包含空原文或空译文"));
     }
     Ok(glossary)
 }
@@ -105,14 +106,14 @@ impl WorkerFactory {
     }
 
     /// 根据环境变量、PATH 与本地模型缓存解析开发和桌面默认项。
-    pub fn discover() -> Result<Self, CliError> {
+    pub fn discover() -> Result<Self, InferenceError> {
         let models_dir = models_dir()
-            .ok_or_else(|| CliError::new("无法确定默认模型目录，请显式配置模型路径"))?;
+            .ok_or_else(|| InferenceError::new("无法确定默认模型目录，请显式配置模型路径"))?;
         let recommendation = echo_models::recommend_models(&echo_models::detect_hardware_profile());
         let lightweight_asr = echo_models::find_model("whisper-small-q5_1")
-            .ok_or_else(|| CliError::new("内置清单缺少轻量 ASR 模型"))?;
+            .ok_or_else(|| InferenceError::new("内置清单缺少轻量 ASR 模型"))?;
         let lightweight_llm = echo_models::find_model("hy-mt2-1.8b-q4_k_m")
-            .ok_or_else(|| CliError::new("内置清单缺少轻量翻译模型"))?;
+            .ok_or_else(|| InferenceError::new("内置清单缺少轻量翻译模型"))?;
         let asr_default = preferred_cached_path(&recommendation.asr, &lightweight_asr, &models_dir);
         let llm_default = preferred_cached_path(&recommendation.llm, &lightweight_llm, &models_dir);
         let asr_name = WorkerKind::Asr.binary_filename();
@@ -162,7 +163,7 @@ impl WorkerFactory {
     }
 
     /// 启动 ASR Worker 并验证 JSON 握手声明 `inference: true`。
-    pub fn spawn_asr(&self) -> Result<AsrSession, CliError> {
+    pub fn spawn_asr(&self) -> Result<AsrSession, InferenceError> {
         self.spawn_asr_controlled(|_| true)
     }
 
@@ -170,7 +171,7 @@ impl WorkerFactory {
     pub fn spawn_asr_controlled(
         &self,
         register: impl FnOnce(&SidecarCancellation) -> bool,
-    ) -> Result<AsrSession, CliError> {
+    ) -> Result<AsrSession, InferenceError> {
         let config = &self.config.asr;
         require_model(&config.model, "ASR")?;
         if let Some(path) = config.vad_model.as_deref() {
@@ -194,17 +195,17 @@ impl WorkerFactory {
             args.push(OsString::from("--cpu"));
         }
         let mut client = SidecarClient::spawn_with_args(WorkerKind::Asr, &binary, &args)
-            .map_err(|err| CliError::new(format!("启动 ASR Sidecar 失败：{err}")))?;
+            .map_err(|err| InferenceError::new(format!("启动 ASR Sidecar 失败：{err}")))?;
         let cancel = client.cancellation_handle();
         if !register(&cancel) {
-            return Err(CliError::new("ASR Sidecar 启动已取消"));
+            return Err(InferenceError::new("ASR Sidecar 启动已取消"));
         }
         check_inference_hello(&mut client, "ASR")?;
         Ok(AsrSession { client, cancel })
     }
 
     /// 启动翻译 Worker 并验证 JSON 握手声明 `inference: true`。
-    pub fn spawn_llm(&self) -> Result<LlmSession, CliError> {
+    pub fn spawn_llm(&self) -> Result<LlmSession, InferenceError> {
         self.spawn_llm_controlled(|_| true)
     }
 
@@ -212,7 +213,7 @@ impl WorkerFactory {
     pub fn spawn_llm_controlled(
         &self,
         register: impl FnOnce(&SidecarCancellation) -> bool,
-    ) -> Result<LlmSession, CliError> {
+    ) -> Result<LlmSession, InferenceError> {
         let config = &self.config.llm;
         require_model(&config.model, "翻译")?;
         let binary = config
@@ -228,10 +229,10 @@ impl WorkerFactory {
             args.push(OsString::from(layers.to_string()));
         }
         let mut client = SidecarClient::spawn_with_args(WorkerKind::Llm, &binary, &args)
-            .map_err(|err| CliError::new(format!("启动 LLM Sidecar 失败：{err}")))?;
+            .map_err(|err| InferenceError::new(format!("启动 LLM Sidecar 失败：{err}")))?;
         let cancel = client.cancellation_handle();
         if !register(&cancel) {
-            return Err(CliError::new("LLM Sidecar 启动已取消"));
+            return Err(InferenceError::new("LLM Sidecar 启动已取消"));
         }
         check_inference_hello(&mut client, "LLM")?;
         Ok(LlmSession { client, cancel })
@@ -301,30 +302,32 @@ fn sdk_target_name() -> &'static str {
     "unsupported"
 }
 
-fn require_model(path: &Path, role: &str) -> Result<(), CliError> {
+fn require_model(path: &Path, role: &str) -> Result<(), InferenceError> {
     if path.is_file() {
         Ok(())
     } else {
-        Err(CliError::new(format!(
+        Err(InferenceError::new(format!(
             "缺少{role}模型文件：{}（请先运行 models download 或指定模型路径）",
             path.display()
         )))
     }
 }
 
-fn check_inference_hello(client: &mut SidecarClient, role: &str) -> Result<(), CliError> {
+fn check_inference_hello(client: &mut SidecarClient, role: &str) -> Result<(), InferenceError> {
     let response = client
         .hello()
-        .map_err(|err| CliError::new(format!("{role} Sidecar 握手失败：{err}")))?;
+        .map_err(|err| InferenceError::new(format!("{role} Sidecar 握手失败：{err}")))?;
     let value: serde_json::Value = serde_json::from_str(&response)
-        .map_err(|err| CliError::new(format!("{role} Sidecar 握手 JSON 无效：{err}")))?;
+        .map_err(|err| InferenceError::new(format!("{role} Sidecar 握手 JSON 无效：{err}")))?;
     if value.get("abi_major").and_then(serde_json::Value::as_u64)
         != Some(u64::from(echo_ipc::IPC_ABI_MAJOR))
     {
-        return Err(CliError::new(format!("{role} Sidecar IPC ABI 不兼容")));
+        return Err(InferenceError::new(format!(
+            "{role} Sidecar IPC ABI 不兼容"
+        )));
     }
     if value.get("inference").and_then(serde_json::Value::as_bool) != Some(true) {
-        return Err(CliError::new(format!(
+        return Err(InferenceError::new(format!(
             "{role} Sidecar 未声明 inference=true：{response}"
         )));
     }
@@ -344,9 +347,12 @@ struct AsrResponse {
     segments: Vec<AsrSegment>,
 }
 
-fn decode_asr_response(response: &str, sample_count: usize) -> Result<Vec<AsrSegment>, CliError> {
+fn decode_asr_response(
+    response: &str,
+    sample_count: usize,
+) -> Result<Vec<AsrSegment>, InferenceError> {
     let mut parsed: AsrResponse = serde_json::from_str(response)
-        .map_err(|err| CliError::new(format!("ASR 响应 JSON 无效：{err}")))?;
+        .map_err(|err| InferenceError::new(format!("ASR 响应 JSON 无效：{err}")))?;
     let duration_ms = (sample_count / 16) as i64;
     parsed.segments.retain_mut(|segment| {
         segment.start_ms = segment.start_ms.max(0);
@@ -364,11 +370,11 @@ pub struct AsrSession {
 
 impl AsrSession {
     /// 发起一次识别，返回相对输入块起点的时间戳。
-    pub fn transcribe_chunk(&mut self, samples: &[f32]) -> Result<Vec<AsrSegment>, CliError> {
+    pub fn transcribe_chunk(&mut self, samples: &[f32]) -> Result<Vec<AsrSegment>, InferenceError> {
         let response = self
             .client
             .send_audio_pcm_16k(samples)
-            .map_err(|err| CliError::new(format!("ASR PCM 请求失败：{err}")))?;
+            .map_err(|err| InferenceError::new(format!("ASR PCM 请求失败：{err}")))?;
         decode_asr_response(&response, samples.len())
     }
 
@@ -377,7 +383,7 @@ impl AsrSession {
         &mut self,
         start_ms: i64,
         samples: &[f32],
-    ) -> Result<Vec<AsrSegment>, CliError> {
+    ) -> Result<Vec<AsrSegment>, InferenceError> {
         let mut segments = self.transcribe_chunk(samples)?;
         for segment in &mut segments {
             segment.start_ms = segment.start_ms.saturating_add(start_ms);
@@ -391,15 +397,15 @@ impl AsrSession {
         &self.cancel
     }
 
-    pub fn cancel(&self) -> Result<(), CliError> {
+    pub fn cancel(&self) -> Result<(), InferenceError> {
         self.cancel.cancel();
         Ok(())
     }
 
-    pub fn shutdown(&mut self) -> Result<(), CliError> {
+    pub fn shutdown(&mut self) -> Result<(), InferenceError> {
         self.client
             .shutdown()
-            .map_err(|err| CliError::new(format!("关闭 ASR Sidecar 失败：{err}")))
+            .map_err(|err| InferenceError::new(format!("关闭 ASR Sidecar 失败：{err}")))
     }
 }
 
@@ -446,7 +452,7 @@ impl LlmSession {
     pub fn translate_lines(
         &mut self,
         request: TranslationRequest,
-    ) -> Result<Vec<String>, CliError> {
+    ) -> Result<Vec<String>, InferenceError> {
         self.translate_window(request)
     }
 
@@ -454,7 +460,7 @@ impl LlmSession {
     pub fn translate_window(
         &mut self,
         request: TranslationRequest,
-    ) -> Result<Vec<String>, CliError> {
+    ) -> Result<Vec<String>, InferenceError> {
         if request.lines.is_empty() {
             return Ok(Vec::new());
         }
@@ -470,11 +476,11 @@ impl LlmSession {
                         context: request.context.clone(),
                         glossary: request.glossary.clone(),
                     };
-                    let result = self
-                        .translate_once(&single)?
-                        .ok_or_else(|| CliError::new("逐句翻译返回格式错误，无法恢复字幕行映射"))?;
+                    let result = self.translate_once(&single)?.ok_or_else(|| {
+                        InferenceError::new("逐句翻译返回格式错误，无法恢复字幕行映射")
+                    })?;
                     if result.len() != 1 {
-                        return Err(CliError::new(format!(
+                        return Err(InferenceError::new(format!(
                             "逐句翻译返回 {} 行，无法保持字幕时间轴对应",
                             result.len()
                         )));
@@ -482,7 +488,7 @@ impl LlmSession {
                     let translated = result
                         .into_iter()
                         .next()
-                        .ok_or_else(|| CliError::new("逐句翻译结果意外为空"))?;
+                        .ok_or_else(|| InferenceError::new("逐句翻译结果意外为空"))?;
                     recovered.push(translated);
                 }
                 Ok(recovered)
@@ -493,13 +499,13 @@ impl LlmSession {
     fn translate_once(
         &mut self,
         request: &TranslationRequest,
-    ) -> Result<Option<Vec<String>>, CliError> {
+    ) -> Result<Option<Vec<String>>, InferenceError> {
         let payload = serde_json::to_vec(request)
-            .map_err(|err| CliError::new(format!("编码批译请求失败：{err}")))?;
+            .map_err(|err| InferenceError::new(format!("编码批译请求失败：{err}")))?;
         let response = self
             .client
             .send_translate_batch(&payload)
-            .map_err(|err| CliError::new(format!("批译请求失败：{err}")))?;
+            .map_err(|err| InferenceError::new(format!("批译请求失败：{err}")))?;
         Ok(serde_json::from_str::<TranslationResponse>(&response)
             .ok()
             .map(|parsed| parsed.lines))
@@ -510,15 +516,15 @@ impl LlmSession {
         &self.cancel
     }
 
-    pub fn cancel(&self) -> Result<(), CliError> {
+    pub fn cancel(&self) -> Result<(), InferenceError> {
         self.cancel.cancel();
         Ok(())
     }
 
-    pub fn shutdown(&mut self) -> Result<(), CliError> {
+    pub fn shutdown(&mut self) -> Result<(), InferenceError> {
         self.client
             .shutdown()
-            .map_err(|err| CliError::new(format!("关闭 LLM Sidecar 失败：{err}")))
+            .map_err(|err| InferenceError::new(format!("关闭 LLM Sidecar 失败：{err}")))
     }
 }
 
@@ -527,7 +533,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn asr_window_preserves_valid_cues_when_a_boundary_cue_collapses() -> Result<(), CliError> {
+    fn asr_window_preserves_valid_cues_when_a_boundary_cue_collapses() -> Result<(), InferenceError>
+    {
         let response = r#"{"segments":[{"start_ms":100,"end_ms":500,"text":"hello"},{"start_ms":1000,"end_ms":1001,"text":"tail"}]}"#;
         assert_eq!(
             decode_asr_response(response, 16_000)?,

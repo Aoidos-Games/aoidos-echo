@@ -250,6 +250,29 @@ impl PlaybackPipeline {
         }
     }
 
+    /// 仅打开主播放解复用器，AI 预读由后台任务独立管理。
+    #[must_use]
+    pub fn open_playback_or_fallback(path: &Path, config: DualDemuxConfig) -> Self {
+        match FfmpegDecoder::open(path, DemuxRole::Playback, config.playback_hw_policy.clone()) {
+            Ok(playback) => Self::from_decoders(Box::new(playback), None, config),
+            Err(err) => {
+                let mut pipe = Self::from_decoders(
+                    Box::new(SyntheticMediaDecoder::new(
+                        DemuxRole::Playback,
+                        320,
+                        180,
+                        180_000,
+                    )),
+                    None,
+                    config,
+                );
+                pipe.active_backend = HwAccelBackend::Software;
+                pipe.fallback_reason = Some(err.to_string());
+                pipe
+            }
+        }
+    }
+
     #[must_use]
     pub fn info(&self) -> &MediaInfo {
         self.playback_decoder.info()

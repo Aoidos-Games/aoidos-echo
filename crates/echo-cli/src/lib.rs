@@ -1,15 +1,14 @@
-//! `echo-cli`：L3 共享无头批处理引擎。
+//! `echo-cli`：L4 共享无头批处理引擎。
 //!
 //! 同时服务 `aoidos-echo sub ...`（桌面二进制内置无头模式）与独立零 GUI 二进制 `aoidos-echo-cli`。
 //! 严禁在本 crate 引入 `slint`、`wgpu` 或任何窗口系统依赖。
 
 use std::path::PathBuf;
 
-mod workers;
-
-pub use workers::{
-    AsrSegment, AsrSession, AsrWorkerConfig, CliError, LlmSession, LlmWorkerConfig, SourceLanguage,
-    TranslationRequest, WorkerConfig, WorkerFactory, load_glossary,
+pub use echo_inference::{
+    AsrSegment, AsrSession, AsrWorkerConfig, InferenceError as CliError, LlmSession,
+    LlmWorkerConfig, SourceLanguage, TranslationRequest, WorkerConfig, WorkerFactory,
+    load_glossary,
 };
 
 use echo_core::{SubtitleIndex, SubtitleSegment, resolve_non_overwriting_srt_path};

@@ -9,8 +9,10 @@
   - `ControlHello`、`AsrSegment`、`TranslateBatch` 与 `TranslateResult` 使用 UTF-8 JSON。音频数据帧直接传输小端 `f32` PCM。
   - ASR 响应的时间戳相对于当前 PCM 窗口，宿主换算到媒体时间轴。`TranslateBatch` 带上最近三句原文和 JSON 术语表，返回行数漂移时逐句重试。
 - **Seek 抢占与异常恢复**：
-  - 打开视频或 Seek 会建立新的代际，清空旧预读窗口。推理线程尽可能发送 `CancelJob` 帧，终止仍在等待同步结果的 Worker。原文识别与翻译回填均检查代际。
+  - 桌面端用后台线程独立解码和重采样 AI 音轨，最多保留一个待消费的 PCM 批次。播放线程按主时钟请求预读并轮询结果。无头批处理顺序解码同一套 16 kHz PCM 窗口。
+  - 打开视频或 Seek 会建立新的代际，清空旧预读窗口。推理线程尽可能发送 `CancelJob` 帧，终止仍在等待同步结果的 Worker。PCM 批次、原文识别与翻译回填均检查代际。
   - 两条推理通路分别在后台运行，Worker 崩溃后重启并重试同代窗口一次。模型初始化失败支持 CPU 回退。持久化和长期守护见[任务 007](../../task/007-sqlite-wal-persistence-and-stability.md)。
+- `echo-inference` 保存桌面与 CLI 共用的模型和 Worker 路径解析、握手、推理响应映射及翻译兜底策略。
 
 ## 运行离线推理
 
@@ -30,7 +32,7 @@ cargo run -p echo-app --features native-media -- movie.mkv
 
 ## 混合字幕调度器、SQLite 缓存与 `.srt` 自动落盘
 
-播放器采用 **“渐进式边看边算 + 全片/队列批处理”** 混合架构，底层共用同一套基于时间区间（Time Range）的任务调度器：
+桌面端按播放时间预读并按代际回填实时字幕。无头 CLI 按源顺序处理完整音轨或外挂字幕。两条路径共用 PCM 窗口、Sidecar 会话和批译规则。跨会话时间区间的去重和恢复见[任务 007](../../task/007-sqlite-wal-persistence-and-stability.md)。
 
 ### 快速文件指纹与 SQLite（WAL）持久化
 
