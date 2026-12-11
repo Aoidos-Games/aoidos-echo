@@ -164,6 +164,10 @@ fn run_desktop_gui(initial_video: Option<std::path::PathBuf>) -> Result<(), slin
                 let playing = ctrl.borrow().state() == PlaybackState::Playing;
                 if playing {
                     sync_ui_frame(&ctrl, &w, 33);
+                } else {
+                    let mut controller = ctrl.borrow_mut();
+                    controller.poll_live_subtitles();
+                    sync_ui_subtitles(&controller, &w);
                 }
             }
         });
@@ -187,18 +191,19 @@ fn sync_ui_frame(
         window.set_video_frame(Image::from_rgba8(buffer));
     }
     window.set_current_time_label(format_hms(c.pts_ms()).into());
-    let active = c.active_subtitles();
-    if let Some(seg) = active.first() {
-        let primary = seg
-            .translated_text
-            .as_deref()
-            .unwrap_or(seg.source_text.as_str());
-        window.set_primary_subtitle(primary.into());
-        window.set_secondary_subtitle(seg.source_text.clone().into());
-    } else {
-        window.set_primary_subtitle("".into());
-        window.set_secondary_subtitle("".into());
-    }
+    sync_ui_subtitles(&c, window);
+}
+
+fn sync_ui_subtitles(controller: &PlayerController, window: &ui::EchoMainWindow) {
+    let active = controller.active_subtitles();
+    let (primary, secondary) = active.first().map_or(("", ""), |segment| {
+        segment.translated_text.as_deref().map_or_else(
+            || (segment.source_text.as_str(), ""),
+            |translation| (translation, segment.source_text.as_str()),
+        )
+    });
+    window.set_primary_subtitle(primary.into());
+    window.set_secondary_subtitle(secondary.into());
 }
 
 fn apply_locale(window: &ui::EchoMainWindow, locale: Locale, has_media: bool) {

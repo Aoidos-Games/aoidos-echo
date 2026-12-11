@@ -46,7 +46,7 @@
 | ModelScope Hy-MT2 1.8B 与 7B 文件清单和 HTTP 探测 | 字节数和 SHA-256 与 Hugging Face 清单相同，`Range: bytes=0-63` 返回 206 | 两项均通过 |
 | 原生 CLI 对 14.22 秒样片执行 `sub --bilingual` | 生成合法双语 `.srt`，不覆盖已有文件，RTF < 0.3 | Linux 通过，AMD Vulkan 执行 Whisper Small，CPU 执行 Hy-MT2 1.8B，耗时 2.09 秒，RTF 0.147 |
 | `cargo echo-cli sub <video> --srt <original.srt> --mono` | 外挂字幕通过 LLM 直接翻译，保持时间轴与原文件 | Linux 通过，两条英文字幕生成中文译文 |
-| `native_live_subtitles_recover_after_seeks` | 连续三个 Seek 后 3 秒内显示最新代际的译文 | Linux 原生媒体与真实双 Worker，通过，测试耗时 1.31 秒 |
+| `native_live_subtitles_recover_after_seeks` | 暂停时连续三个 Seek，3 秒内显示最新代际的译文 | Linux 原生媒体与真实双 Worker，通过，测试耗时 1.41 秒 |
 | `cargo test --locked -p echo-app --lib live_inference::tests` | 对阻塞握手快速 Seek，分别模拟 ASR 和 LLM Worker 退出，并重试原任务 | Linux 通过，2 项 |
 
 ## 结果与剩余项

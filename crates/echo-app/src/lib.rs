@@ -245,20 +245,12 @@ impl PlayerController {
         fallback_w: u32,
         fallback_h: u32,
     ) -> Result<Option<ComposedRgbaFrame>, String> {
+        self.poll_live_subtitles();
         let Some(mut pipe) = self.pipeline.take() else {
             return self.step_demo_frame(delta_ms, fallback_w, fallback_h);
         };
 
         let _ = pipe.pump_playback();
-        if let Some(inference) = &mut self.live_inference {
-            let (original, translated) = inference.step(&mut pipe, &self.clock);
-            for segment in original {
-                self.subtitles.insert(segment);
-            }
-            for segment in translated {
-                self.subtitles.apply_translation(segment);
-            }
-        }
 
         if self.clock.state() == PlaybackState::Playing && delta_ms > 0 {
             // 先 peek 确认环形缓冲有足够空间再出队，避免半包丢弃与声道错位
@@ -328,6 +320,19 @@ impl PlayerController {
 
         self.pipeline = Some(pipe);
         result
+    }
+
+    /// 更新后台字幕，暂停期间也可接收 Seek 后的新结果。
+    pub fn poll_live_subtitles(&mut self) {
+        if let (Some(inference), Some(pipe)) = (&mut self.live_inference, &mut self.pipeline) {
+            let (original, translated) = inference.step(pipe, &self.clock);
+            for segment in original {
+                self.subtitles.insert(segment);
+            }
+            for segment in translated {
+                self.subtitles.apply_translation(segment);
+            }
+        }
     }
 
     /// 按桌面定时帧间隔推进播放主时钟，并合成当前时刻的视频+字幕 RGBA8 帧。
@@ -519,12 +524,17 @@ mod tests {
             player.pipeline_fallback_reason().is_none(),
             "必须使用原生媒体解复用器"
         );
+        player.toggle_play_pause();
+        for _ in 0..32 {
+            player.poll_live_subtitles();
+            std::thread::sleep(Duration::from_millis(2));
+        }
         player.seek_ms(1_000);
         player.seek_ms(7_000);
         let generation = player.seek_ms(4_000);
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            player.step_playback(0, 32, 32)?;
+            player.poll_live_subtitles();
             if player.active_subtitles().iter().any(|subtitle| {
                 subtitle.generation == generation && subtitle.translated_text.is_some()
             }) {
