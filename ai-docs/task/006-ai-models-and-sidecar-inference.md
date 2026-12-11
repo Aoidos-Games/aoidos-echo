@@ -1,6 +1,6 @@
 # 006 — AI 离线模型体系、多源下载器与双 Sidecar 真实推理
 
-- 状态：`planned`
+- 状态：`in-progress`
 - 依赖：[005 — 原生媒体播放闭环与真实音画驱动](005-native-media-playback-loop.md)
 
 ## 目标与范围
@@ -10,7 +10,7 @@
 ## AI 模型体系与架构设计
 
 1. **三段式流水线与显存隔离**：
-   - **VAD（常驻 CPU，`aoidos-asr-worker` 内置）**：Silero VAD v5（~2 MB），零显存占用；切分有效语音区间（1.5–15 秒语义块，附带 200ms 前后 padding），彻底抑制纯音乐/静音段触发 Whisper 幻觉重复。
+   - **VAD（常驻 CPU，`aoidos-asr-worker` 内置）**：SDK 打包 `ggml-silero-v6.2.0.bin` 并锁定 SHA-256。Whisper 的公开 VAD API 将有效语音切分为不超过 15 秒的区间，前后留出 200 ms，减少静音和纯音乐引发的误识别。
    - **ASR（`aoidos-asr-worker` + `whisper.cpp` + `GGML_BACKEND_DL`）**：
      - 硬件档位自动选择：
        - `Lightweight`（<6 GB 显存或纯 CPU）：`ggml-small-q5_1.bin`（~190 MB）
@@ -33,14 +33,30 @@
 
 ## 验收与验证
 
-- [ ] `echo-models` 断点续传下载器可在中断后恢复下载，对损坏 SHA-256 拒绝落盘并清理临时文件。
-- [ ] 实机跑通 16kHz 音频 -> Silero VAD -> Whisper -> Qwen 滑动窗口批译 -> 双语 `.srt` 输出，目标档位 RTF < 0.3。
-- [ ] 连续快速 Seek 无旧字幕串台，模拟任意单个 Sidecar 崩溃时主进程不闪退。
+- [x] `echo-models` 断点续传下载器可在中断后恢复下载，对损坏 SHA-256 拒绝落盘并清理临时文件。
+- [x] 实机跑通 16kHz 音频 -> Silero VAD -> Whisper -> 专用翻译模型滑动窗口批译 -> 双语 `.srt` 输出，目标档位 RTF < 0.3。
+- [x] 连续快速 Seek 无旧字幕串台，模拟任意单个 Sidecar 崩溃时主进程不闪退。
 
 | 环境或命令 | 预期 | 实际结果 |
 | --- | --- | --- |
-| `cargo echo-cli sub <video> --bilingual` | 生成合法双语 `.srt` 且不覆盖同名原字幕 | 未执行 |
+| `cargo test --locked -p echo-models download::tests`（Linux、环回 HTTP） | 断线后按偏移续传，保留短 206 响应进度，镜像忽略或拒绝 Range 时重下，拒绝错误摘要和并发写入 | 通过，5 项 |
+| `cargo test --locked -p echo-cli -p echo-cli-bin` | 独立 CLI 及共享命令参数解析 | 通过，3 项 |
+| `cargo quality`（Linux，允许环回套接字） | 格式、分层、Clippy、全量测试与 hooks 编译 | 通过，44 项单测，含 5 项下载用例 |
+| `aoidos-echo-cli models download whisper-small-q5_1 --dir <临时目录>`（Linux、Hugging Face） | 从已有 1 MiB 暂存文件续传，校验并发布 190,085,487 字节权重 | 通过，发布后独立 `sha256sum` 与清单一致 |
+| ModelScope Hy-MT2 1.8B 与 7B 文件清单和 HTTP 探测 | 字节数和 SHA-256 与 Hugging Face 清单相同，`Range: bytes=0-63` 返回 206 | 两项均通过 |
+| 原生 CLI 对 14.22 秒样片执行 `sub --bilingual` | 生成合法双语 `.srt`，不覆盖已有文件，RTF < 0.3 | Linux 通过，AMD Vulkan 执行 Whisper Small，CPU 执行 Hy-MT2 1.8B，耗时 2.09 秒，RTF 0.147 |
+| `cargo echo-cli sub <video> --srt <original.srt> --mono` | 外挂字幕通过 LLM 直接翻译，保持时间轴与原文件 | Linux 通过，两条英文字幕生成中文译文 |
+| `native_live_subtitles_recover_after_seeks` | 连续三个 Seek 后 3 秒内显示最新代际的译文 | Linux 原生媒体与真实双 Worker，通过，测试耗时 1.31 秒 |
+| `cargo test --locked -p echo-app --lib live_inference::tests` | 对阻塞握手快速 Seek，分别模拟 ASR 和 LLM Worker 退出，并重试原任务 | Linux 通过，2 项 |
 
 ## 结果与剩余项
 
-待 005 完成后启动（后端核心里程碑）。
+模型下载入口及缓存发布行为见[模型管理器](../architecture/ai-pipeline/README.md#多源离线模型管理器)。
+
+内置条目的字节数与 SHA-256 取自托管方的 LFS 元数据。[Whisper](https://huggingface.co/ggerganov/whisper.cpp/tree/main)、[Hy-MT2 1.8B](https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/tree/main)、[Hy-MT2 7B](https://huggingface.co/tencent/Hy-MT2-7B-GGUF/tree/main)、[PLaMo 2B](https://huggingface.co/pfnet/plamo-3-translate-2b-GGUF/tree/main)、[PLaMo 8B](https://huggingface.co/pfnet/plamo-3-translate-8b-GGUF/tree/main)、[TranslateGemma 4B](https://huggingface.co/api/models/Menterium/translategemma-4b-it-GGUF/tree/main)、[TranslateGemma 12B](https://huggingface.co/api/models/Menterium/translategemma-12b-it-GGUF/tree/main)。TranslateGemma GGUF 为社区量化产物。
+
+Hy-MT2 两个镜像地址采用 ModelScope 的 `Tencent-Hunyuan` 命名空间。[1.8B 文件清单](https://modelscope.cn/api/v1/models/Tencent-Hunyuan/Hy-MT2-1.8B-GGUF/repo/files?Revision=master&Recursive=true)、[7B 文件清单](https://modelscope.cn/api/v1/models/Tencent-Hunyuan/Hy-MT2-7B-GGUF/repo/files?Revision=master&Recursive=true)。
+
+下载增量已完成分领域检查与独立终审。下载实测平台为 Linux，Windows 和 macOS 待验证。
+
+SDK 真实推理和三平台打包由上游 PR 交付。仓库内已完成依赖模型的实时预读、Seek 代际隔离、原文即时发布与译文回填，以及无头批处理。等待 SDK 发布校验清单以更新锁定版本与产物摘要。[SDK 推理与发布构建 PR](https://github.com/Aoidos-Games/aoidos-sdk/pull/10)

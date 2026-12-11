@@ -14,7 +14,7 @@ path = "src/main.rs"
 [features]
 default = []
 # 启用 aoidos-sdk 原生 FFmpeg (LGPL) 与 libass (ISC) 动态库链接
-native-media = ["echo-media/native-media"]
+native-media = ["echo-cli/native-media", "echo-media/native-media"]
 
 [dependencies]
 aoidos-media.workspace = true

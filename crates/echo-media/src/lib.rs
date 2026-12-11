@@ -4,8 +4,8 @@
 //! 负责双解复用器预读窗口规划、硬解降级策略与 ASS 特效字幕渲染调度。
 
 use aoidos_media::{
-    AssCanvasSize, AssRenderer, AudioPcmChunk, DemuxRole, HwAccelPolicy, LibAssRenderer,
-    MediaError, NullAssRenderer, Pts, RgbaBitmapSlice,
+    AssCanvasSize, AssRenderer, AudioPcmChunk, DemuxRole, FfmpegDecoder, HwAccelPolicy,
+    LibAssRenderer, MediaDecoder, MediaError, NullAssRenderer, Pts, RgbaBitmapSlice,
 };
 use aoidos_platform::host::HOST_OS;
 use echo_core::AudioMasterClock;
@@ -51,6 +51,85 @@ impl DualDemuxConfig {
 /// 将解码后的音频块转换为 `aoidos-asr-worker` 要求的 16kHz Mono `f32` PCM。
 pub fn prepare_asr_audio(chunk: &AudioPcmChunk) -> Result<AudioPcmChunk, MediaError> {
     chunk.to_asr_pcm_16k_mono()
+}
+
+/// 连续的 16 kHz 单声道样本与其媒体时间轴起点。
+#[derive(Debug)]
+pub struct AsrAudioBatch {
+    pub start_ms: i64,
+    pub samples: Vec<f32>,
+}
+
+/// 将解码器的小 PCM 包聚合成适合语音检测的推理窗口。
+#[derive(Default)]
+pub struct AsrAudioBatcher {
+    pending: Option<AsrAudioBatch>,
+}
+
+impl AsrAudioBatcher {
+    /// 追加一个已重采样的 PCM 包。PTS 不连续时先提交前一窗口。
+    pub fn push(&mut self, chunk: AudioPcmChunk) -> Option<AsrAudioBatch> {
+        if chunk.samples.is_empty() {
+            return None;
+        }
+        let start_ms = chunk.pts.as_millis().max(0);
+        let batch = AsrAudioBatch {
+            start_ms,
+            samples: chunk.samples,
+        };
+        if let Some(pending) = &mut self.pending {
+            let next_ms = pending
+                .start_ms
+                .saturating_add(pending.samples.len() as i64 / 16);
+            if next_ms.abs_diff(start_ms) > 120 {
+                return self.pending.replace(batch);
+            }
+            pending.samples.extend(batch.samples);
+        } else {
+            self.pending = Some(batch);
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|batch| batch.samples.len() >= 160_000)
+        {
+            return self.finish();
+        }
+        None
+    }
+
+    /// 提交末尾不足一个窗口的样本。
+    pub fn finish(&mut self) -> Option<AsrAudioBatch> {
+        self.pending.take()
+    }
+}
+
+/// 为无头任务顺序解码真正的音频流。
+pub struct AsrAudioReader {
+    decoder: FfmpegDecoder,
+    batcher: AsrAudioBatcher,
+}
+
+impl AsrAudioReader {
+    /// 以 AI 预读角色打开媒体，对解码失败直接返回错误。
+    pub fn open(path: &std::path::Path) -> Result<Self, MediaError> {
+        let decoder =
+            FfmpegDecoder::open(path, DemuxRole::AiPrefetch, HwAccelPolicy::software_only())?;
+        Ok(Self {
+            decoder,
+            batcher: AsrAudioBatcher::default(),
+        })
+    }
+
+    /// 返回下一个 16 kHz 音频窗口，直到读完整条音轨。
+    pub fn next_batch(&mut self) -> Result<Option<AsrAudioBatch>, MediaError> {
+        while let Some(chunk) = self.decoder.next_audio_chunk()? {
+            if let Some(batch) = self.batcher.push(prepare_asr_audio(&chunk)?) {
+                return Ok(Some(batch));
+            }
+        }
+        Ok(self.batcher.finish())
+    }
 }
 
 /// 动态 ASS 字幕光栅化后端：优先使用原生 `libass`，未启用或不可用时透明降级为 `NullAssRenderer`。

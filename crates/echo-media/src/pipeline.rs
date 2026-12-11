@@ -177,6 +177,7 @@ pub struct PlaybackPipeline {
     video_queue: VecDeque<VideoFrame>,
     audio_queue: VecDeque<AudioPcmChunk>,
     asr_queue: VecDeque<AudioPcmChunk>,
+    asr_eof: bool,
     last_prefetch_ms: i64,
     active_backend: HwAccelBackend,
     fallback_reason: Option<String>,
@@ -204,6 +205,7 @@ impl PlaybackPipeline {
             video_queue: VecDeque::new(),
             audio_queue: VecDeque::new(),
             asr_queue: VecDeque::new(),
+            asr_eof: false,
             last_prefetch_ms: 0,
             active_backend,
             fallback_reason: None,
@@ -317,6 +319,9 @@ impl PlaybackPipeline {
 
     /// 按音频主时钟推进 AI 预读解复用器，超前 15–30 秒抽取 16kHz Mono `f32` PCM 供 `aoidos-asr-worker` 消费。
     pub fn pump_ai_prefetch(&mut self, clock: &AudioMasterClock) -> Result<usize, MediaError> {
+        if self.asr_eof {
+            return Ok(0);
+        }
         let Some(prefetch) = self.prefetch_decoder.as_mut() else {
             return Ok(0);
         };
@@ -333,7 +338,10 @@ impl PlaybackPipeline {
                     self.asr_queue.push_back(asr_chunk);
                     queued += 1;
                 }
-                None => break,
+                None => {
+                    self.asr_eof = true;
+                    break;
+                }
             }
         }
 
@@ -362,17 +370,28 @@ impl PlaybackPipeline {
         self.asr_queue.pop_front()
     }
 
+    /// 返回 AI 音轨的最后一包是否已出队。
+    #[must_use]
+    pub fn asr_finished(&self) -> bool {
+        (self.asr_eof || self.prefetch_decoder.is_none()) && self.asr_queue.is_empty()
+    }
+
     /// 响应 Seek：清空全部待消费队列，并同步定位主播放与 AI 预读两个解复用器。
     pub fn seek(&mut self, target: Pts) -> Result<(), MediaError> {
         self.video_queue.clear();
         self.audio_queue.clear();
         self.asr_queue.clear();
+        self.asr_eof = false;
         self.last_prefetch_ms = target.as_millis().max(0);
-        self.playback_decoder.seek(target)?;
-        if let Some(prefetch) = self.prefetch_decoder.as_mut() {
-            prefetch.seek(target)?;
+        let playback_result = self.playback_decoder.seek(target);
+        let prefetch_result = self
+            .prefetch_decoder
+            .as_mut()
+            .map_or(Ok(()), |prefetch| prefetch.seek(target));
+        if prefetch_result.is_err() {
+            self.asr_eof = true;
         }
-        Ok(())
+        playback_result.and(prefetch_result)
     }
 }
 

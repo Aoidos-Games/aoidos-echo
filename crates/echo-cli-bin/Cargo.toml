@@ -7,6 +7,10 @@ repository.workspace = true
 publish = false
 description = "aoidos-echo 独立零 GUI 无头命令行二进制（aoidos-echo-cli）"
 
+[features]
+default = []
+native-media = ["echo-cli/native-media"]
+
 [[bin]]
 name = "aoidos-echo-cli"
 path = "src/main.rs"

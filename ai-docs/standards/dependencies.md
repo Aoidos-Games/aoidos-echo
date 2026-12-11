@@ -11,7 +11,10 @@
 | 媒体与特效字幕 | `aoidos-media`（来自 `aoidos-kit`，已接入） | 仅 `echo-media` 使用；所有 FFmpeg（LGPL）与 `libass`（ISC）的纯 C FFI 与 `unsafe` 封装收敛在 `aoidos-kit`（预生成 `bindgen` / 薄 `extern "C"`，不使用 `cxx`），`aoidos-echo` 保持纯安全 Rust 且无需本机 `libclang`/C++ 编译器。 |
 | 音频输出 | `cpal`、`ringbuf`（规划，待任务 005 补齐硬件输出） | 仅 `echo-audio` 使用，维护音频主同步时钟；Linux 启用 `cpal` 前需确认 `alsa-lib-devel` / `libasound2-dev`。 |
 | GPU 渲染 | `wgpu`（规划，待任务 005/008 接入零拷贝纹理桥接） | 仅 `echo-render` 使用，承载 NV12/P010 WGSL 管线与纹理上传。 |
-| 协议、指纹与持久化 | `blake3`、`rusqlite`（WAL）、HTTP 下载器（规划，见任务 006–007） | 仅在快速文件指纹、SQLite 字幕区间缓存与模型 HTTP `Range` 断点续传使用；二进制帧协议与 SHA-256 校验当前由纯标准库实现。 |
+| 模型下载 | 系统 `curl`、[`sha2` 0.10.9](https://docs.rs/crate/sha2/0.10.9) | `echo-models` 复用 SDK 下载采用的 `curl`，以 `sha2` 流式校验模型文件。关闭 `sha2` 默认 feature，无额外原生链接库，上游 MSRV 为 Rust 1.41，采用 MIT 或 Apache-2.0。下载行为由本地 HTTP 断线续传和摘要不匹配用例覆盖。 |
+| 推理文本帧与术语表 | `serde`、`serde_json` | `echo-cli` 使用工作区已锁定版本，将 JSON 帧转换成字幕与翻译请求类型。两者采用 MIT 或 Apache-2.0，无原生库链接。 |
+| SDK 清单 | `toml` | `xtask` 使用工作区已锁定版本读取 SDK 产物和摘要，启用解析功能。采用 MIT 或 Apache-2.0，无原生库链接。 |
+| 指纹与持久化 | `blake3`、`rusqlite`（WAL，规划，见任务 007） | 用于快速文件指纹与 SQLite 字幕区间缓存。 |
 | 依赖审计 | `cargo-deny`（已接入） | 通过 `deny.toml` 核对 RustSec 公告、许可证（GPL-3.0-only 兼容集合，含 `MIT`、`Apache-2.0`、`BSD-2-Clause`、`BSD-3-Clause`、`ISC`、`Zlib`、`BSL-1.0`、`Unicode-3.0` 等）与来源。 |
 
 ## `aoidos-sdk` 预编译产物消费约定

@@ -143,6 +143,28 @@ impl SubtitleIndex {
         true
     }
 
+    /// 将翻译回填到对应的当前代际字幕，保持原有时间轴与顺序。
+    pub fn apply_translation(&mut self, translated: SubtitleSegment) -> bool {
+        if translated.generation < self.min_generation || translated.translated_text.is_none() {
+            return false;
+        }
+        let Some(segment) = self
+            .by_start
+            .get_mut(&translated.start_ms)
+            .and_then(|group| {
+                group.iter_mut().find(|segment| {
+                    segment.end_ms == translated.end_ms
+                        && segment.generation == translated.generation
+                        && segment.source_text == translated.source_text
+                })
+            })
+        else {
+            return false;
+        };
+        segment.translated_text = translated.translated_text;
+        true
+    }
+
     /// 查询在 `pts_ms` 时刻应当显示的所有字幕片段。
     #[must_use]
     pub fn active_at(&self, pts_ms: i64) -> Vec<&SubtitleSegment> {

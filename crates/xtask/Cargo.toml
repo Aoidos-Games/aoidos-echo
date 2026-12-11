@@ -20,6 +20,7 @@ path = "../../.githooks/hooks.rs"
 aoidos-media.workspace = true
 aoidos-platform.workspace = true
 aoidos-xtask.workspace = true
+toml = "1.2.3"
 
 [lints]
 workspace = true

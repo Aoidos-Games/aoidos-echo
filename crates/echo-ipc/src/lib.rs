@@ -6,7 +6,7 @@
 
 pub mod client;
 
-pub use client::SidecarClient;
+pub use client::{SidecarCancellation, SidecarClient};
 
 use std::error::Error;
 use std::fmt;

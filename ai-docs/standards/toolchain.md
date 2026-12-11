@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | `cargo run` / `cargo echo` | 启动 `aoidos-echo` 桌面端窗口（传 `sub` / `models` / `--version` 时直通无头 CLI）。 | 已实现 |
 | `cargo echo-cli [args]` | 运行独立零 GUI 无头二进制 `aoidos-echo-cli`。 | 已实现 |
-| `cargo xtask fetch-sdk [--target <t>] [--from-file <path> \| --base-url <url>]` | 校验 `sdk-lock.toml`（含 `abi_major`）、验证 FIPS 180-4 SHA-256 并原子解压至 `.toolchain/sdk/<target>/`。 | 已实现 |
+| `cargo xtask fetch-sdk [--target <t>] [--package <name>] [--from-file <path> \| --base-url <url>]` | 校验 `sdk-lock.toml`（含 `abi_major`）及归档 SHA-256，安装到 `.toolchain/sdk/<target>/`。指定包名会从 SDK Release 拉取该包，其他包保留。 | 已实现 |
 | `cargo format [--check]` | 运行 `cargo fmt` 检查或格式化 Rust 源码。 | 已实现 |
 | `cargo lint [clippy\|layering] --check` | 执行分层依赖校验与全目标 Clippy（`-D warnings`）检查。 | 已实现 |
 | `cargo test --locked --workspace` | 运行 workspace 全部单元测试与文档测试。 | 已实现 |

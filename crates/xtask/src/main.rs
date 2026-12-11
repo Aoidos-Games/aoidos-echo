@@ -186,7 +186,7 @@ fn usage() -> &'static str {
      - cargo format [--check]\n\
      - cargo lint [layering|clippy] --check\n\
      - cargo quality\n\
-     - cargo xtask fetch-sdk [--target <win-x64|linux-x64|macos-arm64>]\n\
+     - cargo xtask fetch-sdk [--target <win-x64|linux-x64|macos-arm64>] [--package <media|ggml|asr-worker|llm-worker|ggml-cuda>] [--from-file <path>|--base-url <url>]\n\
      - cargo ub-check\n\
      - cargo coverage\n\
      - cargo dependency-audit\n\

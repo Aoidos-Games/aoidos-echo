@@ -1,0 +1,543 @@
+//! 可供桌面后台任务与无头 CLI 共用的 Sidecar 会话。
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use echo_ipc::{SidecarCancellation, SidecarClient, WorkerKind};
+use serde::{Deserialize, Serialize};
+
+/// CLI 与后台推理统一使用的错误；第三方错误类型不越过 crate 边界。
+#[derive(Debug)]
+pub struct CliError(String);
+
+impl CliError {
+    fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CliError {}
+
+impl From<echo_ipc::IpcError> for CliError {
+    fn from(err: echo_ipc::IpcError) -> Self {
+        Self::new(err.to_string())
+    }
+}
+
+/// 从 JSON 对象文件读取共享术语映射，供 CLI 与桌面推理设置复用。
+pub fn load_glossary(path: &Path) -> Result<BTreeMap<String, String>, CliError> {
+    let bytes = fs::read(path)
+        .map_err(|err| CliError::new(format!("读取术语表失败（{}）：{err}", path.display())))?;
+    let glossary: BTreeMap<String, String> = serde_json::from_slice(&bytes).map_err(|err| {
+        CliError::new(format!("解析术语表 JSON 失败（{}）：{err}", path.display()))
+    })?;
+    if glossary
+        .iter()
+        .any(|(source, target)| source.trim().is_empty() || target.trim().is_empty())
+    {
+        return Err(CliError::new("术语表不能包含空原文或空译文"));
+    }
+    Ok(glossary)
+}
+
+/// ASR 语言提示；`Auto` 让 Whisper 自动检测语言。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceLanguage {
+    Auto,
+    Code(String),
+}
+
+impl SourceLanguage {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Auto => "auto",
+            Self::Code(code) => code,
+        }
+    }
+}
+
+/// ASR Sidecar 启动选项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsrWorkerConfig {
+    pub binary: Option<PathBuf>,
+    pub model: PathBuf,
+    pub vad_model: Option<PathBuf>,
+    pub source_language: SourceLanguage,
+    pub cpu: bool,
+}
+
+/// LLM Sidecar 启动选项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmWorkerConfig {
+    pub binary: Option<PathBuf>,
+    pub model: PathBuf,
+    pub gpu_layers: Option<u32>,
+}
+
+/// 一组可重用的 ASR 与翻译工作进程配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerConfig {
+    pub asr: AsrWorkerConfig,
+    pub llm: LlmWorkerConfig,
+}
+
+/// Sidecar 工厂：集中解析可执行文件和模型路径，避免桌面及 CLI 重复拼接规则。
+#[derive(Debug, Clone)]
+pub struct WorkerFactory {
+    config: WorkerConfig,
+}
+
+impl WorkerFactory {
+    /// 使用已解析的配置创建工厂。
+    #[must_use]
+    pub const fn new(config: WorkerConfig) -> Self {
+        Self { config }
+    }
+
+    /// 根据环境变量、PATH 与本地模型缓存解析开发和桌面默认项。
+    pub fn discover() -> Result<Self, CliError> {
+        let models_dir = models_dir()
+            .ok_or_else(|| CliError::new("无法确定默认模型目录，请显式配置模型路径"))?;
+        let recommendation = echo_models::recommend_models(&echo_models::detect_hardware_profile());
+        let lightweight_asr = echo_models::find_model("whisper-small-q5_1")
+            .ok_or_else(|| CliError::new("内置清单缺少轻量 ASR 模型"))?;
+        let lightweight_llm = echo_models::find_model("hy-mt2-1.8b-q4_k_m")
+            .ok_or_else(|| CliError::new("内置清单缺少轻量翻译模型"))?;
+        let asr_default = preferred_cached_path(&recommendation.asr, &lightweight_asr, &models_dir);
+        let llm_default = preferred_cached_path(&recommendation.llm, &lightweight_llm, &models_dir);
+        let asr_name = WorkerKind::Asr.binary_filename();
+        let llm_name = WorkerKind::Llm.binary_filename();
+        let sdk_dir = std::env::var_os("AOIDOS_SDK_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|root| root.join(".toolchain/sdk").join(sdk_target_name()))
+            });
+        let binary = |name: &str| resolve_binary(sdk_dir.as_deref(), name);
+        let env_path = |name: &str| std::env::var_os(name).map(PathBuf::from);
+        let env_string = |name: &str| std::env::var(name).ok();
+        let source_language = env_string("AOIDOS_ASR_SOURCE_LANGUAGE")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "auto".to_owned());
+        let gpu_layers = env_string("AOIDOS_LLM_GPU_LAYERS")
+            .and_then(|value| value.parse::<u32>().ok())
+            .or_else(|| {
+                (recommendation.tier != echo_models::ModelTier::Lightweight).then_some(999)
+            });
+        Ok(Self::new(WorkerConfig {
+            asr: AsrWorkerConfig {
+                binary: env_path("AOIDOS_ASR_WORKER").or_else(|| binary(&asr_name)),
+                model: env_path("AOIDOS_ASR_MODEL").unwrap_or(asr_default),
+                vad_model: env_path("AOIDOS_VAD_MODEL"),
+                source_language: if source_language == "auto" {
+                    SourceLanguage::Auto
+                } else {
+                    SourceLanguage::Code(source_language)
+                },
+                cpu: env_string("AOIDOS_ASR_CPU")
+                    .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes")),
+            },
+            llm: LlmWorkerConfig {
+                binary: env_path("AOIDOS_LLM_WORKER").or_else(|| binary(&llm_name)),
+                model: env_path("AOIDOS_LLM_MODEL").unwrap_or(llm_default),
+                gpu_layers,
+            },
+        }))
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> &WorkerConfig {
+        &self.config
+    }
+
+    /// 启动 ASR Worker 并验证 JSON 握手声明 `inference: true`。
+    pub fn spawn_asr(&self) -> Result<AsrSession, CliError> {
+        self.spawn_asr_controlled(|_| true)
+    }
+
+    /// 在握手前登记进程句柄，允许宿主取消启动中的推理会话。
+    pub fn spawn_asr_controlled(
+        &self,
+        register: impl FnOnce(&SidecarCancellation) -> bool,
+    ) -> Result<AsrSession, CliError> {
+        let config = &self.config.asr;
+        require_model(&config.model, "ASR")?;
+        if let Some(path) = config.vad_model.as_deref() {
+            require_model(path, "VAD")?;
+        }
+        let binary = config
+            .binary
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(WorkerKind::Asr.binary_filename()));
+        let mut args = vec![
+            OsString::from("--model"),
+            config.model.as_os_str().to_owned(),
+        ];
+        if let Some(path) = config.vad_model.as_deref() {
+            args.push(OsString::from("--vad-model"));
+            args.push(path.as_os_str().to_owned());
+        }
+        args.push(OsString::from("--source-language"));
+        args.push(OsString::from(config.source_language.as_str()));
+        if config.cpu {
+            args.push(OsString::from("--cpu"));
+        }
+        let mut client = SidecarClient::spawn_with_args(WorkerKind::Asr, &binary, &args)
+            .map_err(|err| CliError::new(format!("启动 ASR Sidecar 失败：{err}")))?;
+        let cancel = client.cancellation_handle();
+        if !register(&cancel) {
+            return Err(CliError::new("ASR Sidecar 启动已取消"));
+        }
+        check_inference_hello(&mut client, "ASR")?;
+        Ok(AsrSession { client, cancel })
+    }
+
+    /// 启动翻译 Worker 并验证 JSON 握手声明 `inference: true`。
+    pub fn spawn_llm(&self) -> Result<LlmSession, CliError> {
+        self.spawn_llm_controlled(|_| true)
+    }
+
+    /// 在握手前登记进程句柄，允许宿主取消启动中的推理会话。
+    pub fn spawn_llm_controlled(
+        &self,
+        register: impl FnOnce(&SidecarCancellation) -> bool,
+    ) -> Result<LlmSession, CliError> {
+        let config = &self.config.llm;
+        require_model(&config.model, "翻译")?;
+        let binary = config
+            .binary
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(WorkerKind::Llm.binary_filename()));
+        let mut args = vec![
+            OsString::from("--model"),
+            config.model.as_os_str().to_owned(),
+        ];
+        if let Some(layers) = config.gpu_layers {
+            args.push(OsString::from("--gpu-layers"));
+            args.push(OsString::from(layers.to_string()));
+        }
+        let mut client = SidecarClient::spawn_with_args(WorkerKind::Llm, &binary, &args)
+            .map_err(|err| CliError::new(format!("启动 LLM Sidecar 失败：{err}")))?;
+        let cancel = client.cancellation_handle();
+        if !register(&cancel) {
+            return Err(CliError::new("LLM Sidecar 启动已取消"));
+        }
+        check_inference_hello(&mut client, "LLM")?;
+        Ok(LlmSession { client, cancel })
+    }
+}
+
+fn models_dir() -> Option<PathBuf> {
+    std::env::var_os("AOIDOS_MODELS_DIR")
+        .map(PathBuf::from)
+        .or_else(echo_models::default_models_dir)
+}
+
+fn preferred_cached_path(
+    preferred: &echo_models::ModelSpec,
+    lightweight: &echo_models::ModelSpec,
+    models_dir: &Path,
+) -> PathBuf {
+    let preferred_path = preferred.local_path(models_dir);
+    if preferred_path.is_file() {
+        preferred_path
+    } else {
+        let lightweight_path = lightweight.local_path(models_dir);
+        if lightweight_path.is_file() {
+            lightweight_path
+        } else {
+            preferred_path
+        }
+    }
+}
+
+fn resolve_binary(sdk_dir: Option<&Path>, name: &str) -> Option<PathBuf> {
+    if let Some(root) = sdk_dir {
+        let worker_prefix = if name.contains("asr") {
+            "aoidos-sdk-asr-worker-"
+        } else {
+            "aoidos-sdk-llm-worker-"
+        };
+        let target_dir = format!("{worker_prefix}{}", sdk_target_name());
+        let target_candidate = root.join(target_dir).join("bin").join(name);
+        if target_candidate.is_file() {
+            return Some(target_candidate);
+        }
+        for candidate in [root.join("bin").join(name), root.join(name)] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    // 只保存 PATH 名称，由 `Command` 在启动时按系统 PATH 解析。
+    Some(PathBuf::from(name))
+}
+
+fn sdk_target_name() -> &'static str {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        return "linux-x64";
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        return "macos-arm64";
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        return "win-x64";
+    }
+    #[allow(unreachable_code)]
+    "unsupported"
+}
+
+fn require_model(path: &Path, role: &str) -> Result<(), CliError> {
+    if path.is_file() {
+        Ok(())
+    } else {
+        Err(CliError::new(format!(
+            "缺少{role}模型文件：{}（请先运行 models download 或指定模型路径）",
+            path.display()
+        )))
+    }
+}
+
+fn check_inference_hello(client: &mut SidecarClient, role: &str) -> Result<(), CliError> {
+    let response = client
+        .hello()
+        .map_err(|err| CliError::new(format!("{role} Sidecar 握手失败：{err}")))?;
+    let value: serde_json::Value = serde_json::from_str(&response)
+        .map_err(|err| CliError::new(format!("{role} Sidecar 握手 JSON 无效：{err}")))?;
+    if value.get("abi_major").and_then(serde_json::Value::as_u64)
+        != Some(u64::from(echo_ipc::IPC_ABI_MAJOR))
+    {
+        return Err(CliError::new(format!("{role} Sidecar IPC ABI 不兼容")));
+    }
+    if value.get("inference").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err(CliError::new(format!(
+            "{role} Sidecar 未声明 inference=true：{response}"
+        )));
+    }
+    Ok(())
+}
+
+/// Whisper 返回的单段时间轴，时间相对当前 PCM 块起点。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AsrSegment {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+}
+
+#[derive(Deserialize)]
+struct AsrResponse {
+    segments: Vec<AsrSegment>,
+}
+
+fn decode_asr_response(response: &str, sample_count: usize) -> Result<Vec<AsrSegment>, CliError> {
+    let mut parsed: AsrResponse = serde_json::from_str(response)
+        .map_err(|err| CliError::new(format!("ASR 响应 JSON 无效：{err}")))?;
+    let duration_ms = (sample_count / 16) as i64;
+    parsed.segments.retain_mut(|segment| {
+        segment.start_ms = segment.start_ms.max(0);
+        segment.end_ms = segment.end_ms.min(duration_ms);
+        segment.end_ms > segment.start_ms && !segment.text.trim().is_empty()
+    });
+    Ok(parsed.segments)
+}
+
+/// 可移动到桌面阻塞任务线程中的 ASR 会话。
+pub struct AsrSession {
+    client: SidecarClient,
+    cancel: SidecarCancellation,
+}
+
+impl AsrSession {
+    /// 发起一次识别，返回相对输入块起点的时间戳。
+    pub fn transcribe_chunk(&mut self, samples: &[f32]) -> Result<Vec<AsrSegment>, CliError> {
+        let response = self
+            .client
+            .send_audio_pcm_16k(samples)
+            .map_err(|err| CliError::new(format!("ASR PCM 请求失败：{err}")))?;
+        decode_asr_response(&response, samples.len())
+    }
+
+    /// 发起带全片偏移的识别，返回媒体时间轴上的绝对毫秒时间。
+    pub fn transcribe_at(
+        &mut self,
+        start_ms: i64,
+        samples: &[f32],
+    ) -> Result<Vec<AsrSegment>, CliError> {
+        let mut segments = self.transcribe_chunk(samples)?;
+        for segment in &mut segments {
+            segment.start_ms = segment.start_ms.saturating_add(start_ms);
+            segment.end_ms = segment.end_ms.saturating_add(start_ms);
+        }
+        Ok(segments)
+    }
+
+    #[must_use]
+    pub fn cancellation_handle(&self) -> &SidecarCancellation {
+        &self.cancel
+    }
+
+    pub fn cancel(&self) -> Result<(), CliError> {
+        self.cancel.cancel();
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), CliError> {
+        self.client
+            .shutdown()
+            .map_err(|err| CliError::new(format!("关闭 ASR Sidecar 失败：{err}")))
+    }
+}
+
+/// 单次翻译请求；术语表映射源术语至目标术语。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranslationRequest {
+    pub source_language: String,
+    pub target_language: String,
+    pub lines: Vec<String>,
+    pub context: Vec<String>,
+    pub glossary: BTreeMap<String, String>,
+}
+
+impl TranslationRequest {
+    #[must_use]
+    pub fn new(
+        source_language: impl Into<String>,
+        target_language: impl Into<String>,
+        lines: Vec<String>,
+    ) -> Self {
+        Self {
+            source_language: source_language.into(),
+            target_language: target_language.into(),
+            lines,
+            context: Vec::new(),
+            glossary: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TranslationResponse {
+    lines: Vec<String>,
+}
+
+/// 可移动到桌面阻塞任务线程中的 LLM 会话。
+pub struct LlmSession {
+    client: SidecarClient,
+    cancel: SidecarCancellation,
+}
+
+impl LlmSession {
+    /// 批量翻译并保证响应行数与请求逐行对应；调用方可在漂移时逐句重试。
+    pub fn translate_lines(
+        &mut self,
+        request: TranslationRequest,
+    ) -> Result<Vec<String>, CliError> {
+        self.translate_window(request)
+    }
+
+    /// 翻译一个滑动窗口；只有结果 JSON/行数异常时逐句重试，IPC/进程错误直接返回。
+    pub fn translate_window(
+        &mut self,
+        request: TranslationRequest,
+    ) -> Result<Vec<String>, CliError> {
+        if request.lines.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self.translate_once(&request)? {
+            Some(lines) if lines.len() == request.lines.len() => Ok(lines),
+            _ => {
+                let mut recovered = Vec::with_capacity(request.lines.len());
+                for line in &request.lines {
+                    let single = TranslationRequest {
+                        source_language: request.source_language.clone(),
+                        target_language: request.target_language.clone(),
+                        lines: vec![line.clone()],
+                        context: request.context.clone(),
+                        glossary: request.glossary.clone(),
+                    };
+                    let result = self
+                        .translate_once(&single)?
+                        .ok_or_else(|| CliError::new("逐句翻译返回格式错误，无法恢复字幕行映射"))?;
+                    if result.len() != 1 {
+                        return Err(CliError::new(format!(
+                            "逐句翻译返回 {} 行，无法保持字幕时间轴对应",
+                            result.len()
+                        )));
+                    }
+                    let translated = result
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| CliError::new("逐句翻译结果意外为空"))?;
+                    recovered.push(translated);
+                }
+                Ok(recovered)
+            }
+        }
+    }
+
+    fn translate_once(
+        &mut self,
+        request: &TranslationRequest,
+    ) -> Result<Option<Vec<String>>, CliError> {
+        let payload = serde_json::to_vec(request)
+            .map_err(|err| CliError::new(format!("编码批译请求失败：{err}")))?;
+        let response = self
+            .client
+            .send_translate_batch(&payload)
+            .map_err(|err| CliError::new(format!("批译请求失败：{err}")))?;
+        Ok(serde_json::from_str::<TranslationResponse>(&response)
+            .ok()
+            .map(|parsed| parsed.lines))
+    }
+
+    #[must_use]
+    pub fn cancellation_handle(&self) -> &SidecarCancellation {
+        &self.cancel
+    }
+
+    pub fn cancel(&self) -> Result<(), CliError> {
+        self.cancel.cancel();
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), CliError> {
+        self.client
+            .shutdown()
+            .map_err(|err| CliError::new(format!("关闭 LLM Sidecar 失败：{err}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asr_window_preserves_valid_cues_when_a_boundary_cue_collapses() -> Result<(), CliError> {
+        let response = r#"{"segments":[{"start_ms":100,"end_ms":500,"text":"hello"},{"start_ms":1000,"end_ms":1001,"text":"tail"}]}"#;
+        assert_eq!(
+            decode_asr_response(response, 16_000)?,
+            vec![AsrSegment {
+                start_ms: 100,
+                end_ms: 500,
+                text: "hello".into(),
+            }],
+            "越过窗口尾部的字幕不可影响同批合法字幕"
+        );
+        Ok(())
+    }
+}

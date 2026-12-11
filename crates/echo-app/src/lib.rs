@@ -15,6 +15,10 @@ use echo_render::{
     ColorSpace, ComposedRgbaFrame, FrameComposer, FrameSyncDecision, evaluate_frame_sync,
 };
 
+mod live_inference;
+
+use live_inference::LiveInference;
+
 /// 声明式 Slint 主窗口源码（供桌面端 Slint 编译与校验引用）。
 pub const MAIN_SLINT_UI: &str = include_str!("../ui/main.slint");
 
@@ -57,6 +61,8 @@ pub struct PlayerController {
     demux_config: DualDemuxConfig,
     pipeline: Option<PlaybackPipeline>,
     subtitles: SubtitleIndex,
+    file_subtitles: Vec<SubtitleSegment>,
+    live_inference: Option<LiveInference>,
     asr_worker: Option<SidecarClient>,
     llm_worker: Option<SidecarClient>,
     playlist: Vec<PathBuf>,
@@ -80,6 +86,8 @@ impl PlayerController {
             demux_config: DualDemuxConfig::default(),
             pipeline: None,
             subtitles: SubtitleIndex::new(),
+            file_subtitles: Vec::new(),
+            live_inference: None,
             asr_worker: None,
             llm_worker: None,
             playlist: Vec::new(),
@@ -98,6 +106,7 @@ impl PlayerController {
     }
 
     pub fn open_video(&mut self, path: PathBuf) {
+        self.live_inference = None;
         let srt_candidate = path.with_extension("srt");
         let ass_candidate = path.with_extension("ass");
         let ssa_candidate = path.with_extension("ssa");
@@ -133,18 +142,17 @@ impl PlayerController {
         self.playlist.push(path);
         self.current_index = Some(idx);
         let gen_id = self.clock.seek(0);
-        self.subtitles.set_min_generation(gen_id);
         self.audio.reset_for_seek(0);
         self.clock.play();
 
         // 若同目录存在同名外挂 .srt，自动解析载入字幕索引
-        if let Ok(srt_text) = std::fs::read_to_string(&srt_candidate)
-            && let Ok(parsed) = echo_models::parse_srt(&srt_text)
-        {
-            for mut seg in parsed {
-                seg.generation = gen_id;
-                self.subtitles.insert(seg);
-            }
+        self.file_subtitles = std::fs::read_to_string(&srt_candidate)
+            .ok()
+            .and_then(|text| echo_models::parse_srt(&text).ok())
+            .unwrap_or_default();
+        self.reset_subtitles(gen_id);
+        if self.file_subtitles.is_empty() && self.pipeline_fallback_reason().is_none() {
+            self.live_inference = LiveInference::discover(gen_id);
         }
 
         // 若同目录存在同名外挂 .ass / .ssa，自动载入特效字幕渲染引擎
@@ -242,7 +250,15 @@ impl PlayerController {
         };
 
         let _ = pipe.pump_playback();
-        let _ = pipe.pump_ai_prefetch(&self.clock);
+        if let Some(inference) = &mut self.live_inference {
+            let (original, translated) = inference.step(&mut pipe, &self.clock);
+            for segment in original {
+                self.subtitles.insert(segment);
+            }
+            for segment in translated {
+                self.subtitles.apply_translation(segment);
+            }
+        }
 
         if self.clock.state() == PlaybackState::Playing && delta_ms > 0 {
             // 先 peek 确认环形缓冲有足够空间再出队，避免半包丢弃与声道错位
@@ -352,7 +368,10 @@ impl PlayerController {
     pub fn seek_ms(&mut self, target_ms: i64) -> u64 {
         let clamped = target_ms.max(0);
         let gen_id = self.clock.seek(clamped);
-        self.subtitles.set_min_generation(gen_id);
+        self.reset_subtitles(gen_id);
+        if let Some(inference) = &mut self.live_inference {
+            inference.seek(gen_id, clamped);
+        }
         self.audio.reset_for_seek(clamped);
         if let Some(pipe) = self.pipeline.as_mut() {
             let _ = pipe.seek(Pts::from_millis(clamped));
@@ -365,6 +384,15 @@ impl PlayerController {
             let _ = llm.cancel_job();
         }
         gen_id
+    }
+
+    fn reset_subtitles(&mut self, generation: u64) {
+        self.subtitles = SubtitleIndex::new();
+        self.subtitles.set_min_generation(generation);
+        for mut segment in self.file_subtitles.iter().cloned() {
+            segment.generation = generation;
+            self.subtitles.insert(segment);
+        }
     }
 
     #[must_use]
@@ -474,5 +502,40 @@ mod tests {
         assert!(stepped.is_some());
         assert!(player.pts_ms() >= 2_000);
         assert_eq!(player.active_backend(), HwAccelBackend::Software);
+    }
+
+    #[cfg(feature = "native-media")]
+    #[test]
+    #[ignore = "需要原生 SDK、已安装模型和 AOIDOS_SMOKE_MEDIA 指定的音视频样片"]
+    fn native_live_subtitles_recover_after_seeks() -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::{Duration, Instant};
+
+        let path = std::env::var_os("AOIDOS_SMOKE_MEDIA")
+            .map(PathBuf::from)
+            .ok_or("缺少 AOIDOS_SMOKE_MEDIA")?;
+        let mut player = PlayerController::new();
+        player.open_video(path);
+        assert!(
+            player.pipeline_fallback_reason().is_none(),
+            "必须使用原生媒体解复用器"
+        );
+        player.seek_ms(1_000);
+        player.seek_ms(7_000);
+        let generation = player.seek_ms(4_000);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            player.step_playback(0, 32, 32)?;
+            if player.active_subtitles().iter().any(|subtitle| {
+                subtitle.generation == generation && subtitle.translated_text.is_some()
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "连续 Seek 后 3 秒内应显示新代际双语字幕"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
     }
 }
