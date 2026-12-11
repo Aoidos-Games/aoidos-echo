@@ -1,15 +1,52 @@
 # aoidos-sdk 预编译产物锁定清单（由 cargo xtask fetch-sdk 校验并消费）
+# 对应 Release：https://github.com/Aoidos-Games/aoidos-sdk/releases/tag/v0.1.0
 sdk_version = "0.1.0"
 abi_major = 1
 
 [media.linux-x64]
 filename = "aoidos-sdk-media-linux-x64.tar.gz"
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+sha256 = "3446b65d6b890ce70eafd90278962c483e1710bbe72fe21eba64f9ee988badd1"
 
 [media.macos-arm64]
 filename = "aoidos-sdk-media-macos-arm64.tar.gz"
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+sha256 = "73cd3b5b2284b8c5bd1cd52a00a4e47dd5ba0d7de194391a009eff3cc9dd51d4"
 
 [media.win-x64]
 filename = "aoidos-sdk-media-win-x64.zip"
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+sha256 = "60ee9d71c3e8507c4306a0f6df6a921ea6d3328ce0f97260231513bf6a983c28"
+
+[ggml.linux-x64]
+filename = "aoidos-sdk-ggml-linux-x64.tar.gz"
+sha256 = "d8464f791b8e1571464bacda3ec28aad58af609d1fd6f273db90d954ecc58f1c"
+
+[ggml.macos-arm64]
+filename = "aoidos-sdk-ggml-macos-arm64.tar.gz"
+sha256 = "3f9f1de8a9c8df082a6e60c0786238c63a4c2337e1d0f8bbf4748bfbc65206c3"
+
+[ggml.win-x64]
+filename = "aoidos-sdk-ggml-win-x64.zip"
+sha256 = "0f065d3963896240a6da9a6a53155b6dc576b70cade1f2d35aa4b9baff2c14fb"
+
+[asr-worker.linux-x64]
+filename = "aoidos-sdk-asr-worker-linux-x64.tar.gz"
+sha256 = "efd5762e1ed5197bfed2abde0077f10afdda3d9027f3441e59af93e71972f348"
+
+[asr-worker.macos-arm64]
+filename = "aoidos-sdk-asr-worker-macos-arm64.tar.gz"
+sha256 = "f28a5c20dcdbf6f6b80b1f35f992b616c52674f98dae7aad3cfe7cc07eaf00d1"
+
+[asr-worker.win-x64]
+filename = "aoidos-sdk-asr-worker-win-x64.zip"
+sha256 = "1227cb4b4b1b0ae6c1558bd731c3b6dc486df6d3a0b0b549be0258e495cf57c9"
+
+[llm-worker.linux-x64]
+filename = "aoidos-sdk-llm-worker-linux-x64.tar.gz"
+sha256 = "9ab2a062768234b141009569639d8b4c9e720b768f42c4c53a146344a9d9189b"
+
+[llm-worker.macos-arm64]
+filename = "aoidos-sdk-llm-worker-macos-arm64.tar.gz"
+sha256 = "52d4d6391f8abad96b6cbf95dae7950debfaba2b1f0eb7a6d3a460a26e8c481b"
+
+[llm-worker.win-x64]
+filename = "aoidos-sdk-llm-worker-win-x64.zip"
+sha256 = "cc212f356cb560f2f6c9d5376ba387cb40c74e836218f10d5c70444a6b737c77"

@@ -4,8 +4,8 @@
 //! 负责双解复用器预读窗口规划、硬解降级策略与 ASS 特效字幕渲染调度。
 
 use aoidos_media::{
-    AssCanvasSize, AssRenderer, AudioPcmChunk, DemuxRole, HwAccelPolicy, MediaError,
-    NullAssRenderer, Pts, RgbaBitmapSlice,
+    AssCanvasSize, AssRenderer, AudioPcmChunk, DemuxRole, HwAccelPolicy, LibAssRenderer,
+    MediaError, NullAssRenderer, Pts, RgbaBitmapSlice,
 };
 use aoidos_platform::host::HOST_OS;
 use echo_core::AudioMasterClock;
@@ -53,18 +53,84 @@ pub fn prepare_asr_audio(chunk: &AudioPcmChunk) -> Result<AudioPcmChunk, MediaEr
     chunk.to_asr_pcm_16k_mono()
 }
 
+/// 动态 ASS 字幕光栅化后端：优先使用原生 `libass`，未启用或不可用时透明降级为 `NullAssRenderer`。
+pub enum DynamicAssRenderer {
+    Native(LibAssRenderer),
+    Null(NullAssRenderer),
+}
+
+impl DynamicAssRenderer {
+    /// 尝试初始化原生 `libass` 渲染器；未启用 `native-media` 或动态库不可用时自动降级。
+    #[must_use]
+    pub fn try_native_or_null(width: u32, height: u32) -> Self {
+        let size = AssCanvasSize {
+            width: width.max(1),
+            height: height.max(1),
+        };
+        match LibAssRenderer::new(size) {
+            Ok(native) => Self::Native(native),
+            Err(_) => {
+                let mut null = NullAssRenderer::new();
+                let _ = null.set_canvas_size(size);
+                Self::Null(null)
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn is_native(&self) -> bool {
+        matches!(self, Self::Native(_))
+    }
+}
+
+impl AssRenderer for DynamicAssRenderer {
+    fn set_canvas_size(&mut self, size: AssCanvasSize) -> Result<(), MediaError> {
+        match self {
+            Self::Native(r) => r.set_canvas_size(size),
+            Self::Null(r) => r.set_canvas_size(size),
+        }
+    }
+
+    fn load_track(&mut self, ass_script: &[u8]) -> Result<(), MediaError> {
+        match self {
+            Self::Native(r) => r.load_track(ass_script),
+            Self::Null(r) => r.load_track(ass_script),
+        }
+    }
+
+    fn render_frame(&mut self, pts: Pts) -> Result<Vec<RgbaBitmapSlice>, MediaError> {
+        match self {
+            Self::Native(r) => r.render_frame(pts),
+            Self::Null(r) => r.render_frame(pts),
+        }
+    }
+}
+
 /// 包装 `aoidos-media::AssRenderer` 供渲染管线拉取 RGBA 字幕位图切片。
-pub struct SubtitleOverlayEngine<R: AssRenderer = NullAssRenderer> {
+pub struct SubtitleOverlayEngine<R: AssRenderer = DynamicAssRenderer> {
     renderer: R,
 }
 
-impl SubtitleOverlayEngine<NullAssRenderer> {
+impl SubtitleOverlayEngine<DynamicAssRenderer> {
+    /// 优先使用原生 `libass` 创建字幕光栅化引擎，不可用时自动降级为空渲染器。
+    #[must_use]
+    pub fn try_native_or_null(width: u32, height: u32) -> Self {
+        Self {
+            renderer: DynamicAssRenderer::try_native_or_null(width, height),
+        }
+    }
+
     /// 创建无头/降级空字幕光栅化引擎。
     #[must_use]
     pub const fn null() -> Self {
         Self {
-            renderer: NullAssRenderer::new(),
+            renderer: DynamicAssRenderer::Null(NullAssRenderer::new()),
         }
+    }
+
+    #[must_use]
+    pub const fn is_native(&self) -> bool {
+        self.renderer.is_native()
     }
 }
 

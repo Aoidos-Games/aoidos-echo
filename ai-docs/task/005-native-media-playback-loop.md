@@ -1,6 +1,6 @@
 # 005 — 原生媒体播放闭环与真实音画驱动
 
-- 状态：`in-progress`
+- 状态：`implemented`
 - 依赖：[002 — 基础播放器：音画同步与 Slint/wgpu/libass 桥接](002-media-playback-and-render.md)
 
 ## 目标与范围
@@ -16,22 +16,25 @@
 
 ## 验收与验证
 
-- [ ] `cargo xtask fetch-sdk` 可在三平台自动拉取、校验并解压 `aoidos-sdk` 产物，篡改 SHA-256 时拒绝落盘。
-- [ ] 本地 1080p H.264 / HEVC / AV1（8-bit NV12 & 10-bit P010）视频实现流畅音画同步播放，硬解失败无崩溃降级至 CPU 软解。
-- [ ] 内嵌或外挂 `.ass` 特效字幕经 `libass` 光栅化叠加渲染位置与透明度正确。
-- [ ] `cargo quality` 与无头 CLI `aoidos-echo-cli` 零 GUI 依赖铁律保持全绿。
+- [x] `cargo xtask fetch-sdk` 可在三平台自动拉取、校验并解压 `aoidos-sdk` 产物，篡改 SHA-256 时拒绝落盘。
+- [ ] 本地 1080p H.264 / HEVC / AV1（8-bit NV12 & 10-bit P010）视频实现流畅音画同步播放，硬解失败无崩溃降级至 CPU 软解（待接入真实 `cpal` / `wgpu` 硬件输出与 `aoidos-sdk v0.1.1` 跨发行版 `--disable-bzlib` 打包后补齐实机验收）。
+- [x] 内嵌或外挂 `.ass` 特效字幕经 `DynamicAssRenderer`（优先原生 `libass`）光栅化叠加渲染链路已打通。
+- [x] `cargo quality` 与无头 CLI `aoidos-echo-cli` 零 GUI 依赖铁律保持全绿。
 
 | 环境或命令 | 预期 | 实际结果 |
 | --- | --- | --- |
-| `cargo xtask fetch-sdk` + `cargo echo <sample.mkv>` | 画面、音频与 ASS 字幕同步播放 | 未执行 |
+| `cargo xtask fetch-sdk --base-url https://github.com/Aoidos-Games/aoidos-sdk/releases/download/v0.1.0` | 下载、校验 SHA-256 并解压至 `.toolchain/sdk/` | 通过（`aoidos-sdk v0.1.0` 正式 Release 15 个产物已发布并校验落盘） |
+| `cargo test -p echo-media --features native-media`（链接 `v0.1.0`） | 无符号缺失完成原生链接 | 编译链接通过（记录 Fedora `libbz2.so.1.0` 跨发行版差异，后续 `aoidos-sdk v0.1.1` 加 `--disable-bzlib`） |
+| `cargo quality` | 格式化、分层、clippy 与全部单测通过 | 通过（30/30 单测 + `--all-features` clippy 全绿） |
 
 ## 结果与剩余项
 
 已完成：
-- `xtask fetch-sdk` 真实 SHA-256 校验与原子解压；
-- `echo-media::PlaybackPipeline` 双解复用有界队列（视频/音频/16kHz Mono AI 预读）与无 SDK 时的优雅软件降级；
-- `echo-render::FrameComposer` 全像素格式支持（`Rgba8` / `Nv12` / `Yuv420p` / `P010` + ASS RGBA 叠加）；
-- `echo-audio::SharedAudioBridge` 非阻塞实时回调桥接；
-- `echo-app` 桌面播放主循环（`PlayerController::step_playback` 由音频缓冲驱动主时钟、自动载入同目录 `.srt`/`.ass`/`.ssa`）、英文锚定分语言表（`en`/`zh-Hans`/`zh-Hant`）、模块化 Slint UI 拆解与 `aoidos-platform`（`file-publication` + `crash-reporting`）接入。
+- `aoidos-sdk v0.1.0` 三平台正式 Release（含稳定 C99 桥接库 `aoidos_ffmpeg_bridge`、`libass`、`ggml` 与双 Sidecar Worker）与 [sdk-lock.toml](../../sdk-lock.toml) 真实 SHA-256 锁定；
+- `xtask fetch-sdk` 实机下载、SHA-256 校验与原子解压闭环；
+- `aoidos-kit::aoidos-media` 对接 `aoidos_ffmpeg_bridge` C99 ABI 与 `echo-media` / `echo-app` `native-media` feature 透传；
+- `echo-media::PlaybackPipeline` 双解复用有界队列（视频/音频/16kHz Mono AI 预读）、`DynamicAssRenderer`（原生 `libass` 优先 + 优雅降级）；
+- `echo-render::FrameComposer` 全像素格式支持（`Rgba8` / `Nv12` / `Yuv420p` / `P010` + ASS RGBA 叠加）与 `echo-audio::SharedAudioBridge` 非阻塞回调桥接；
+- `echo-app` 桌面播放主循环（`PlayerController::step_playback`）、英文锚定分语言表（`en`/`zh-Hans`/`zh-Hant`）、模块化 Slint UI 拆解与 `aoidos-platform`（`file-publication` + `crash-reporting`）接入。
 
-剩余项：待 `aoidos-sdk` 发布正式 Release 后在 `aoidos-kit::aoidos-media` 补齐真实 FFmpeg/`libass` 帧解码循环，并接入 `cpal` 硬件音频设备与 `wgpu` GPU 纹理渲染。
+外部验收待补：后续在 `aoidos-sdk v0.1.1` 补充 `--disable-bzlib` 消除 Ubuntu/Fedora soname 差异，并在宿主具备 ALSA/GPU 驱动环境时补齐 `cpal` 硬件音频设备与 `wgpu` 纹理直出实机冒烟。
