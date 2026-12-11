@@ -103,11 +103,13 @@ impl PlayerController {
         let ssa_candidate = path.with_extension("ssa");
         let mut pipe = PlaybackPipeline::open_or_fallback(&path, self.demux_config.clone());
 
-        // 切换视频时重置旧 ASS 字幕引擎，避免前一部视频的特效字幕残留
-        self.overlay = SubtitleOverlayEngine::null();
-        if let Some(vs) = pipe.info().video_streams.first() {
-            let _ = self.overlay.resize(vs.width, vs.height);
-        }
+        // 切换视频时重置旧 ASS 字幕引擎（优先原生 libass，不可用时自动降级）
+        let (init_w, init_h) = pipe
+            .info()
+            .video_streams
+            .first()
+            .map_or((1280, 720), |vs| (vs.width.max(1), vs.height.max(1)));
+        self.overlay = SubtitleOverlayEngine::try_native_or_null(init_w, init_h);
 
         // 按新视频的音频流规格同步音频引擎（保留当前音量与静音状态）
         if let Some(as_info) = pipe.info().audio_streams.first()

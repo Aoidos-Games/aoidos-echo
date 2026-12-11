@@ -7,6 +7,11 @@ repository.workspace = true
 publish = false
 description = "aoidos-echo 媒体适配层：消费 aoidos-kit::aoidos-media 安全抽象，本仓零裸 FFI"
 
+[features]
+default = []
+# 链接 aoidos-sdk 预编译的 FFmpeg LGPL 桥接库与 ISC libass 动态库
+native-media = ["aoidos-media/native-ffmpeg", "aoidos-media/native-libass"]
+
 [dependencies]
 aoidos-media.workspace = true
 aoidos-platform.workspace = true

@@ -11,6 +11,11 @@ description = "aoidos-echo 桌面端主程序组合根（支持 sub 无头分发
 name = "aoidos-echo"
 path = "src/main.rs"
 
+[features]
+default = []
+# 启用 aoidos-sdk 原生 FFmpeg (LGPL) 与 libass (ISC) 动态库链接
+native-media = ["echo-media/native-media"]
+
 [dependencies]
 aoidos-media.workspace = true
 aoidos-platform = { workspace = true, features = ["crash-reporting"] }
