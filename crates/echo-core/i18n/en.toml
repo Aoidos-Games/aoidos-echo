@@ -3,6 +3,7 @@
 window_title = "Aoidos Echo"
 no_media_title = "No media loaded"
 status_badge = "Offline AI · Ready"
+status_ai_degraded = "Offline AI · Limited"
 state_playing = "Playing"
 state_paused = "Ready · Press Play"
 btn_play = "Play"

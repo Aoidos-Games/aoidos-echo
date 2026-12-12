@@ -22,6 +22,7 @@ license = "GPL-3.0-only"
 repository = "https://github.com/Aoidos-Games/aoidos-echo"
 
 [workspace.dependencies]
+blake3 = { version = "1.8.9", features = ["pure"] }
 aoidos-platform = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "6c104716a54823c30ac54a31d78c3cff9ee44ad0" }
 aoidos-media = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "6c104716a54823c30ac54a31d78c3cff9ee44ad0" }
 aoidos-xtask = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "6c104716a54823c30ac54a31d78c3cff9ee44ad0" }

@@ -1,6 +1,6 @@
 //! 媒体快速指纹（头 64KB + 尾 64KB + 文件大小）、术语表（Glossary）与字幕缓存序列化。
 //!
-//! 本模块保持零外部依赖与 100% Miri 隔离兼容，供二次打开秒出字幕缓存与 LLM 翻译术语约束使用。
+//! 本模块保持纯 Rust 与 Miri 隔离兼容，供字幕缓存与 LLM 翻译术语约束使用。
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -11,7 +11,7 @@ use crate::SubtitleSegment;
 /// 快速指纹采样的头部/尾部字节窗口大小（64 KiB）。
 pub const FINGERPRINT_WINDOW_BYTES: usize = 64 * 1024;
 
-/// 媒体文件快速内容指纹（64 位 FNV-1a 双通道 128-bit 摘要 + 文件长度，用于内存/本地缓存键）。
+/// 媒体文件快速内容指纹（BLAKE3 摘要与文件长度）。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MediaFingerprint {
     pub file_size: u64,
@@ -44,25 +44,15 @@ impl MediaFingerprint {
     /// 基于文件大小与头/尾字节切片确定性构造指纹（便于纯内存单测）。
     #[must_use]
     pub fn from_slices(file_size: u64, head: &[u8], tail: &[u8]) -> Self {
-        let size_bytes = file_size.to_le_bytes();
-        let h1 = fnv1a_64_chain(0xcbf2_9ce4_8422_2325, &[&size_bytes, head, tail]);
-        let h2 = fnv1a_64_chain(0x8422_2325_cbf2_9ce4, &[tail, &size_bytes, head]);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&file_size.to_le_bytes());
+        hasher.update(head);
+        hasher.update(tail);
         Self {
             file_size,
-            digest_hex: format!("{h1:016x}{h2:016x}"),
+            digest_hex: hasher.finalize().to_hex().to_string(),
         }
     }
-}
-
-fn fnv1a_64_chain(seed: u64, slices: &[&[u8]]) -> u64 {
-    let mut hash = seed;
-    for slice in slices {
-        for &byte in *slice {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    hash
 }
 
 /// 离线翻译术语表（Glossary），确保系列剧专有名词与人名译法一致。

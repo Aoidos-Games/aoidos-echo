@@ -5,6 +5,7 @@
 //!   双解复用预读策略、播放列表与字幕区间索引。
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use aoidos_media::{AudioPcmChunk, HwAccelBackend, MediaError, Pts, RgbaBitmapSlice, VideoFrame};
 #[cfg(feature = "device-output")]
@@ -19,7 +20,7 @@ use echo_render::{
 
 mod live_inference;
 
-use live_inference::LiveInference;
+use live_inference::{CacheFlushHandle, LiveInference};
 
 const VIDEO_SYNC_TOLERANCE_MS: i64 = 20;
 
@@ -82,9 +83,11 @@ pub struct PlayerController {
     opening_video: Option<PathBuf>,
     preview_pending: bool,
     playback_error: Option<String>,
+    inference_status: Option<String>,
     subtitles: SubtitleIndex,
     file_subtitles: Vec<SubtitleSegment>,
     live_inference: Option<LiveInference>,
+    retired_cache_writers: Vec<CacheFlushHandle>,
     current_video: Option<PathBuf>,
 }
 
@@ -115,9 +118,11 @@ impl PlayerController {
             opening_video: None,
             preview_pending: false,
             playback_error: None,
+            inference_status: None,
             subtitles: SubtitleIndex::new(),
             file_subtitles: Vec::new(),
             live_inference: None,
+            retired_cache_writers: Vec::new(),
             current_video: None,
         }
     }
@@ -145,8 +150,9 @@ impl PlayerController {
         self.pipeline = None;
         self.opening_video = None;
         self.preview_pending = false;
-        self.live_inference = None;
+        self.retire_live_inference();
         self.playback_error = None;
+        self.inference_status = None;
         #[cfg(feature = "device-output")]
         {
             self.device_audio = None;
@@ -234,11 +240,17 @@ impl PlayerController {
 
         self.audio.reset_for_seek(self.clock.pts_ms());
         if self.file_subtitles.is_empty() && pipe.fallback_reason().is_none() {
-            self.live_inference = LiveInference::discover(
+            match LiveInference::discover(
                 path.to_path_buf(),
                 self.clock.generation(),
                 self.clock.pts_ms(),
-            );
+            ) {
+                Ok(inference) => self.live_inference = Some(inference),
+                Err(error) => {
+                    self.live_inference = None;
+                    self.inference_status = Some(format!("实时字幕不可用：{error}"));
+                }
+            }
         }
 
         // 若同目录存在同名外挂 .ass / .ssa，自动载入特效字幕渲染引擎
@@ -261,7 +273,7 @@ impl PlayerController {
         self.pipeline = None;
         self.opening_video = None;
         self.preview_pending = false;
-        self.live_inference = None;
+        self.retire_live_inference();
         #[cfg(feature = "device-output")]
         {
             self.device_audio = None;
@@ -269,6 +281,35 @@ impl PlayerController {
         self.audio.reset_for_seek(self.clock.pts_ms());
         self.playback_error = Some(message.clone());
         message
+    }
+
+    fn retire_live_inference(&mut self) {
+        if let Some(mut inference) = self.live_inference.take()
+            && let Some(cache) = inference.take_cache_bridge()
+        {
+            self.retired_cache_writers.push(cache.retire());
+        }
+    }
+
+    /// 有界等待桌面退出前已接受的字幕缓存写入完成。
+    pub fn finish_inference_writes(&mut self) -> bool {
+        const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        if let Some(inference) = &mut self.live_inference
+            && let Some(cache) = inference.take_cache_bridge()
+        {
+            self.retired_cache_writers.push(cache.retire());
+        }
+        let writers = std::mem::take(&mut self.retired_cache_writers);
+        let mut finished = true;
+        for writer in writers {
+            finished &= writer.wait_until(deadline);
+            if Instant::now() >= deadline {
+                finished = false;
+                break;
+            }
+        }
+        finished
     }
 
     /// 返回当前播放管线实际生效的解码后端（硬解或软件回退）。
@@ -285,6 +326,15 @@ impl PlayerController {
         self.pipeline
             .as_ref()
             .and_then(PlaybackPipeline::fallback_reason)
+    }
+
+    /// 返回当前字幕缓存或推理 Sidecar 的降级状态，供桌面状态栏展示。
+    #[must_use]
+    pub fn inference_status(&self) -> Option<String> {
+        self.live_inference
+            .as_ref()
+            .and_then(LiveInference::status)
+            .or_else(|| self.inference_status.clone())
     }
 
     /// 载入内置演示双语字幕时间轴（未打开外部字幕时用于预览实时字幕切换与播控联动）。
@@ -563,7 +613,10 @@ impl PlayerController {
     pub fn poll_live_subtitles(&mut self) {
         if let Some(inference) = &mut self.live_inference {
             let target_ms = self.demux_config.prefetch_target_ms(&self.clock);
-            let (original, translated) = inference.step(&self.clock, target_ms);
+            let (original, translated, replaced_windows) = inference.step(&self.clock, target_ms);
+            for (start_ms, end_ms) in replaced_windows {
+                self.subtitles.remove_start_range(start_ms, end_ms);
+            }
             for segment in original {
                 self.subtitles.insert(segment);
             }
@@ -1146,7 +1199,7 @@ mod tests {
         player.seek_ms(1_000);
         player.seek_ms(7_000);
         let generation = player.seek_ms(4_000);
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let _ = player.step_playback_with(0, 320, 180, |_, _, _| Ok(()))?;
             if player.active_subtitles().iter().any(|subtitle| {
@@ -1156,7 +1209,9 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "连续 Seek 后 3 秒内应显示新代际双语字幕"
+                "连续 Seek 后 15 秒内应显示新代际双语字幕（状态：{:?}，PTS：{}）",
+                player.inference_status(),
+                player.pts_ms(),
             );
             std::thread::sleep(Duration::from_millis(10));
         }

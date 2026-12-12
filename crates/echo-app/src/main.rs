@@ -205,6 +205,7 @@ fn run_desktop_gui(
         let playback_tick = Rc::clone(&playback_tick);
         let history = Rc::clone(&history);
         let mut first_frame = None;
+        let mut shown_status = None;
         frame_timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
             if let Some(w) = weak.upgrade() {
                 if wait_for_gpu
@@ -222,6 +223,7 @@ fn run_desktop_gui(
                     match std::path::absolute(path) {
                         Ok(path) if path.is_file() => {
                             start_playback(&ctrl, &w, &path, locale.get());
+                            shown_status = None;
                             first_frame = Some(path);
                             playback_tick.rebase_for(Instant::now(), &ctrl.borrow());
                         }
@@ -287,12 +289,29 @@ fn run_desktop_gui(
                     controller.poll_live_subtitles();
                     sync_ui_subtitles(&controller, &w);
                 }
+                if w.get_has_media() {
+                    let status = (locale.get(), ctrl.borrow().inference_status().is_some());
+                    if shown_status != Some(status) {
+                        let strings = UiStrings::for_locale(status.0);
+                        let label = if status.1 {
+                            strings.status_ai_degraded
+                        } else {
+                            strings.status_badge
+                        };
+                        w.set_status_badge(label.into());
+                        w.set_inference_degraded(status.1);
+                        shown_status = Some(status);
+                    }
+                }
             }
         });
     }
 
     let result = window.run();
     frame_timer.stop();
+    if !controller.borrow_mut().finish_inference_writes() {
+        eprintln!("等待字幕缓存写入超时");
+    }
     history.borrow_mut().finish_writes();
     *retry_software &= !renderer.gpu_setup_seen();
     if startup_error.get() {
@@ -453,6 +472,7 @@ fn start_playback(
     let strings = UiStrings::for_locale(locale);
     window.set_media_title(strings.no_media_title.into());
     window.set_status_badge(strings.status_badge.into());
+    window.set_inference_degraded(false);
     window.set_video_frame(slint::Image::default());
     window.set_primary_subtitle("".into());
     window.set_secondary_subtitle("".into());
@@ -475,6 +495,8 @@ fn show_playback_error(
     let strings = UiStrings::for_locale(locale);
     window.set_media_title(strings.no_media_title.into());
     window.set_open_error(strings.video_unavailable.into());
+    window.set_status_badge(strings.status_badge.into());
+    window.set_inference_degraded(false);
     window.set_video_frame(slint::Image::default());
     window.set_primary_subtitle("".into());
     window.set_secondary_subtitle("".into());
@@ -520,7 +542,12 @@ fn apply_locale(window: &ui::EchoMainWindow, locale: Locale) {
     if !window.get_has_media() {
         window.set_media_title(s.no_media_title.into());
     }
-    window.set_status_badge(s.status_badge.into());
+    let status = if window.get_inference_degraded() {
+        s.status_ai_degraded
+    } else {
+        s.status_badge
+    };
+    window.set_status_badge(status.into());
     window.set_open_shortcut(window_chrome::open_shortcut_label().into());
     window.set_welcome_title(s.welcome_title.into());
     window.set_open_label(s.open_label.into());

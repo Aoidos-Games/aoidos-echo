@@ -8,10 +8,17 @@ publish = false
 description = "桌面与无头 CLI 共用的双 AI Sidecar 推理会话"
 
 [dependencies]
+aoidos-platform.workspace = true
+blake3.workspace = true
+echo-core = { path = "../echo-core" }
 echo-ipc = { path = "../echo-ipc" }
 echo-models = { path = "../echo-models" }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

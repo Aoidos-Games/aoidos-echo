@@ -6,7 +6,13 @@
 
 pub mod client;
 
-pub use client::{SidecarCancellation, SidecarClient};
+pub mod retry;
+
+pub use client::{
+    AUDIO_REQUEST_TIMEOUT, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, HELLO_TIMEOUT,
+    SidecarCancellation, SidecarClient, TRANSLATE_REQUEST_TIMEOUT,
+};
+pub use retry::{RetryPolicy, RetryWait};
 
 use std::error::Error;
 use std::fmt;
@@ -95,6 +101,9 @@ pub enum IpcError {
         actual: FrameType,
         detail: String,
     },
+    HeartbeatMismatch,
+    Timeout(std::time::Duration),
+    Cancelled,
 }
 
 impl fmt::Display for IpcError {
@@ -116,6 +125,9 @@ impl fmt::Display for IpcError {
                 f,
                 "Sidecar 返回非预期帧类型：预期 {expected:?}，实际 {actual:?}（{detail}）"
             ),
+            Self::HeartbeatMismatch => write!(f, "Sidecar Pong 载荷与 Ping nonce 不一致"),
+            Self::Timeout(timeout) => write!(f, "Sidecar IPC 在 {timeout:?} 内未完成"),
+            Self::Cancelled => write!(f, "Sidecar IPC 已取消"),
         }
     }
 }

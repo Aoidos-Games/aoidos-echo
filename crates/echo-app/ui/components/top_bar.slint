@@ -7,6 +7,7 @@ import { EchoIconButton } from "../atoms/icon_button.slint";
 export component EchoTopBar inherits Rectangle {
     in property <string> media-title: "Aoidos Echo";
     in property <string> status-badge: "Offline AI · Ready";
+    in property <bool> inference-degraded: false;
     in property <string> locale-label: "EN";
     in property <string> open-label: "Open video";
     in property <string> change-language-label: "Change language";
@@ -142,7 +143,7 @@ export component EchoTopBar inherits Rectangle {
                         width: EchoTheme.status-width;
                         height: EchoTheme.status-height;
                         border-radius: EchoTheme.status-height / 2;
-                        background: #14251f;
+                        background: root.inference-degraded ? EchoTheme.surface-warning : #14251f;
                         border-width: EchoTheme.border-width;
                         border-color: #a5e8d522;
                         HorizontalLayout {
@@ -152,11 +153,11 @@ export component EchoTopBar inherits Rectangle {
                                 width: EchoTheme.status-dot-size;
                                 height: EchoTheme.status-dot-size;
                                 border-radius: EchoTheme.status-dot-size / 2;
-                                background: EchoTheme.accent-ready;
+                            background: root.inference-degraded ? EchoTheme.accent-warning : EchoTheme.accent-ready;
                             }
                             Text {
                                 text: root.status-badge;
-                                color: EchoTheme.accent-ready;
+                                color: root.inference-degraded ? EchoTheme.accent-warning : EchoTheme.accent-ready;
                                 font-size: EchoTheme.font-caption;
                                 vertical-alignment: center;
                                 overflow: elide;

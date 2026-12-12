@@ -1,0 +1,22 @@
+# 本地数据存放位置
+
+Echo 使用应用目录名 `aoidos-echo`。缓存根与数据根由锁定版本的 `aoidos-platform::dirs` 解析。
+
+| 平台 | 缓存根 | 数据根 |
+| --- | --- | --- |
+| Linux | `$XDG_CACHE_HOME/aoidos-echo`，默认 `~/.cache/aoidos-echo` | `$XDG_DATA_HOME/aoidos-echo`，默认 `~/.local/share/aoidos-echo` |
+| macOS | `~/Library/Caches/aoidos-echo` | `~/Library/Application Support/aoidos-echo` |
+| Windows | `%LOCALAPPDATA%\aoidos-echo\Cache` | `%LOCALAPPDATA%\aoidos-echo` |
+
+Linux 仅接受绝对路径的 XDG 目录变量。未设置或设置为相对路径时使用用户主目录下的默认位置。
+
+| 数据 | 位置 | 内容与覆盖规则 |
+| --- | --- | --- |
+| 离线字幕缓存 | 缓存根下的 `subtitles.sqlite3` | 记录文件和任务指纹、已识别时间区间、原文及译文。SQLite 可在同目录创建 `subtitles.sqlite3-wal` 和 `subtitles.sqlite3-shm`。备份时关闭正在使用缓存的 Echo 进程，或使用 SQLite 备份接口。 |
+| 模型与未完成下载 | 缓存根下的 `models/` | 下载暂存和锁在模型目录的 `.downloads/` 中。设置 `AOIDOS_MODELS_DIR` 可覆盖默认模型目录。下载命令的 `--dir` 优先。 |
+| 最近播放 | 数据根下的 `recent-media.json` 及 `recent-media.lock` | 保存最多五个媒体路径，后台写入使用独立锁文件。 |
+| 原生崩溃日志 | 缓存根下的 `crash-logs/aoidos-echo-crash-<pid>.log` | 桌面进程崩溃时由 Kit 写入本地文件。Sidecar 日志经 `stderr` 传回宿主，IPC 层保留最近的日志行供诊断。 |
+| 生成的 SRT | 输入视频的同级目录 | CLI 默认生成 `<视频名>.srt`。桌面完整任务的导出使用 `<视频名>.<语言>.srt`。已有文件时依次尝试 `.aoidos.srt`、`.aoidos.2.srt` 等名称。媒体目录无法写入时，已提交的字幕仍可从数据库恢复。 |
+| 开发用 SDK | 工作区的 `.toolchain/sdk/<target>/` | `cargo xtask fetch-sdk` 校验并解压锁定产物。运行时可用 `AOIDOS_SDK_DIR` 指定 SDK 目录，或用 `AOIDOS_ASR_WORKER`、`AOIDOS_LLM_WORKER` 指定单个 Worker。 |
+
+测试媒体和临时缓存位于仓库外。Linux 本地测试可分别通过 `XDG_CACHE_HOME` 和 `XDG_DATA_HOME` 使用独立目录。

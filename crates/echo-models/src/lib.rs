@@ -463,11 +463,37 @@ pub struct BatchTranslateReport {
 pub fn translate_segments_sliding_window<F>(
     input: &[SubtitleSegment],
     config: &BatchTranslateConfig,
-    mut translate_fn: F,
+    translate_fn: F,
 ) -> Result<BatchTranslateReport, String>
 where
     F: FnMut(&[&str], &[&str], &str) -> Result<Vec<String>, String>,
 {
+    translate_windows(input, config, |_| true, translate_fn, |_| {})
+}
+
+/// 保留已译字幕，并在每批缺失译文完成后移交该批结果。
+pub fn resume_segment_translations(
+    input: &[SubtitleSegment],
+    config: &BatchTranslateConfig,
+    translate: impl FnMut(&[&str], &[&str], &str) -> Result<Vec<String>, String>,
+    checkpoint: impl FnMut(&[SubtitleSegment]),
+) -> Result<BatchTranslateReport, String> {
+    translate_windows(
+        input,
+        config,
+        |segment| segment.translated_text.is_none(),
+        translate,
+        checkpoint,
+    )
+}
+
+fn translate_windows(
+    input: &[SubtitleSegment],
+    config: &BatchTranslateConfig,
+    needs_translation: impl Fn(&SubtitleSegment) -> bool,
+    mut translate_fn: impl FnMut(&[&str], &[&str], &str) -> Result<Vec<String>, String>,
+    mut checkpoint: impl FnMut(&[SubtitleSegment]),
+) -> Result<BatchTranslateReport, String> {
     let batch_size = config.batch_size.clamp(3, 6);
     let context_limit = config.context_lines.min(6);
     let glossary_prompt = config.glossary.format_prompt_block();
@@ -477,37 +503,47 @@ where
     let mut drift_fallbacks = 0_usize;
 
     for (chunk_idx, chunk) in input.chunks(batch_size).enumerate() {
+        let pending: Vec<_> = chunk
+            .iter()
+            .enumerate()
+            .filter(|(_, segment)| needs_translation(segment))
+            .collect();
+        if pending.is_empty() {
+            out.extend_from_slice(chunk);
+            continue;
+        }
         let chunk_start = chunk_idx * batch_size;
         let context_start = chunk_start.saturating_sub(context_limit);
         let context: Vec<&str> = input[context_start..chunk_start]
             .iter()
             .map(|seg| seg.source_text.as_str())
             .collect();
-        let lines: Vec<&str> = chunk.iter().map(|seg| seg.source_text.as_str()).collect();
+        let lines: Vec<_> = pending
+            .iter()
+            .map(|(_, seg)| seg.source_text.as_str())
+            .collect();
 
         batch_calls += 1;
         let batch_result = translate_fn(&lines, &context, &glossary_prompt)?;
-
-        if batch_result.len() == chunk.len() {
-            for (seg, translated) in chunk.iter().zip(batch_result) {
-                let mut updated = seg.clone();
-                updated.translated_text = Some(translated);
-                out.push(updated);
+        let mut updated = chunk.to_vec();
+        if batch_result.len() == pending.len() {
+            for ((index, _), translated) in pending.into_iter().zip(batch_result) {
+                updated[index].translated_text = Some(translated);
             }
         } else {
             // 行数漂移兜底：逐句重试，严格保持时间轴与句数 1:1 对齐
             drift_fallbacks += 1;
-            for seg in chunk {
+            for (index, seg) in pending {
                 let single = translate_fn(&[seg.source_text.as_str()], &context, &glossary_prompt)?;
                 let translated = single
                     .into_iter()
                     .next()
                     .ok_or_else(|| "逐句回退翻译返回空结果".to_owned())?;
-                let mut updated = seg.clone();
-                updated.translated_text = Some(translated);
-                out.push(updated);
+                updated[index].translated_text = Some(translated);
             }
         }
+        checkpoint(&updated);
+        out.extend(updated);
     }
 
     Ok(BatchTranslateReport {
@@ -750,6 +786,56 @@ mod tests {
             report.segments[3].translated_text.as_deref(),
             Some("ZH:line-3")
         );
+    }
+
+    #[test]
+    fn retries_only_untranslated_rows_after_an_interrupted_batch() -> Result<(), String> {
+        let mut input: Vec<_> = (0..5)
+            .map(|i| SubtitleSegment {
+                start_ms: i * 1_000,
+                end_ms: (i + 1) * 1_000,
+                source_text: i.to_string(),
+                translated_text: (i == 1).then(|| "已有译文".into()),
+                generation: 1,
+            })
+            .collect();
+        let mut saved = Vec::new();
+        let interrupted = resume_segment_translations(
+            &input,
+            &BatchTranslateConfig::default(),
+            |lines, context, _| {
+                if lines == ["4"] {
+                    assert_eq!(context, ["1", "2", "3"]);
+                    return Err("Worker 中断".into());
+                }
+                assert_eq!(lines, ["0", "2", "3"]);
+                Ok(lines.iter().map(|line| format!("译文 {line}")).collect())
+            },
+            |batch| saved.extend_from_slice(batch),
+        );
+        assert_eq!(interrupted, Err("Worker 中断".into()));
+        assert_eq!(saved.len(), 4);
+        input[..4].clone_from_slice(&saved);
+        let report = resume_segment_translations(
+            &input,
+            &BatchTranslateConfig::default(),
+            |lines, context, _| {
+                assert_eq!(lines, ["4"]);
+                assert_eq!(context, ["1", "2", "3"]);
+                Ok(vec!["译文 4".into()])
+            },
+            |_| {},
+        )?;
+        assert_eq!(report.batch_calls, 1);
+        assert_eq!(
+            report.segments[1].translated_text.as_deref(),
+            Some("已有译文")
+        );
+        assert_eq!(
+            report.segments[4].translated_text.as_deref(),
+            Some("译文 4")
+        );
+        Ok(())
     }
 
     #[test]

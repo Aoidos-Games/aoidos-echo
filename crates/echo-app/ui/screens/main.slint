@@ -24,6 +24,7 @@ export component EchoMainWindow inherits Window {
     in-out property <image> video-frame;
     in-out property <string> media-title: "No media loaded";
     in-out property <string> status-badge: "Offline AI · Ready";
+    in-out property <bool> inference-degraded: false;
     in-out property <string> state-playing-label: "Playing";
     in-out property <string> state-paused-label: "Ready · Press Play";
     in-out property <string> play-label: "Play";
@@ -132,6 +133,7 @@ export component EchoMainWindow inherits Window {
             maximize-label: root.maximize-label;
             close-label: root.close-label;
             status-badge: root.status-badge;
+            inference-degraded: root.inference-degraded;
             locale-label: root.locale-label;
             open-label: root.open-label;
             native-titlebar-controls: root.native-titlebar-controls;

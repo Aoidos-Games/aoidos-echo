@@ -1,12 +1,15 @@
 //! 桌面与无头 CLI 共用的 Sidecar 推理会话与运行时配置。
 
+pub mod cache;
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use echo_ipc::{SidecarCancellation, SidecarClient, WorkerKind};
+use echo_ipc::{HEARTBEAT_INTERVAL, SidecarCancellation, SidecarClient, WorkerKind};
 use serde::{Deserialize, Serialize};
 
 /// 桌面与 CLI 推理统一使用的错误；第三方错误类型不越过 crate 边界。
@@ -201,7 +204,11 @@ impl WorkerFactory {
             return Err(InferenceError::new("ASR Sidecar 启动已取消"));
         }
         check_inference_hello(&mut client, "ASR")?;
-        Ok(AsrSession { client, cancel })
+        Ok(AsrSession {
+            client,
+            cancel,
+            last_reply: Instant::now(),
+        })
     }
 
     /// 启动翻译 Worker 并验证 JSON 握手声明 `inference: true`。
@@ -235,7 +242,11 @@ impl WorkerFactory {
             return Err(InferenceError::new("LLM Sidecar 启动已取消"));
         }
         check_inference_hello(&mut client, "LLM")?;
-        Ok(LlmSession { client, cancel })
+        Ok(LlmSession {
+            client,
+            cancel,
+            last_reply: Instant::now(),
+        })
     }
 }
 
@@ -331,7 +342,14 @@ fn check_inference_hello(client: &mut SidecarClient, role: &str) -> Result<(), I
             "{role} Sidecar 未声明 inference=true：{response}"
         )));
     }
-    Ok(())
+    check_heartbeat(client, role)
+}
+
+fn check_heartbeat(client: &mut SidecarClient, role: &str) -> Result<(), InferenceError> {
+    client
+        .ping(b"aoidos-echo")
+        .map(|_| ())
+        .map_err(|err| InferenceError::new(format!("{role} Sidecar 心跳失败：{err}")))
 }
 
 /// Whisper 返回的单段时间轴，时间相对当前 PCM 块起点。
@@ -366,15 +384,20 @@ fn decode_asr_response(
 pub struct AsrSession {
     client: SidecarClient,
     cancel: SidecarCancellation,
+    last_reply: Instant,
 }
 
 impl AsrSession {
     /// 发起一次识别，返回相对输入块起点的时间戳。
     pub fn transcribe_chunk(&mut self, samples: &[f32]) -> Result<Vec<AsrSegment>, InferenceError> {
+        if self.last_reply.elapsed() >= HEARTBEAT_INTERVAL {
+            check_heartbeat(&mut self.client, "ASR")?;
+        }
         let response = self
             .client
             .send_audio_pcm_16k(samples)
             .map_err(|err| InferenceError::new(format!("ASR PCM 请求失败：{err}")))?;
+        self.last_reply = Instant::now();
         decode_asr_response(&response, samples.len())
     }
 
@@ -445,6 +468,7 @@ struct TranslationResponse {
 pub struct LlmSession {
     client: SidecarClient,
     cancel: SidecarCancellation,
+    last_reply: Instant,
 }
 
 impl LlmSession {
@@ -500,12 +524,16 @@ impl LlmSession {
         &mut self,
         request: &TranslationRequest,
     ) -> Result<Option<Vec<String>>, InferenceError> {
+        if self.last_reply.elapsed() >= HEARTBEAT_INTERVAL {
+            check_heartbeat(&mut self.client, "LLM")?;
+        }
         let payload = serde_json::to_vec(request)
             .map_err(|err| InferenceError::new(format!("编码批译请求失败：{err}")))?;
         let response = self
             .client
             .send_translate_batch(&payload)
             .map_err(|err| InferenceError::new(format!("批译请求失败：{err}")))?;
+        self.last_reply = Instant::now();
         Ok(serde_json::from_str::<TranslationResponse>(&response)
             .ok()
             .map(|parsed| parsed.lines))
