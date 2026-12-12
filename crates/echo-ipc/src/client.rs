@@ -744,7 +744,17 @@ mod tests {
 
     #[test]
     fn cancellation_interrupts_stdin_wait_when_grandchild_holds_pipe() {
-        let mut worker = shell_worker("sleep 1 0<&0 & exit 0");
+        // 异步命令的标准输入可能先被 shell 重定向到 /dev/null，先保存管道再显式传给子进程。
+        let mut worker = shell_worker("exec 7<&0; sleep 2 <&7 & printf '%s\\n' pipe-ready >&2");
+        let ready_deadline = Instant::now() + Duration::from_secs(1);
+        while !worker
+            .recent_stderr_logs()
+            .iter()
+            .any(|line| line == "pipe-ready")
+        {
+            assert!(Instant::now() < ready_deadline, "后台进程未就绪");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let cancellation = worker.cancellation_handle();
         let cancel_thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
@@ -754,7 +764,10 @@ mod tests {
 
         let started = Instant::now();
         let result = worker.ping_with_timeout(&payload, Duration::from_secs(3));
-        assert!(matches!(result, Err(crate::IpcError::Cancelled)));
+        assert!(
+            matches!(result, Err(crate::IpcError::Cancelled)),
+            "写入应等到取消，而不是在管道提前关闭时退出：{result:?}"
+        );
         assert!(started.elapsed() < Duration::from_millis(500));
         assert!(cancel_thread.join().is_ok());
     }
