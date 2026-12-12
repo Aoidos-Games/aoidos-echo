@@ -1,23 +1,239 @@
 //! 在播放器线程之外运行两个独立的推理会话。
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use echo_core::{AudioMasterClock, SubtitleSegment};
+use echo_inference::cache::{CacheKey, CacheSnapshot, SubtitleCache};
 use echo_inference::{
     AsrSegment, AsrSession, InferenceError, LlmSession, TranslationRequest, WorkerFactory,
     load_glossary,
 };
-use echo_ipc::SidecarCancellation;
+use echo_ipc::{RetryPolicy, RetryWait, SidecarCancellation};
 use echo_media::{AsrAudioBatch, BackgroundAsrPrefetch};
 
 const MIN_CPUS_FOR_OVERLAPPING_INFERENCE: usize = 8;
 
 type Reply<T> = (u64, Result<T, InferenceError>);
+
+type Status = Arc<Mutex<BTreeMap<&'static str, String>>>;
+
+fn set_status(status: &Status, component: &'static str, message: Option<String>) {
+    if let Ok(mut statuses) = status.lock() {
+        if let Some(message) = message {
+            statuses.insert(component, message);
+        } else {
+            statuses.remove(component);
+        }
+    }
+}
+
+enum CacheCommand {
+    SaveWindow(i64, i64, Vec<SubtitleSegment>),
+    SaveTranslations(Vec<SubtitleSegment>),
+    CompleteAndPublish(Vec<SubtitleSegment>, PathBuf),
+}
+
+struct CacheBootstrap {
+    key: CacheKey,
+    snapshot: CacheSnapshot,
+}
+
+pub(crate) struct CacheBridge {
+    ready: Receiver<Result<CacheBootstrap, InferenceError>>,
+    commands: SyncSender<CacheCommand>,
+    failed: Arc<std::sync::atomic::AtomicBool>,
+    done: Receiver<()>,
+}
+
+pub(crate) struct CacheFlushHandle {
+    done: Receiver<()>,
+}
+
+struct CompletionSender(Sender<()>);
+
+impl Drop for CompletionSender {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+impl CacheBridge {
+    fn start(
+        path: PathBuf,
+        config: echo_inference::WorkerConfig,
+        target_language: Option<String>,
+        glossary: BTreeMap<String, String>,
+        generation: u64,
+        status: Status,
+    ) -> Option<Self> {
+        let (ready_tx, ready) = mpsc::channel();
+        let (commands, command_rx) = mpsc::sync_channel::<CacheCommand>(64);
+        let (done_tx, done) = mpsc::channel();
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_failed = Arc::clone(&failed);
+        let thread_status = Arc::clone(&status);
+        let spawned = thread::Builder::new()
+            .name("echo-subtitle-cache".into())
+            .spawn(move || {
+                let _completion = CompletionSender(done_tx);
+                let startup = (|| {
+                    let key = CacheKey::for_job(
+                        &path,
+                        &config,
+                        target_language.as_deref(),
+                        &glossary,
+                        None,
+                    )?;
+                    let cache = SubtitleCache::open_default()?;
+                    let snapshot = cache.load(&key, generation)?;
+                    Ok((cache, CacheBootstrap { key, snapshot }))
+                })();
+                let (mut cache, bootstrap) = match startup {
+                    Ok(started) => started,
+                    Err(error) => {
+                        set_status(
+                            &thread_status,
+                            "缓存",
+                            Some(format!("字幕缓存不可用：{error}")),
+                        );
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                set_status(&thread_status, "缓存", None);
+                let cache_key = bootstrap.key.clone();
+                if ready_tx.send(Ok(bootstrap)).is_err() {
+                    return;
+                }
+                while let Ok(command) = command_rx.recv() {
+                    let result = match command {
+                        CacheCommand::SaveWindow(start, end, segments) => {
+                            cache.save_window(&cache_key, start, end, &segments)
+                        }
+                        CacheCommand::SaveTranslations(segments) => {
+                            cache.save_translations(&cache_key, &segments)
+                        }
+                        CacheCommand::CompleteAndPublish(segments, output_base) => {
+                            if thread_failed.load(Ordering::Acquire) {
+                                Err(InferenceError::new(
+                                    "字幕缓存先前写入失败，跳过完成标记与 SRT 导出",
+                                ))
+                            } else {
+                                cache.mark_complete(&cache_key).and_then(|()| {
+                                    if segments.is_empty() {
+                                        return Ok(());
+                                    }
+                                    let mut index = echo_core::SubtitleIndex::new();
+                                    for segment in segments {
+                                        index.insert(segment);
+                                    }
+                                    let content = index.export_srt(true);
+                                    echo_models::publish_srt_without_replace(&output_base, &content)
+                                        .map(|_| ())
+                                        .or_else(|error| {
+                                            if matches!(
+                                                error.kind(),
+                                                std::io::ErrorKind::PermissionDenied
+                                                    | std::io::ErrorKind::ReadOnlyFilesystem
+                                            ) {
+                                                Ok(())
+                                            } else {
+                                                Err(InferenceError::new(format!(
+                                                    "SRT 自动落盘失败：{error}"
+                                                )))
+                                            }
+                                        })
+                                })
+                            }
+                        }
+                    };
+                    if let Err(error) = result {
+                        thread_failed.store(true, Ordering::Release);
+                        set_status(
+                            &thread_status,
+                            "缓存",
+                            Some(format!("字幕缓存写入失败：{error}")),
+                        );
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            set_status(
+                &status,
+                "缓存",
+                Some(format!("字幕缓存线程启动失败：{error}")),
+            );
+            return None;
+        }
+        Some(Self {
+            ready,
+            commands,
+            failed,
+            done,
+        })
+    }
+
+    fn save_window(&self, start_ms: i64, end_ms: i64, segments: Vec<SubtitleSegment>) -> bool {
+        self.send(CacheCommand::SaveWindow(start_ms, end_ms, segments))
+    }
+
+    fn save_translations(&self, segments: Vec<SubtitleSegment>) -> bool {
+        self.send(CacheCommand::SaveTranslations(segments))
+    }
+
+    fn complete_and_publish(&self, segments: Vec<SubtitleSegment>, output_base: PathBuf) -> bool {
+        self.send(CacheCommand::CompleteAndPublish(segments, output_base))
+    }
+
+    fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    fn send(&self, command: CacheCommand) -> bool {
+        match self.commands.try_send(command) {
+            Ok(()) => true,
+            Err(TrySendError::Disconnected(_)) | Err(TrySendError::Full(_)) => {
+                self.failed.store(true, Ordering::Release);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn retire(self) -> CacheFlushHandle {
+        let Self {
+            ready,
+            commands,
+            failed: _,
+            done,
+        } = self;
+        drop(ready);
+        drop(commands);
+        CacheFlushHandle { done }
+    }
+}
+
+impl CacheFlushHandle {
+    pub(crate) fn wait_until(self, deadline: std::time::Instant) -> bool {
+        let Self { done } = self;
+        loop {
+            match done.try_recv() {
+                Ok(()) | Err(TryRecvError::Disconnected) => return true,
+                Err(TryRecvError::Empty) if std::time::Instant::now() >= deadline => {
+                    return false;
+                }
+                Err(TryRecvError::Empty) => thread::sleep(
+                    std::time::Duration::from_millis(5)
+                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                ),
+            }
+        }
+    }
+}
 
 struct Request<I> {
     generation: u64,
@@ -34,9 +250,11 @@ struct Worker<I, O> {
     replies: Receiver<Reply<Option<O>>>,
     control: Arc<Control>,
     busy: bool,
+    disabled: bool,
 }
 
 impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
+    #[cfg(test)]
     fn start<S>(
         name: &str,
         spawn: impl Fn(&dyn Fn(&SidecarCancellation) -> bool) -> Result<S, InferenceError>
@@ -44,6 +262,37 @@ impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
         + 'static,
         handle: fn(&S) -> &SidecarCancellation,
         run: fn(&mut S, &I) -> Result<O, InferenceError>,
+    ) -> std::io::Result<Self>
+    where
+        S: 'static,
+    {
+        Self::start_inner(name, spawn, handle, run, None)
+    }
+
+    fn start_reported<S>(
+        name: &str,
+        component: &'static str,
+        status: Status,
+        spawn: impl Fn(&dyn Fn(&SidecarCancellation) -> bool) -> Result<S, InferenceError>
+        + Send
+        + 'static,
+        handle: fn(&S) -> &SidecarCancellation,
+        run: fn(&mut S, &I) -> Result<O, InferenceError>,
+    ) -> std::io::Result<Self>
+    where
+        S: 'static,
+    {
+        Self::start_inner(name, spawn, handle, run, Some((component, status)))
+    }
+
+    fn start_inner<S>(
+        name: &str,
+        spawn: impl Fn(&dyn Fn(&SidecarCancellation) -> bool) -> Result<S, InferenceError>
+        + Send
+        + 'static,
+        handle: fn(&S) -> &SidecarCancellation,
+        run: fn(&mut S, &I) -> Result<O, InferenceError>,
+        observed_status: Option<(&'static str, Status)>,
     ) -> std::io::Result<Self>
     where
         S: 'static,
@@ -74,33 +323,67 @@ impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
                     *active = Some(handle.clone());
                     true
                 };
-                let mut run_once = || {
-                    let instance = match session.as_mut() {
-                        Some(instance) => instance,
-                        None => session.insert(spawn(&register)?),
-                    };
-                    if !register(handle(instance)) {
-                        return Ok(None);
+                let retry_policy = RetryPolicy::default();
+                let mut retry_number = 1;
+                let reply = loop {
+                    let attempt = (|| {
+                        let instance = match session.as_mut() {
+                            Some(instance) => instance,
+                            None => session.insert(spawn(&register)?),
+                        };
+                        if !register(handle(instance)) {
+                            return Ok(None);
+                        }
+                        run(instance, &job.input).map(Some)
+                    })();
+                    match attempt {
+                        Ok(value) => {
+                            if let Some((component, status)) = &observed_status {
+                                set_status(status, component, None);
+                            }
+                            break Ok(value);
+                        }
+                        Err(error) => {
+                            session = None;
+                            if state.generation.load(Ordering::Acquire) != job.generation {
+                                break Ok(None);
+                            }
+                            if let Some((component, status)) = &observed_status {
+                                set_status(
+                                    status,
+                                    component,
+                                    Some(format!(
+                                        "Sidecar 重启中（第 {retry_number} 次重试）：{error}"
+                                    )),
+                                );
+                            }
+                            match retry_policy.wait_before_retry(retry_number, || {
+                                state.generation.load(Ordering::Acquire) != job.generation
+                            }) {
+                                RetryWait::Ready => retry_number += 1,
+                                RetryWait::Cancelled => {
+                                    if let Some((component, status)) = &observed_status {
+                                        set_status(status, component, None);
+                                    }
+                                    break Ok(None);
+                                }
+                                RetryWait::Exhausted => {
+                                    if let Some((component, status)) = &observed_status {
+                                        set_status(
+                                            status,
+                                            component,
+                                            Some(format!(
+                                                "Sidecar 重启失败，窗口已放弃（共重试 {} 次）：{error}",
+                                                retry_number - 1
+                                            )),
+                                        );
+                                    }
+                                    break Err(error);
+                                }
+                            }
+                        }
                     }
-                    run(instance, &job.input).map(Some)
                 };
-                let mut reply = run_once();
-                if reply.is_err() {
-                    // 同代任务重试一次，进程退出时保留当前识别或翻译窗口。
-                    session = None;
-                    if state.generation.load(Ordering::Acquire) == job.generation {
-                        reply = spawn(&register).and_then(|mut instance| {
-                            if !register(handle(&instance)) {
-                                return Ok(None);
-                            }
-                            let response = run(&mut instance, &job.input);
-                            if response.is_ok() {
-                                session = Some(instance);
-                            }
-                            response.map(Some)
-                        });
-                    }
-                }
                 if let Ok(mut active) = state.active.lock() {
                     *active = None;
                 }
@@ -114,11 +397,13 @@ impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
             replies,
             control,
             busy: false,
+            disabled: false,
         })
     }
 
     fn submit(&mut self, generation: u64, input: I) -> bool {
-        if self.busy
+        if self.disabled
+            || self.busy
             || self
                 .requests
                 .try_send(Request { generation, input })
@@ -177,13 +462,24 @@ pub(crate) struct LiveInference {
     parallel_workers: bool,
     generation: u64,
     seek_ms: i64,
+    cache: Option<CacheBridge>,
+    cache_loaded: bool,
+    cached_completed: Vec<(i64, i64)>,
+    cached_segments: Vec<SubtitleSegment>,
+    restored: VecDeque<SubtitleSegment>,
+    asr_window: Option<(u64, i64, i64)>,
+    cache_finished_at_load: bool,
+    sequential_from_zero: bool,
+    export_queued: bool,
+    export_base: PathBuf,
+    status: Status,
 }
 
 impl LiveInference {
-    pub(crate) fn discover(path: PathBuf, generation: u64, seek_ms: i64) -> Option<Self> {
-        let factory = WorkerFactory::discover().ok()?;
+    pub(crate) fn discover(path: PathBuf, generation: u64, seek_ms: i64) -> Result<Self, String> {
+        let factory = WorkerFactory::discover().map_err(|error| error.to_string())?;
         if !factory.config().asr.model.is_file() {
-            return None;
+            return Err("ASR 模型不可用，继续普通视频播放".into());
         }
         // 媒体探测期间可能已 Seek，让预读线程观察到首次异步定位的代际变化。
         let initial_generation = if seek_ms > 0 {
@@ -191,31 +487,85 @@ impl LiveInference {
         } else {
             generation
         };
-        let prefetch = BackgroundAsrPrefetch::start(path, initial_generation)
-            .map_err(|err| eprintln!("启动 AI 音频预读失败：{err}"))
-            .ok()?;
-        let source_language = factory.config().asr.source_language.as_str().to_owned();
+        let prefetch = BackgroundAsrPrefetch::start(path.clone(), initial_generation)
+            .map_err(|error| format!("启动 AI 音频预读失败：{error}"))?;
+        let config = factory.config().clone();
+        let source_language = config.asr.source_language.as_str().to_owned();
         let target_language =
             std::env::var("AOIDOS_TARGET_LANGUAGE").unwrap_or_else(|_| "zh".into());
+        let glossary = std::env::var_os("AOIDOS_GLOSSARY")
+            .and_then(|path| {
+                load_glossary(Path::new(&path))
+                    .map_err(|err| eprintln!("{err}"))
+                    .ok()
+            })
+            .unwrap_or_default();
+        let status = Arc::new(Mutex::new(BTreeMap::new()));
+        let export_path = path.clone();
         let asr_factory = factory.clone();
-        let asr = Worker::start(
+        let asr = Worker::start_reported(
             "echo-asr",
+            "ASR",
+            Arc::clone(&status),
             move |register| asr_factory.spawn_asr_controlled(register),
             AsrSession::cancellation_handle,
             |session, batch: &AsrAudioBatch| session.transcribe_at(batch.start_ms, &batch.samples),
         )
-        .ok()?;
+        .map_err(|error| format!("启动 ASR 工作线程失败：{error}"))?;
         let llm = if factory.config().llm.model.is_file() {
-            Worker::start(
+            match Worker::start_reported(
                 "echo-translate",
+                "LLM",
+                Arc::clone(&status),
                 move |register| factory.spawn_llm_controlled(register),
                 LlmSession::cancellation_handle,
                 translate,
-            )
-            .ok()
+            ) {
+                Ok(worker) => Some(worker),
+                Err(error) => {
+                    set_status(
+                        &status,
+                        "LLM",
+                        Some(format!("启动翻译工作线程失败：{error}")),
+                    );
+                    None
+                }
+            }
         } else {
             None
         };
+        let cache = CacheBridge::start(
+            path,
+            config,
+            llm.as_ref().map(|_| target_language.clone()),
+            glossary.clone(),
+            generation,
+            Arc::clone(&status),
+        );
+        let export_language = llm
+            .as_ref()
+            .map_or(source_language.as_str(), |_| target_language.as_str());
+        let export_language = if export_language == "auto" || export_language.is_empty() {
+            "und"
+        } else {
+            export_language
+        };
+        let language_suffix: String = export_language
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || character == '-' {
+                    character
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let language_suffix = if language_suffix.is_empty() {
+            "und"
+        } else {
+            &language_suffix
+        };
+        let export_base = export_path.with_extension(format!("{language_suffix}.subtitle"));
         let mut live = Self {
             asr,
             llm,
@@ -224,27 +574,35 @@ impl LiveInference {
             context: VecDeque::new(),
             source_language,
             target_language,
-            glossary: std::env::var_os("AOIDOS_GLOSSARY")
-                .and_then(|path| {
-                    load_glossary(std::path::Path::new(&path))
-                        .map_err(|err| eprintln!("{err}"))
-                        .ok()
-                })
-                .unwrap_or_default(),
+            glossary,
             // Worker 的默认 CPU 线程上限为 8。可用核心较少时，桌面串行提交推理，
             // 给播放和界面留出调度机会。无头入口继续独立控制其批处理流。
             parallel_workers: thread::available_parallelism()
                 .is_ok_and(|cpus| cpus.get() >= MIN_CPUS_FOR_OVERLAPPING_INFERENCE),
             generation,
             seek_ms: 0,
+            cache,
+            cache_loaded: false,
+            cached_completed: Vec::new(),
+            cached_segments: Vec::new(),
+            restored: VecDeque::new(),
+            asr_window: None,
+            cache_finished_at_load: false,
+            sequential_from_zero: seek_ms == 0,
+            export_queued: false,
+            export_base,
+            status,
         };
         live.seek(generation, seek_ms);
-        Some(live)
+        Ok(live)
     }
 
     pub(crate) fn seek(&mut self, generation: u64, seek_ms: i64) {
         self.generation = generation;
         self.seek_ms = seek_ms;
+        if seek_ms != 0 {
+            self.sequential_from_zero = false;
+        }
         self.asr.seek(generation);
         self.prefetch.seek(generation, seek_ms);
         if let Some(llm) = &self.llm {
@@ -252,29 +610,129 @@ impl LiveInference {
         }
         self.translations.clear();
         self.context.clear();
+        self.asr_window = None;
+        self.restored.clear();
+        if self.cache_loaded {
+            self.restore_cached_for_generation(generation, seek_ms);
+        }
+    }
+
+    fn poll_cache_ready(&mut self) {
+        if self.cache_loaded {
+            return;
+        }
+        let Some(cache) = &self.cache else {
+            self.cache_loaded = true;
+            return;
+        };
+        match cache.ready.try_recv() {
+            Ok(Ok(bootstrap)) => {
+                self.cached_completed = bootstrap.snapshot.completed;
+                self.cached_segments = bootstrap.snapshot.segments;
+                self.cache_finished_at_load = bootstrap.snapshot.finished;
+                self.cache_loaded = true;
+                self.restore_cached_for_generation(self.generation, self.seek_ms);
+            }
+            Ok(Err(_)) | Err(TryRecvError::Disconnected) => self.cache_loaded = true,
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
+    fn restore_cached_for_generation(&mut self, generation: u64, seek_ms: i64) {
+        self.restored.clear();
+        self.translations.clear();
+        for cached in &self.cached_segments {
+            let mut segment = cached.clone();
+            segment.generation = generation;
+            if segment.translated_text.is_none() && segment.end_ms > seek_ms {
+                self.translations.push_back(segment.clone());
+            }
+            self.restored.push_back(segment);
+        }
+    }
+
+    pub(crate) fn status(&self) -> Option<String> {
+        self.status.lock().ok().and_then(|statuses| {
+            (!statuses.is_empty()).then(|| {
+                statuses
+                    .iter()
+                    .map(|(component, detail)| format!("{component}：{detail}"))
+                    .collect::<Vec<_>>()
+                    .join("；")
+            })
+        })
+    }
+
+    pub(crate) fn take_cache_bridge(&mut self) -> Option<CacheBridge> {
+        self.cache.take()
     }
 
     pub(crate) fn step(
         &mut self,
         clock: &AudioMasterClock,
         prefetch_target_ms: i64,
-    ) -> (Vec<SubtitleSegment>, Vec<SubtitleSegment>) {
+    ) -> (Vec<SubtitleSegment>, Vec<SubtitleSegment>, Vec<(i64, i64)>) {
+        self.poll_cache_ready();
         let mut original = Vec::new();
+        let mut replaced_windows = Vec::new();
+        original.extend(self.restored.drain(..));
         if let Some(segments) = current_reply(&mut self.asr, self.generation) {
-            original.extend(
-                segments
-                    .into_iter()
-                    .filter(|segment| segment.end_ms > self.seek_ms)
-                    .map(|segment| SubtitleSegment {
-                        start_ms: segment.start_ms.max(self.seek_ms),
-                        end_ms: segment.end_ms,
-                        source_text: segment.text,
-                        translated_text: None,
-                        generation: self.generation,
-                    }),
-            );
+            let completed_window = self
+                .asr_window
+                .take()
+                .filter(|(generation, _, _)| *generation == self.generation);
+            let identified: Vec<_> = segments
+                .into_iter()
+                .filter(|segment| segment.end_ms > self.seek_ms)
+                .map(|segment| SubtitleSegment {
+                    start_ms: segment.start_ms.max(self.seek_ms),
+                    end_ms: segment.end_ms,
+                    source_text: segment.text,
+                    translated_text: None,
+                    generation: self.generation,
+                })
+                .collect();
+            let mut newly_identified = Vec::new();
+            if let Some((_, start_ms, end_ms)) = completed_window {
+                self.translations
+                    .retain(|segment| !(start_ms..=end_ms).contains(&segment.start_ms));
+                let identified =
+                    replace_cached_window(&mut self.cached_segments, &identified, start_ms, end_ms);
+                newly_identified.clone_from(&identified);
+                original.extend(identified.iter().cloned());
+                replaced_windows.push((start_ms, end_ms));
+                if let Some(cache) = &self.cache {
+                    let cached_window = identified
+                        .iter()
+                        .filter(|segment| segment.end_ms > start_ms && segment.start_ms <= end_ms)
+                        .cloned()
+                        .map(|mut segment| {
+                            segment.start_ms = segment.start_ms.max(start_ms);
+                            segment.end_ms = segment.end_ms.min(end_ms.saturating_add(1));
+                            segment
+                        })
+                        .collect();
+                    if cache.save_window(start_ms, end_ms, cached_window) {
+                        self.cached_completed.push((start_ms, end_ms));
+                    } else {
+                        set_status(
+                            &self.status,
+                            "缓存",
+                            Some("字幕缓存队列已满，继续实时播放".into()),
+                        );
+                    }
+                }
+            } else {
+                merge_cached_segments(&mut self.cached_segments, &identified);
+                newly_identified.clone_from(&identified);
+                original.extend(identified.iter().cloned());
+            }
             if self.llm.is_some() {
-                self.translations.extend(original.iter().cloned());
+                self.translations.extend(
+                    newly_identified
+                        .into_iter()
+                        .filter(|segment| segment.translated_text.is_none()),
+                );
                 self.translations
                     .retain(|segment| segment.end_ms > clock.pts_ms());
                 // 优先翻译当前及最近即将出现的字幕，识别独立继续。
@@ -283,7 +741,29 @@ impl LiveInference {
         }
         let mut translated = Vec::new();
         if let Some(llm) = &mut self.llm {
-            translated = current_reply(llm, self.generation).unwrap_or_default();
+            translated = current_reply(llm, self.generation)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|translation| {
+                    self.cached_segments.iter().any(|segment| {
+                        segment.start_ms == translation.start_ms
+                            && segment.end_ms == translation.end_ms
+                            && segment.source_text == translation.source_text
+                    })
+                })
+                .collect();
+            if !translated.is_empty()
+                && let Some(cache) = &self.cache
+            {
+                if !cache.save_translations(translated.clone()) {
+                    set_status(
+                        &self.status,
+                        "缓存",
+                        Some("字幕缓存队列已满，继续实时播放".into()),
+                    );
+                }
+                merge_cached_segments(&mut self.cached_segments, &translated);
+            }
             if !llm.busy
                 && (self.parallel_workers || !self.asr.busy)
                 && let Some(segments) =
@@ -305,18 +785,57 @@ impl LiveInference {
             }
         }
         let translation_busy = self.llm.as_ref().is_some_and(|llm| llm.busy);
-        if !self.asr.busy
+        if self.cache_loaded
+            && !self.asr.busy
             && (self.parallel_workers || !translation_busy)
             && let Some(result) = self.prefetch.poll(prefetch_target_ms)
         {
             match result {
                 Ok(batch) => {
-                    self.asr.submit(self.generation, batch);
+                    let start_ms = batch.start_ms;
+                    let end_ms = batch.end_ms();
+                    let is_cached = ranges_cover(&self.cached_completed, start_ms, end_ms);
+                    if !self.cache_finished_at_load
+                        && !is_cached
+                        && self.asr.submit(self.generation, batch)
+                    {
+                        self.asr_window = Some((self.generation, start_ms, end_ms));
+                    }
                 }
-                Err(err) => eprintln!("AI 音频预读失败：{err}"),
+                Err(err) => {
+                    self.sequential_from_zero = false;
+                    eprintln!("AI 音频预读失败：{err}");
+                }
             }
         }
-        (original, translated)
+        if self.cache_loaded
+            && !self.cache_finished_at_load
+            && !self.export_queued
+            && self.sequential_from_zero
+            && self.prefetch.reached_eof()
+            && !self.asr.busy
+            && !self.asr.disabled
+            && self.translations.is_empty()
+            && !self
+                .llm
+                .as_ref()
+                .is_some_and(|worker| worker.busy || worker.disabled)
+            && !self.cache.as_ref().is_some_and(CacheBridge::has_failed)
+        {
+            let complete_translations = self.llm.is_none()
+                || self
+                    .cached_segments
+                    .iter()
+                    .all(|segment| segment.translated_text.is_some());
+            if complete_translations
+                && let Some(cache) = &self.cache
+                && cache
+                    .complete_and_publish(self.cached_segments.clone(), self.export_base.clone())
+            {
+                self.export_queued = true;
+            }
+        }
+        (original, translated, replaced_windows)
     }
 }
 
@@ -332,6 +851,77 @@ fn take_current_translation_batch(
     Some(translations.drain(..count).collect())
 }
 
+fn merge_cached_segments(target: &mut Vec<SubtitleSegment>, incoming: &[SubtitleSegment]) {
+    for segment in incoming {
+        if let Some(existing) = target.iter_mut().find(|existing| {
+            existing.start_ms == segment.start_ms
+                && existing.end_ms == segment.end_ms
+                && existing.source_text == segment.source_text
+        }) {
+            if segment.translated_text.is_some() {
+                existing
+                    .translated_text
+                    .clone_from(&segment.translated_text);
+            }
+            existing.generation = segment.generation;
+        } else {
+            target.push(segment.clone());
+        }
+    }
+}
+
+fn ranges_cover(ranges: &[(i64, i64)], start_ms: i64, end_ms: i64) -> bool {
+    if start_ms < 0 || end_ms < start_ms {
+        return false;
+    }
+    let mut ranges = ranges.to_vec();
+    ranges.sort_unstable();
+    let mut next = start_ms;
+    for (start, end) in ranges {
+        if end < next {
+            continue;
+        }
+        if start > next {
+            return false;
+        }
+        if end >= end_ms {
+            return true;
+        }
+        next = end.saturating_add(1);
+    }
+    false
+}
+
+fn replace_cached_window(
+    target: &mut Vec<SubtitleSegment>,
+    incoming: &[SubtitleSegment],
+    start_ms: i64,
+    end_ms: i64,
+) -> Vec<SubtitleSegment> {
+    let previous: Vec<_> = target
+        .iter()
+        .filter(|segment| (start_ms..=end_ms).contains(&segment.start_ms))
+        .cloned()
+        .collect();
+    let mut replacements = incoming.to_vec();
+    for segment in &mut replacements {
+        if segment.translated_text.is_none()
+            && let Some(existing) = previous.iter().find(|existing| {
+                existing.start_ms == segment.start_ms
+                    && existing.end_ms == segment.end_ms
+                    && existing.source_text == segment.source_text
+            })
+        {
+            segment
+                .translated_text
+                .clone_from(&existing.translated_text);
+        }
+    }
+    target.retain(|segment| !(start_ms..=end_ms).contains(&segment.start_ms));
+    target.extend(replacements.iter().cloned());
+    replacements
+}
+
 fn current_reply<I: Send + 'static, O: Send + 'static>(
     worker: &mut Worker<I, O>,
     generation: u64,
@@ -344,6 +934,7 @@ fn current_reply<I: Send + 'static, O: Send + 'static>(
         Ok(value) => value,
         Err(err) => {
             eprintln!("字幕推理失败：{err}");
+            worker.disabled = true;
             None
         }
     }

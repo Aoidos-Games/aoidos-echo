@@ -65,6 +65,19 @@ pub struct AsrAudioBatch {
 
 impl AsrAudioBatch {
     const SAMPLE_RATE: u32 = 16_000;
+
+    /// 返回窗口的最后一个音频毫秒，用于持久化闭区间。
+    #[must_use]
+    pub fn end_ms(&self) -> i64 {
+        let samples_per_ms = Self::SAMPLE_RATE as usize / 1000;
+        let offset = self
+            .samples
+            .len()
+            .div_ceil(samples_per_ms)
+            .saturating_sub(1);
+        self.start_ms
+            .saturating_add(i64::try_from(offset).unwrap_or(i64::MAX))
+    }
 }
 
 /// 将解码器的小 PCM 包聚合成适合语音检测的推理窗口。

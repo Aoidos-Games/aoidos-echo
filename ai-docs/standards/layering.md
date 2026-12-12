@@ -6,13 +6,13 @@
 
 | 等级 | 成员 | 允许直接依赖的 workspace 成员 | 外部能力边界 |
 | --- | --- | --- | --- |
-| L1 领域核心 | `echo-core` | 无 | 纯标准库（后续按任务 007 接入 `blake3` 与 `rusqlite` WAL）；承载播放状态机、主时钟、时间区间调度、快速指纹、术语表、字幕缓存序列化与英文锚点独立语言表（`i18n/{en,zh-Hans,zh-Hant}.toml`），禁止引入媒体、GPU、音频设备或 Slint。 |
+| L1 领域核心 | `echo-core` | 无 | 标准库与纯 Rust BLAKE3；承载播放状态机、主时钟、时间区间调度、快速指纹、术语表和语言表（`i18n/{en,zh-Hans,zh-Hant}.toml`），禁止引入媒体、数据库、GPU、音频设备或 Slint。 |
 | L1 协议契约 | `echo-ipc` | 无 | `aoidos-platform`，承载 `stdin`/`stdout` 长度前缀二进制帧协议、原始 `f32` PCM 透传与 `SidecarClient` 双 Worker 子进程托管（含 Windows `CREATE_NO_WINDOW` 与 `stderr` JSONL 排空）。 |
 | L2 媒体适配 | `echo-media` | `echo-core` | 消费 `aoidos-kit::aoidos-media` 安全抽象（零裸 FFI / 零 `cxx`），实现双解复用器预读窗口规划与 ASS 字幕光栅化调度。 |
 | L2 音频适配 | `echo-audio` | `echo-core` | 固定容量零堆分配消费 `AudioRingBuffer` 与增量倍速主时钟驱动 `AudioEngine`（后续任务 005 接入 `cpal` 音频流）。 |
 | L2 渲染适配 | `echo-render` | `echo-core` | 消费 `aoidos-media` 帧/位图类型，内置 BT.709/BT.2020 NV12、P010 与 ASS 叠加 WGSL 着色器及纯安全 Rust RGBA8 软合成回退 `FrameComposer`。 |
 | L2 模型管理 | `echo-models` | `echo-core` | `aoidos-platform`（启用 `file-publication` 原子无覆盖发布）、`sha2` 与系统 `curl`。提供显存分级推荐、多源镜像下载与摘要校验、滑动窗口批译与行数漂移回退、`.srt` 解析与无覆盖落盘。 |
-| L3 推理会话 | `echo-inference` | `echo-ipc`、`echo-models` | 桌面与 CLI 共用的双 Sidecar 配置、握手、进程会话及批译 DTO，不依赖 GUI。 |
+| L3 推理会话 | `echo-inference` | `echo-core`、`echo-ipc`、`echo-models` | 桌面与 CLI 共用的双 Sidecar 会话、批译 DTO 和 SQLite WAL 字幕缓存，数据库类型留在 crate 内部。 |
 | L4 无头批处理 | `echo-cli` | `echo-core`、`echo-inference`、`echo-ipc`、`echo-media`、`echo-models` | 共享无头批处理引擎（`sub` / `models` / `--version`），**严禁依赖 Slint、`wgpu` 或任何窗口系统库**。 |
 | L5 独立 CLI | `echo-cli-bin` | `echo-cli` | 极薄独立无头二进制 `aoidos-echo-cli`（零 GUI/Slint/窗口系统依赖），适用于服务器、Docker 与 NAS。 |
 | L6 桌面组合 | `echo-app` | `echo-core`、`echo-inference`、`echo-ipc`、`echo-media`、`echo-audio`、`echo-render`、`echo-models`、`echo-cli` | 主程序 `aoidos-echo`：`slint`（`backend-winit` + `renderer-femtovg`，无 Skia）+ `aoidos-platform`（启用 `crash-reporting` 原生崩溃日志）；终端传 `sub` / `models` 在 Slint 初始化前直通 `echo-cli`。 |

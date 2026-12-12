@@ -28,7 +28,7 @@
 | 004 | [模型管理、持久化与三端发布](task/004-models-persistence-and-release.md) | `done` | 003 | `echo-models` 专用翻译分档、`models` CLI 与 Slint 基础窗口 |
 | 005 | [原生媒体播放闭环与真实音画驱动](task/005-native-media-playback-loop.md) | `implemented` | 002 | `v0.1.0` SDK 锁定、双解复用管线、`native-media` 链接与多语言界面 |
 | 006 | [AI 离线模型体系、多源下载器与双 Sidecar 真实推理](task/006-ai-models-and-sidecar-inference.md) | `done` | 005 | 专用翻译模型体系、HTTP `Range` 下载器与双 Sidecar 真实推理 |
-| 007 | [SQLite WAL 持久化缓存、BLAKE3 指纹与稳定性加固](task/007-sqlite-wal-persistence-and-stability.md) | `planned` | 006 | `blake3` 指纹、`rusqlite` WAL 缓存、Sidecar 守护与崩溃采集 |
+| 007 | [SQLite WAL 持久化缓存、BLAKE3 指纹与稳定性加固](task/007-sqlite-wal-persistence-and-stability.md) | `done` | 006 | BLAKE3 指纹、SQLite WAL 续算、Sidecar 超时重启与 SRT 导出 |
 | 008 | [Slint 视觉设计系统与无边框窗口](task/008-slint-design-system-and-window-chrome.md) | `implemented` | 005 | `tokens.slint` 视觉体系、SVG 图标库、实底欢迎页与系统窗口交互 |
 | 009 | [Slint 影院级播控交互、时间轴预览与交互式双语字幕](task/009-slint-playback-controls-and-interactive-subtitles.md) | `planned` | 008 | 自动隐藏播控栏、字幕区间时间轴、快捷键 OSD 与交互式双语字幕 |
 | 010 | [Slint 抽屉面板（模型中心、术语表、播放列表）与三端发版打包](task/010-slint-drawers-model-center-and-packaging.md) | `planned` | 006、007、009 | 滑出式抽屉（播放列表/模型中心/术语表）与三端打包发布 |

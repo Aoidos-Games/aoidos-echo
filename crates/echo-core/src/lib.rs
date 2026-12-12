@@ -153,6 +153,31 @@ impl SubtitleIndex {
         true
     }
 
+    /// 删除起点落在闭区间内的字幕片段，并返回被移除的记录。
+    pub fn remove_start_range(&mut self, start_ms: i64, end_ms: i64) -> Vec<SubtitleSegment> {
+        if end_ms < start_ms {
+            return Vec::new();
+        }
+        let keys: Vec<_> = self
+            .by_start
+            .range(start_ms..=end_ms)
+            .map(|(start, _)| *start)
+            .collect();
+        let removed: Vec<_> = keys
+            .into_iter()
+            .filter_map(|start| self.by_start.remove(&start))
+            .flatten()
+            .collect();
+        self.max_duration_ms = self
+            .by_start
+            .values()
+            .flatten()
+            .map(|segment| segment.end_ms.abs_diff(segment.start_ms))
+            .max()
+            .unwrap_or(0);
+        removed
+    }
+
     /// 将翻译回填到对应的当前代际字幕，保持原有时间轴与顺序。
     pub fn apply_translation(&mut self, translated: SubtitleSegment) -> bool {
         if translated.generation < self.min_generation || translated.translated_text.is_none() {
@@ -352,6 +377,31 @@ mod tests {
         );
         assert_eq!(index.active_at(1_100).len(), 2);
         assert!(index.active_at(1_300).is_empty());
+    }
+
+    #[test]
+    fn removing_subtitle_start_range_recomputes_active_duration() {
+        let mut index = SubtitleIndex::new();
+        for (start_ms, end_ms, text) in [
+            (0, 100, "keep"),
+            (100, 10_000, "replace"),
+            (300, 400, "keep2"),
+        ] {
+            assert!(index.insert(SubtitleSegment {
+                start_ms,
+                end_ms,
+                source_text: text.into(),
+                translated_text: None,
+                generation: 1,
+            }));
+        }
+
+        let removed = index.remove_start_range(100, 200);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].source_text, "replace");
+        assert!(index.active_at(5_000).is_empty());
+        assert_eq!(index.active_at(50).len(), 1);
+        assert_eq!(index.active_at(350).len(), 1);
     }
 
     #[test]

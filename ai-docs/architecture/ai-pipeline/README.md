@@ -11,7 +11,7 @@
 - **Seek 抢占与异常恢复**：
   - 桌面端用后台线程独立解码和重采样 AI 音轨，最多保留一个待消费的 PCM 批次。播放线程按主时钟请求预读并轮询结果。无头批处理顺序解码同一套 16 kHz PCM 窗口。
   - 打开视频或 Seek 会建立新的代际，清空旧预读窗口。推理线程尽可能发送 `CancelJob` 帧，终止仍在等待同步结果的 Worker。PCM 批次、原文识别与翻译回填均检查代际。
-  - 两条推理通路分别在后台运行，Worker 崩溃后重启并重试同代窗口一次。模型初始化失败支持 CPU 回退。持久化和长期守护见[任务 007](../../task/007-sqlite-wal-persistence-and-stability.md)。
+  - 同一请求期限覆盖管道写入和应答。会话握手后发送有期限的 Ping/Pong，空闲后恢复请求前再次检查。Worker 异常退出或超时时销毁旧会话，按指数退避重启并重试当前窗口，最多重启三次。Seek 可以中断等待和旧代任务。达到上限后，桌面继续播放并显示 AI 受限，CLI 保留已完成进度并报告错误。模型初始化失败支持 CPU 回退。
 - `echo-inference` 保存桌面与 CLI 共用的模型和 Worker 路径解析、握手、推理响应映射及翻译兜底策略。
 
 ## 运行离线推理
@@ -32,15 +32,13 @@ cargo run -p echo-app --features native-media -- movie.mkv
 
 ## 混合字幕调度器、SQLite 缓存与 `.srt` 自动落盘
 
-桌面端按播放时间预读并按代际回填实时字幕。无头 CLI 按源顺序处理完整音轨或外挂字幕。两条路径共用 PCM 窗口、Sidecar 会话和批译规则。跨会话时间区间的去重和恢复见[任务 007](../../task/007-sqlite-wal-persistence-and-stability.md)。
+桌面端按播放时间预读并按代际回填实时字幕。无头 CLI 按源顺序处理完整音轨或外挂字幕。两条路径共用 PCM 窗口、Sidecar 会话、批译规则和字幕缓存。
 
 ### 快速文件指纹与 SQLite（WAL）持久化
 
-- **快速文件指纹**：`BLAKE3(file_size + head_64KB + mid_64KB + tail_64KB)`，毫秒级完成，避免对几十 GB 4K 视频做全盘哈希。
-- **本地 SQLite 缓存库（WAL 模式）**：
-  - `media_fingerprints`：文件指纹、音轨索引、总时长、最近访问时间。
-  - `subtitle_jobs`：按 `(指纹, 音轨, ASR模型, 翻译模型, 目标语言)` 记录**已完成的有序闭区间集合**（如 `[[0, 920000], [2400000, 3100000]]`，单位 ms），支持任意断点续算与防重复推理。
-  - `subtitle_segments`：`start_ms`、`end_ms`、`source_text`、`translated_text`、`status`（仅原文 / 已译 / 已润色），配合内存 `BTreeMap` 支持按当前 PTS 亚毫秒级检索。
+- 媒体使用 `BLAKE3(file_size + head_64KiB + tail_64KiB)` 快速指纹。外部 SRT 使用完整内容摘要；推理配置还纳入模型及 VAD 指纹、语言与术语表。
+- `echo-inference` 在系统缓存目录维护 WAL 数据库。 `media_fingerprints` 保存媒体指纹，`subtitle_jobs` 保存音轨、配置身份及全片识别完成标记，`completed_windows` 保存完成的毫秒闭区间，`subtitle_segments` 按时间索引保存原文和译文。一次识别的字幕和完成区间在同一事务提交。静音窗口也可标记已识别。
+- 二次打开使用当前代际回填字幕索引。CLI 跳过已完成窗口和已译行，全片识别完成时可跳过音轨解码。桌面在后台读取和写入缓存。
 
 ### 两种工作流模式
 

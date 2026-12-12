@@ -15,6 +15,7 @@ struct ControlState {
     seek_ms: i64,
     target_ms: i64,
     reply: Option<Result<AsrAudioBatch, MediaError>>,
+    eof: bool,
     stopped: bool,
 }
 
@@ -48,6 +49,7 @@ impl BackgroundAsrPrefetch {
             state.seek_ms = seek_ms.max(0);
             state.target_ms = state.seek_ms;
             state.reply = None;
+            state.eof = false;
         }
         self.control.changed.notify_one();
     }
@@ -60,6 +62,15 @@ impl BackgroundAsrPrefetch {
         drop(state);
         self.control.changed.notify_one();
         reply
+    }
+
+    /// 当前代际已读到音轨尾部，且最后一个窗口已被消费。
+    #[must_use]
+    pub fn reached_eof(&self) -> bool {
+        self.control
+            .state
+            .lock()
+            .is_ok_and(|state| state.eof && state.reply.is_none())
     }
 }
 
@@ -84,6 +95,7 @@ fn spawn(
             seek_ms: 0,
             target_ms: 0,
             reply: None,
+            eof: false,
             stopped: false,
         }),
         changed: Condvar::new(),
@@ -161,6 +173,11 @@ fn run_worker(
                     continue;
                 }
                 None => {
+                    if let Ok(mut state) = control.state.lock()
+                        && state.generation == generation
+                    {
+                        state.eof = true;
+                    }
                     wait_for_change(&control, generation);
                     continue;
                 }

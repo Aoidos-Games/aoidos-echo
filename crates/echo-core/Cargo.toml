@@ -8,6 +8,7 @@ publish = false
 description = "aoidos-echo 领域核心：播放状态机、音频主时钟、字幕时间区间索引与 .srt 无覆盖落盘"
 
 [dependencies]
+blake3.workspace = true
 
 [lints]
 workspace = true

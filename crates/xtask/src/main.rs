@@ -56,7 +56,7 @@ const LAYERING_POLICY: LayeringPolicy = LayeringPolicy {
         LayerSpec {
             package: "echo-inference",
             rank: 3,
-            allowed: &["echo-ipc", "echo-models"],
+            allowed: &["echo-core", "echo-ipc", "echo-models"],
             zero_required_dependencies: false,
         },
         LayerSpec {

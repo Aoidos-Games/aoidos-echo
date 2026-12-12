@@ -12,12 +12,13 @@ pub use echo_inference::{
 };
 
 use echo_core::{SubtitleIndex, SubtitleSegment, resolve_non_overwriting_srt_path};
-use echo_ipc::WorkerKind;
+use echo_inference::cache::{CacheKey, CacheSnapshot, SubtitleCache};
+use echo_ipc::{RetryPolicy, RetryWait, WorkerKind};
 use echo_media::AsrAudioReader;
 use echo_models::{
     BatchTranslateConfig, ModelMirror, builtin_asr_presets, builtin_translation_presets,
     default_models_dir, download_model, find_model, parse_srt, publish_srt_without_replace,
-    recommend_models, translate_segments_sliding_window,
+    recommend_models, resume_segment_translations,
 };
 
 /// 解析后的无头 CLI 指令。
@@ -347,51 +348,121 @@ fn execute_sub(spec: SubJobSpec) -> Result<String, String> {
         None => Default::default(),
     };
 
-    let mut segments = if let Some(srt_path) = spec.input_srt.as_deref() {
+    let translate = spec.bilingual || spec.input_srt.is_some();
+    let target = translate.then_some(spec.target_language.as_str());
+    let (mut cache, mut snapshot) = match (|| {
+        let key = CacheKey::for_job(
+            &spec.input_video,
+            factory.config(),
+            target,
+            &glossary,
+            spec.input_srt.as_deref(),
+        )?;
+        let database = SubtitleCache::open_default()?;
+        let snapshot = database.load(&key, 1)?;
+        Ok::<_, CliError>(((database, key), snapshot))
+    })() {
+        Ok((job, snapshot)) => (Some(job), snapshot),
+        Err(error) => {
+            eprintln!("{error}");
+            (None, CacheSnapshot::default())
+        }
+    };
+
+    let mut segments = if snapshot.finished {
+        snapshot.segments
+    } else if let Some(srt_path) = spec.input_srt.as_deref() {
         let input = std::fs::read_to_string(srt_path)
             .map_err(|err| format!("读取外挂 SRT 失败（{}）：{err}", srt_path.display()))?;
-        parse_srt(&input).map_err(|err| format!("解析外挂 SRT 失败：{err}"))?
+        let segments = parse_srt(&input).map_err(|err| format!("解析外挂 SRT 失败：{err}"))?;
+        let end = segments
+            .iter()
+            .map(|segment| segment.end_ms)
+            .max()
+            .unwrap_or(0);
+        checkpoint(&mut cache, |database, key| {
+            database.save_window(key, 0, end, &segments)?;
+            database.mark_complete(key)
+        });
+        segments
     } else {
         let mut reader = AsrAudioReader::open(&spec.input_video)
             .map_err(|err| format!("打开媒体音轨失败：{err}"))?;
-        let mut asr = factory.spawn_asr().map_err(|err| err.to_string())?;
-        let mut result = Vec::new();
+        let mut asr = None;
+        let mut combined = std::mem::take(&mut snapshot.segments);
         while let Some(batch) = reader
             .next_batch()
             .map_err(|err| format!("解码音频失败：{err}"))?
         {
-            for item in asr
-                .transcribe_at(batch.start_ms, &batch.samples)
-                .map_err(|err| err.to_string())?
-            {
-                if !item.text.trim().is_empty() {
-                    result.push(SubtitleSegment {
-                        start_ms: item.start_ms,
-                        end_ms: item.end_ms,
+            let start = batch.start_ms;
+            let end = batch.end_ms();
+            if snapshot.covers(start, end) {
+                continue;
+            }
+            let recognized = supervise(
+                &mut asr,
+                || factory.spawn_asr(),
+                |session| session.transcribe_at(start, &batch.samples),
+            )?;
+            let mut window: Vec<_> = recognized
+                .into_iter()
+                .filter_map(|item| {
+                    let start_ms = item.start_ms.max(start);
+                    let end_ms = item.end_ms.min(end.saturating_add(1));
+                    (start_ms < end_ms && !item.text.trim().is_empty()).then_some(SubtitleSegment {
+                        start_ms,
+                        end_ms,
                         source_text: item.text,
                         translated_text: None,
                         generation: 1,
-                    });
-                }
-            }
+                    })
+                })
+                .collect();
+            replace_window(&mut combined, start, end, &mut window);
+            checkpoint(&mut cache, |database, key| {
+                database.save_window(key, start, end, &window)
+            });
+            combined.extend(window);
         }
-        result
+        checkpoint(&mut cache, SubtitleCache::mark_complete);
+        checkpoint(&mut cache, |database, key| {
+            // 另一个进程可能先完成任务，使用数据库中的最终字幕版本。
+            combined = database.load(key, 1)?.segments;
+            Ok(())
+        });
+        combined
     };
 
-    if spec.bilingual || spec.input_srt.is_some() {
-        let mut llm = factory.spawn_llm().map_err(|err| err.to_string())?;
-        let report = translate_segments_sliding_window(
+    segments.sort_by(|a, b| {
+        (a.start_ms, a.end_ms, &a.source_text).cmp(&(b.start_ms, b.end_ms, &b.source_text))
+    });
+    // 缓存行先于本轮识别的相同片段，保留其既有译文。
+    segments.dedup_by(|a, b| {
+        a.start_ms == b.start_ms && a.end_ms == b.end_ms && a.source_text == b.source_text
+    });
+    if translate {
+        let mut llm = None;
+        let report = resume_segment_translations(
             &segments,
             &BatchTranslateConfig::default(),
             |lines, context, _glossary| {
-                llm.translate_lines(TranslationRequest {
+                let request = TranslationRequest {
                     source_language: effective_source_language.clone(),
                     target_language: spec.target_language.clone(),
                     lines: lines.iter().map(|line| (*line).to_owned()).collect(),
                     context: context.iter().map(|line| (*line).to_owned()).collect(),
                     glossary: glossary.clone(),
-                })
-                .map_err(|err| err.to_string())
+                };
+                supervise(
+                    &mut llm,
+                    || factory.spawn_llm(),
+                    |session| session.translate_lines(request.clone()),
+                )
+            },
+            |batch| {
+                checkpoint(&mut cache, |database, key| {
+                    database.save_translations(key, batch)
+                });
             },
         )
         .map_err(|err| format!("字幕批译失败：{err}"))?;
@@ -403,9 +474,77 @@ fn execute_sub(spec: SubJobSpec) -> Result<String, String> {
         let _ = index.insert(segment);
     }
     let subtitle = index.export_srt(spec.bilingual);
-    let output_path = publish_srt_without_replace(&spec.input_video, &subtitle)
-        .map_err(|err| format!("发布 SRT 失败：{err}"))?;
-    Ok(format!("字幕已生成：{}", output_path.display()))
+    match publish_srt_without_replace(&spec.input_video, &subtitle) {
+        Ok(path) => Ok(format!("字幕已生成：{}", path.display())),
+        Err(err)
+            if cache.is_some()
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ReadOnlyFilesystem | std::io::ErrorKind::PermissionDenied
+                ) =>
+        {
+            Ok("字幕已保存在本地缓存".into())
+        }
+        Err(err) => Err(format!("发布 SRT 失败：{err}")),
+    }
+}
+
+fn replace_window(
+    existing: &mut Vec<SubtitleSegment>,
+    start_ms: i64,
+    end_ms: i64,
+    recognized: &mut [SubtitleSegment],
+) {
+    existing.retain(|old| {
+        if !(start_ms..=end_ms).contains(&old.start_ms) {
+            return true;
+        }
+        if let Some(updated) = recognized.iter_mut().find(|segment| {
+            segment.start_ms == old.start_ms
+                && segment.end_ms == old.end_ms
+                && segment.source_text == old.source_text
+        }) {
+            updated.translated_text.clone_from(&old.translated_text);
+        }
+        false
+    });
+}
+
+fn checkpoint(
+    cache: &mut Option<(SubtitleCache, CacheKey)>,
+    write: impl FnOnce(&mut SubtitleCache, &CacheKey) -> Result<(), CliError>,
+) {
+    if let Some((database, key)) = cache
+        && let Err(error) = write(database, key)
+    {
+        eprintln!("{error}");
+        *cache = None;
+    }
+}
+
+fn supervise<S, T>(
+    session: &mut Option<S>,
+    mut spawn: impl FnMut() -> Result<S, CliError>,
+    mut run: impl FnMut(&mut S) -> Result<T, CliError>,
+) -> Result<T, String> {
+    let policy = RetryPolicy::default();
+    let mut retry = 1;
+    loop {
+        let result = match session {
+            Some(worker) => run(worker),
+            None => spawn().and_then(|worker| run(session.insert(worker))),
+        };
+        match result {
+            Ok(output) => return Ok(output),
+            Err(error) => {
+                *session = None;
+                if policy.wait_before_retry(retry, || false) != RetryWait::Ready {
+                    return Err(error.to_string());
+                }
+                retry += 1;
+            }
+        }
+    }
 }
 
 #[must_use]

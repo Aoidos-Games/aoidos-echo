@@ -3,6 +3,7 @@
 window_title = "Aoidos Echo"
 no_media_title = "尚未載入媒體"
 status_badge = "離線 AI · 就緒"
+status_ai_degraded = "離線 AI · 受限"
 state_playing = "播放中"
 state_paused = "就緒 · 點擊播放"
 btn_play = "播放"
