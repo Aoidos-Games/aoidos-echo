@@ -1,0 +1,62 @@
+// 具有键盘焦点与屏幕阅读器动作的文字按钮。
+
+import { EchoTheme } from "../tokens.slint";
+
+export component EchoTextButton inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in property <length> label-size: EchoTheme.font-caption;
+    in property <bool> enabled: true;
+    in property <bool> selected: false;
+    in property <bool> primary: false;
+    callback clicked();
+
+    width: EchoTheme.welcome-action-width;
+    height: EchoTheme.control-size;
+    border-radius: EchoTheme.radius-sm;
+    background: root.primary
+        ? (button-pointer.has-hover ? EchoTheme.accent-ready : EchoTheme.accent-primary)
+        : root.selected
+            ? #17302e
+            : (button-pointer.has-hover ? EchoTheme.surface-card-raised : EchoTheme.surface-card);
+    border-width: EchoTheme.border-width;
+    border-color: focus-scope.has-focus ? EchoTheme.accent-primary : EchoTheme.border-soft;
+    accessible-role: button;
+    accessible-enabled: root.enabled;
+    accessible-label: root.hint == "" ? root.label : root.hint;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: focus-scope;
+
+    Text {
+        x: EchoTheme.space-xs;
+        width: parent.width - 2 * EchoTheme.space-xs;
+        height: 100%;
+        text: root.label;
+        color: root.primary ? EchoTheme.accent-dark : (root.selected ? EchoTheme.accent-ready : EchoTheme.text-body);
+        font-size: root.label-size;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    button-pointer := TouchArea {
+        enabled: root.enabled;
+        clicked => { if root.enabled { root.clicked(); } }
+    }
+
+    focus-scope := FocusScope {
+        x: 0px;
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if !event.repeat && (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Tooltip { text: @markdown("\{root.hint}"); }
+}

@@ -1,0 +1,52 @@
+// 键盘与辅助技术可操作的紧凑开关。
+
+import { EchoTheme } from "../tokens.slint";
+
+export component EchoToggleSwitch inherits Rectangle {
+    in property <bool> checked: false;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback toggled();
+
+    width: EchoTheme.control-size + EchoTheme.space-xs;
+    height: EchoTheme.compact-control-size;
+    border-radius: EchoTheme.compact-control-size / 2;
+    background: root.checked ? EchoTheme.accent-dark : EchoTheme.surface-pill;
+    border-width: EchoTheme.border-width;
+    border-color: focus-scope.has-focus ? EchoTheme.accent-primary : EchoTheme.border-soft;
+    accessible-role: switch;
+    accessible-enabled: root.enabled;
+    accessible-label: root.label;
+    accessible-checked: root.checked;
+    accessible-action-default => { if root.enabled { root.toggled(); } }
+    forward-focus: focus-scope;
+
+    Rectangle {
+        x: root.checked ? parent.width - self.width - EchoTheme.space-xxs : EchoTheme.space-xxs;
+        y: (parent.height - self.height) / 2;
+        width: EchoTheme.compact-control-size - 2 * EchoTheme.space-xxs;
+        height: EchoTheme.compact-control-size - 2 * EchoTheme.space-xxs;
+        border-radius: self.width / 2;
+        background: root.checked ? EchoTheme.accent-primary : EchoTheme.text-secondary;
+        animate x { duration: EchoTheme.motion-fast; }
+        animate background { duration: EchoTheme.motion-fast; }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        clicked => { if root.enabled { root.toggled(); } }
+    }
+
+    focus-scope := FocusScope {
+        x: 0px;
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if !event.repeat && (event.text == Key.Space || event.text == Key.Return) {
+                root.toggled();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}

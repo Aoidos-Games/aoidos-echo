@@ -1,0 +1,16 @@
+// macOS 使用 Slint 的原生应用菜单来放置设置命令。
+export component EchoPlatformWindow inherits Window {
+    in property <string> settings-menu-title;
+    callback activate-settings-menu();
+
+    MenuBar {
+        Menu {
+            title: "Aoidos Echo";
+            MenuItem {
+                role: preferences;
+                title: root.settings-menu-title;
+                activated => { root.activate-settings-menu(); }
+            }
+        }
+    }
+}

@@ -5,14 +5,14 @@
 
 ## 目标与范围
 
-Slint 前端视觉打磨第三阶段与最终发版收口：完成右侧滑出式毛玻璃抽屉（播放列表、音轨/字幕轨、可视化 AI 模型中心与术语表编辑器），以及 Windows MSI、macOS DMG、Linux AppImage 与独立 `aoidos-echo-cli` 的三端自动化打包发布流。
+Slint 前端视觉打磨第三阶段与最终发版收口：完成右侧滑出式毛玻璃抽屉（播放列表、音轨/字幕轨、术语表编辑器）并扩展设置中的模型管理，以及 Windows MSI、macOS DMG、Linux AppImage 与独立 `aoidos-echo-cli` 的三端自动化打包发布流。
 
 ## 设计与实施
 
 - **右侧滑出式毛玻璃抽屉**：
   - **播放列表与轨道面板**：拖拽排序、连播切换、音频识别轨与字幕轨切换、硬件解码/AI 后端实时状态徽章（Vulkan / Metal / CUDA / CPU）。
-  - **可视化模型中心**：自动展示本机显存/统一内存与推荐档位卡片，支持镜像源一键切换（HF / HF 镜像 / ModelScope / 自定义 URL）、下载速度/进度条、暂停与断点续传、可选 CUDA 插件一键安装与磁盘空间清理。
   - **术语表（Glossary）编辑器**：系列剧专有名词表可视化增删改查与 JSON 导入导出。
+- **设置中的模型管理**：在 [008 的下载与模型选择](008-slint-design-system-and-window-chrome.md)基础上，自动展示本机显存/统一内存与推荐档位卡片，支持镜像源一键切换（HF / HF 镜像 / ModelScope / 自定义 URL）、下载速度/进度条、暂停与断点续传、可选 CUDA 插件一键安装与磁盘空间清理。
 - **三端发布打包（`cargo xtask package` + GitHub Release）**：
   - 构建 Windows MSI、macOS DMG（arm64）、Linux AppImage，以及独立零 GUI 的 `aoidos-echo-cli` 便携包。
   - 随安装包严格附带 GPLv3 `LICENSE` 与完整 `THIRD_PARTY_LICENSES/`，控制本体安装包体积在 50–150 MB 区间（模型与可选 CUDA 插件按需下载）。

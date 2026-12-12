@@ -1,0 +1,455 @@
+//! 桌面设置的独立持久化与模型下载管理。
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+use echo_core::Locale;
+use echo_models::{
+    ModelMirror, ModelSpec, builtin_asr_presets, builtin_translation_presets, default_models_dir,
+    download_model, find_model,
+};
+
+const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
+
+/// 用户界面设置与所选内置模型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AppSettings {
+    pub locale: Locale,
+    pub auto_hide: bool,
+    pub asr_model: Option<String>,
+    pub llm_model: Option<String>,
+}
+
+/// 会话使用的设置与最近一次成功写入的设置。
+pub(crate) struct SettingsState {
+    pub current: AppSettings,
+    saved: AppSettings,
+}
+
+impl SettingsState {
+    pub fn load() -> Self {
+        let saved = AppSettings::load();
+        Self {
+            current: saved.clone(),
+            saved,
+        }
+    }
+
+    /// 保存失败时保留当前会话的修改，后续保存时一起重试。
+    pub fn update(&mut self, next: AppSettings) -> Result<(), String> {
+        self.current = next;
+        self.saved = self.current.save(&self.saved)?;
+        self.current.clone_from(&self.saved);
+        Ok(())
+    }
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            locale: Locale::En,
+            auto_hide: true,
+            asr_model: None,
+            llm_model: None,
+        }
+    }
+}
+
+impl AppSettings {
+    /// 配置不存在、损坏或版本未知时使用默认设置。
+    fn load() -> Self {
+        settings_path()
+            .as_deref()
+            .map_or_else(Self::default, Self::load_from)
+    }
+
+    /// 合并当前操作改动的字段，保留其他实例先前保存的设置。
+    fn save(&self, previous: &Self) -> Result<Self, String> {
+        let path = settings_path().ok_or_else(|| "无法确定设置目录".to_owned())?;
+        self.save_changes_to(previous, &path)
+    }
+
+    fn save_changes_to(&self, previous: &Self, path: &Path) -> Result<Self, String> {
+        let directory = settings_directory(path)?;
+        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .map_err(|error| error.to_string())?;
+        lock.try_lock().map_err(|error| error.to_string())?;
+
+        let mut merged = Self::load_from(path);
+        if self.locale != previous.locale {
+            merged.locale = self.locale;
+        }
+        if self.auto_hide != previous.auto_hide {
+            merged.auto_hide = self.auto_hide;
+        }
+        if self.asr_model != previous.asr_model {
+            merged.asr_model.clone_from(&self.asr_model);
+        }
+        if self.llm_model != previous.llm_model {
+            merged.llm_model.clone_from(&self.llm_model);
+        }
+        merged.save_to(path)?;
+        Ok(merged)
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let Some(value) = File::open(path).ok().and_then(|file| {
+            let mut bytes = Vec::new();
+            file.take(MAX_SETTINGS_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            if bytes.len() as u64 > MAX_SETTINGS_BYTES {
+                return None;
+            }
+            serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+        }) else {
+            return Self::default();
+        };
+        let Some(object) = value.as_object() else {
+            return Self::default();
+        };
+        if object
+            .get("version")
+            .is_some_and(|version| version.as_u64() != Some(1))
+        {
+            return Self::default();
+        }
+        let locale = object
+            .get("locale")
+            .and_then(|value| value.as_str())
+            .map(Locale::from_tag)
+            .unwrap_or_default();
+        let auto_hide = object
+            .get("auto_hide")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(true);
+        let model = |name: &str, asr: bool| {
+            object
+                .get(name)
+                .and_then(|value| value.as_str())
+                .filter(|id| model_by_role(id, asr).is_some())
+                .map(str::to_owned)
+        };
+        Self {
+            locale,
+            auto_hide,
+            asr_model: model("asr_model", true),
+            llm_model: model("llm_model", false),
+        }
+    }
+
+    fn save_to(&self, path: &Path) -> Result<(), String> {
+        for (id, asr) in [
+            (self.asr_model.as_deref(), true),
+            (self.llm_model.as_deref(), false),
+        ] {
+            if id.is_some_and(|id| model_by_role(id, asr).is_none()) {
+                return Err("设置中包含无效的模型 ID".into());
+            }
+        }
+        let mut temporary = tempfile::NamedTempFile::new_in(settings_directory(path)?)
+            .map_err(|error| error.to_string())?;
+        let value = serde_json::json!({ "version": 1, "locale": self.locale.tag(), "auto_hide": self.auto_hide, "asr_model": self.asr_model, "llm_model": self.llm_model });
+        serde_json::to_writer(&mut temporary, &value).map_err(|error| error.to_string())?;
+        temporary.flush().map_err(|error| error.to_string())?;
+        temporary.persist(path).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// 环境变量覆盖优先；未安装或无效模型不覆盖现有默认解析。
+    pub fn model_paths(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        let directory = models_dir();
+        let resolve = |id: Option<&str>, asr: bool, env: &str| {
+            if std::env::var_os(env).is_some() {
+                return None;
+            }
+            let model = model_by_role(id?, asr)?;
+            let path = model.local_path(directory.as_deref()?);
+            installed(&model, &path).then_some(path)
+        };
+        (
+            resolve(self.asr_model.as_deref(), true, "AOIDOS_ASR_MODEL"),
+            resolve(self.llm_model.as_deref(), false, "AOIDOS_LLM_MODEL"),
+        )
+    }
+}
+
+fn settings_directory(path: &Path) -> Result<&Path, String> {
+    path.parent()
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .ok_or_else(|| "设置路径缺少目录".to_owned())
+}
+
+fn settings_path() -> Option<PathBuf> {
+    aoidos_platform::dirs::config_dir("aoidos-echo").map(|dir| dir.join("settings.json"))
+}
+
+fn models_dir() -> Option<PathBuf> {
+    std::env::var_os("AOIDOS_MODELS_DIR")
+        .map(PathBuf::from)
+        .or_else(default_models_dir)
+}
+
+fn model_by_role(id: &str, asr: bool) -> Option<ModelSpec> {
+    find_model(id).filter(|model| model.id.starts_with("whisper-") == asr)
+}
+
+fn installed(model: &ModelSpec, path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| {
+        metadata.is_file() && metadata.len() == model.size_bytes && model.has_download_metadata()
+    })
+}
+
+/// 设置页所需的模型状态快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModelEntry {
+    pub id: String,
+    pub title: String,
+    pub details: String,
+    pub size_bytes: u64,
+    pub installed: bool,
+    pub selected: bool,
+    pub downloading: bool,
+    pub available: bool,
+    pub asr: bool,
+}
+
+/// 每次只启动一个可续传且完成后校验的后台下载。
+pub(crate) struct ModelManager {
+    directory: Option<PathBuf>,
+    active: Option<(String, Receiver<Result<String, String>>)>,
+}
+
+impl ModelManager {
+    pub fn new() -> Self {
+        Self {
+            directory: models_dir(),
+            active: None,
+        }
+    }
+
+    pub fn rows(&self, settings: &AppSettings) -> Vec<ModelEntry> {
+        builtin_asr_presets()
+            .into_iter()
+            .map(|spec| (spec, true))
+            .chain(
+                builtin_translation_presets()
+                    .into_iter()
+                    .map(|spec| (spec, false)),
+            )
+            .map(|(spec, asr)| {
+                let selected = if asr {
+                    settings.asr_model.as_deref()
+                } else {
+                    settings.llm_model.as_deref()
+                } == Some(spec.id.as_str());
+                let present = self
+                    .directory
+                    .as_deref()
+                    .is_some_and(|directory| installed(&spec, &spec.local_path(directory)));
+                ModelEntry {
+                    title: spec.id.clone(),
+                    details: spec.license_note.clone(),
+                    size_bytes: spec.size_bytes,
+                    installed: present,
+                    selected,
+                    downloading: self.active.as_ref().is_some_and(|(id, _)| id == &spec.id),
+                    available: spec.has_download_metadata(),
+                    asr,
+                    id: spec.id,
+                }
+            })
+            .collect()
+    }
+
+    pub fn start_download(&mut self, id: &str) -> Result<(), String> {
+        if self.active.is_some() {
+            return Err("已有模型正在下载".into());
+        }
+        let spec = find_model(id).ok_or_else(|| "未知模型".to_owned())?;
+        if !spec.has_download_metadata() {
+            return Err("模型缺少可验证的下载信息".into());
+        }
+        let directory = self
+            .directory
+            .clone()
+            .ok_or_else(|| "无法确定模型目录".to_owned())?;
+        let id = spec.id.clone();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("echo-model-download".into())
+            .spawn(move || {
+                let local_path = spec.local_path(&directory);
+                let result = download_model(&spec, &ModelMirror::HuggingFace, &directory)
+                    .map(|_| spec.id)
+                    .map_err(|error| format!("{}: {error}", local_path.display()));
+                let _ = sender.send(result);
+            })
+            .map_err(|error| format!("无法启动模型下载：{error}"))?;
+        self.active = Some((id, receiver));
+        Ok(())
+    }
+
+    pub fn poll(&mut self) -> Option<Result<String, String>> {
+        let result = match self.active.as_ref()?.1.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("模型下载线程异常退出".into()),
+        };
+        self.active = None;
+        Some(result)
+    }
+
+    pub fn select(&self, settings: &mut AppSettings, id: &str) -> Result<(), String> {
+        let spec = find_model(id).ok_or_else(|| "未知模型".to_owned())?;
+        let directory = self
+            .directory
+            .as_deref()
+            .ok_or_else(|| "无法确定模型目录".to_owned())?;
+        if !installed(&spec, &spec.local_path(directory)) {
+            return Err("模型尚未安装或文件长度不匹配".into());
+        }
+        if spec.id.starts_with("whisper-") {
+            settings.asr_model = Some(spec.id);
+        } else {
+            settings.llm_model = Some(spec.id);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_and_old_or_damaged_data_use_defaults() -> Result<(), String> {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let path = directory.path().join("settings.json");
+        let settings = AppSettings {
+            locale: Locale::ZhHant,
+            auto_hide: false,
+            asr_model: Some("whisper-small-q5_1".into()),
+            llm_model: Some("hy-mt2-1.8b-q4_k_m".into()),
+        };
+        settings.save_to(&path)?;
+        assert_eq!(AppSettings::load_from(&path), settings);
+        let changed = AppSettings {
+            locale: Locale::ZhHans,
+            ..settings
+        };
+        changed.save_to(&path)?;
+        assert_eq!(AppSettings::load_from(&path), changed);
+        std::fs::write(&path, "{broken").map_err(|error| error.to_string())?;
+        assert_eq!(AppSettings::load_from(&path), AppSettings::default());
+        std::fs::write(&path, r#"{"version":2,"auto_hide":false}"#)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(AppSettings::load_from(&path), AppSettings::default());
+        std::fs::write(
+            &path,
+            r#"{"locale":"zh-Hans","asr_model":"hy-mt2-1.8b-q4_k_m"}"#,
+        )
+        .map_err(|error| error.to_string())?;
+        let old = AppSettings::load_from(&path);
+        assert_eq!(old.locale, Locale::ZhHans);
+        assert!(old.auto_hide);
+        assert_eq!(old.asr_model, None);
+        std::fs::write(&path, vec![b' '; MAX_SETTINGS_BYTES as usize + 1])
+            .map_err(|error| error.to_string())?;
+        assert_eq!(AppSettings::load_from(&path), AppSettings::default());
+        Ok(())
+    }
+
+    #[test]
+    fn changes_from_stale_instances_merge_without_losing_fields() -> Result<(), String> {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let path = directory.path().join("settings.json");
+        let previous = AppSettings::default();
+        let locale = AppSettings {
+            locale: Locale::ZhHant,
+            ..previous.clone()
+        };
+        locale.save_changes_to(&previous, &path)?;
+        let playback = AppSettings {
+            auto_hide: false,
+            ..previous.clone()
+        };
+        let saved = playback.save_changes_to(&previous, &path)?;
+        assert_eq!(saved.locale, Locale::ZhHant, "保留其他实例保存的语言");
+        assert!(!saved.auto_hide, "保存当前实例的播控偏好");
+        assert_eq!(AppSettings::load_from(&path), saved);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_download_releases_slot_and_preserves_existing_file() -> Result<(), String> {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let mut manager = ModelManager {
+            directory: Some(directory.path().to_path_buf()),
+            active: None,
+        };
+        let spec = find_model("whisper-small-q5_1").ok_or_else(|| "缺少模型清单".to_owned())?;
+        let path = spec.local_path(directory.path());
+        std::fs::write(&path, b"wrong size").map_err(|error| error.to_string())?;
+        for _ in 0..2 {
+            manager.start_download(&spec.id)?;
+            let Err(busy) = manager.start_download(&spec.id) else {
+                return Err("下载结果处理前应拒绝第二个任务".into());
+            };
+            assert_eq!(busy, "已有模型正在下载");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let result = loop {
+                if let Some(result) = manager.poll() {
+                    break result;
+                }
+                assert!(std::time::Instant::now() < deadline, "模型下载线程未返回");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            let Err(error) = result else {
+                return Err("同名损坏文件应拒绝覆盖".into());
+            };
+            assert!(error.contains("模型长度不匹配"), "{error}");
+            assert_eq!(
+                std::fs::read(&path).map_err(|error| error.to_string())?,
+                b"wrong size"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selection_requires_an_installed_model_and_respects_category() -> Result<(), String> {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let manager = ModelManager {
+            directory: Some(directory.path().to_path_buf()),
+            active: None,
+        };
+        let mut settings = AppSettings::default();
+        let spec = find_model("whisper-small-q5_1").ok_or_else(|| "缺少模型清单".to_owned())?;
+        assert!(manager.select(&mut settings, &spec.id).is_err());
+        assert_eq!(settings.asr_model, None);
+        let file =
+            File::create(spec.local_path(directory.path())).map_err(|error| error.to_string())?;
+        file.set_len(spec.size_bytes)
+            .map_err(|error| error.to_string())?;
+        manager.select(&mut settings, &spec.id)?;
+        assert_eq!(settings.asr_model.as_deref(), Some(spec.id.as_str()));
+        assert_eq!(settings.llm_model, None);
+        let row = manager
+            .rows(&settings)
+            .into_iter()
+            .find(|row| row.id == spec.id)
+            .ok_or_else(|| "缺少模型行".to_owned())?;
+        assert!(row.installed && row.selected && row.asr);
+        assert!(manager.select(&mut settings, "unknown").is_err());
+        Ok(())
+    }
+}

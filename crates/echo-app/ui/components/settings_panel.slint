@@ -1,0 +1,497 @@
+// 共享设置面板：固定侧栏、通用选项页与可滚动的离线模型页。
+
+import { EchoTheme } from "../tokens.slint";
+import { EchoIcon } from "../atoms/icon.slint";
+import { EchoRoundedClip } from "../atoms/rounded_clip.slint";
+import { EchoTextButton } from "../atoms/text_button.slint";
+import { EchoToggleSwitch } from "../atoms/toggle_switch.slint";
+import { EchoVerticalCenter } from "../atoms/vertical_center.slint";
+
+export struct SettingsModelRow {
+    id: string,
+    title: string,
+    details: string,
+    installed: bool,
+    selected: bool,
+    downloading: bool,
+    available: bool,
+}
+
+export struct SettingsLabels {
+    title: string,
+    general: string,
+    offline-ai: string,
+    auto-hide: string,
+    language: string,
+    close: string,
+    asr: string,
+    translation: string,
+    download: string,
+    downloading: string,
+    use-model: string,
+    selected: string,
+    automatic: string,
+    next-video: string,
+    unavailable: string,
+    enabled: string,
+    disabled: string,
+}
+
+component ModelChoice inherits Rectangle {
+    in property <SettingsModelRow> model;
+    in property <SettingsLabels> labels;
+    callback download(string);
+    callback select(string);
+
+    property <length> row-height: EchoTheme.control-size + EchoTheme.space-lg + EchoTheme.space-xxs;
+    height: root.row-height;
+    border-radius: EchoTheme.radius-sm;
+    background: root.model.selected ? #162b2a : EchoTheme.surface-card;
+    border-width: EchoTheme.border-width;
+    border-color: root.model.selected ? #8de3d14c : EchoTheme.border-soft;
+    accessible-role: groupbox;
+    accessible-label: root.model.title + ", " + root.model.details;
+
+    HorizontalLayout {
+        padding-left: EchoTheme.space-md;
+        padding-right: EchoTheme.space-sm;
+        spacing: EchoTheme.space-md;
+
+        VerticalLayout {
+            vertical-stretch: 1;
+            spacing: EchoTheme.space-xxs / 2;
+            alignment: center;
+
+            Text {
+                text: root.model.title;
+                color: EchoTheme.text-body;
+                font-size: EchoTheme.font-body;
+                font-weight: 600;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.model.details;
+                color: EchoTheme.text-secondary;
+                font-size: EchoTheme.font-caption;
+                overflow: elide;
+            }
+        }
+
+        Rectangle { horizontal-stretch: 1; }
+
+        EchoVerticalCenter {
+            width: EchoTheme.settings-model-action-width;
+            if root.model.downloading : Text {
+                text: root.labels.downloading;
+                color: EchoTheme.accent-primary;
+                font-size: EchoTheme.font-caption;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+            }
+
+            // 缺失但仍是当前选择的模型仍保留下载入口，允许用户恢复它。
+            if !root.model.installed && root.model.available && !root.model.downloading : EchoTextButton {
+                width: EchoTheme.settings-model-action-width;
+                label: root.labels.download;
+                hint: root.labels.download + " " + root.model.title;
+                primary: true;
+                clicked => { root.download(root.model.id); }
+            }
+
+            if root.model.installed && root.model.selected : Text {
+                text: root.labels.selected;
+                color: EchoTheme.accent-ready;
+                font-size: EchoTheme.font-caption;
+                font-weight: 700;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+            }
+
+            if root.model.installed && !root.model.selected : EchoTextButton {
+                width: EchoTheme.settings-model-action-width;
+                label: root.labels.use-model;
+                hint: root.labels.use-model + " " + root.model.title;
+                clicked => { root.select(root.model.id); }
+            }
+
+            if !root.model.installed && !root.model.available && !root.model.downloading : Text {
+                text: root.labels.unavailable;
+                color: EchoTheme.text-secondary;
+                font-size: EchoTheme.font-caption;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
+
+export component EchoSettingsPanel inherits Rectangle {
+    in property <SettingsLabels> labels;
+    in property <[SettingsModelRow]> asr-models;
+    in property <[SettingsModelRow]> llm-models;
+    in property <bool> auto-hide: true;
+    in property <int> locale-index: 0;
+    in property <string> status-badge;
+    in property <bool> inference-degraded: false;
+    in property <string> message;
+    in property <length> window-radius: 0px;
+
+    callback dismiss();
+    callback select-locale(int);
+    callback toggle-auto-hide();
+    callback download-model(string);
+    callback select-model(string);
+    callback reset-model(bool);
+
+    property <int> page-index: 0;
+    property <int> model-kind: 0;
+    property <length> panel-width: min(EchoTheme.settings-max-width, root.width - 2 * EchoTheme.space-lg);
+    property <length> panel-height: min(EchoTheme.settings-max-height, root.height - 2 * EchoTheme.space-lg);
+    property <length> page-height: root.panel-height - 2 * EchoTheme.space-lg - EchoTheme.control-size
+        - EchoTheme.border-width - 2 * EchoTheme.space-md;
+
+    width: 100%;
+    height: 100%;
+    accessible-role: groupbox;
+    accessible-label: root.labels.title;
+    forward-focus: panel-focus;
+    init => { panel-focus.focus(); }
+
+    EchoRoundedClip {
+        width: 100%;
+        height: 100%;
+        radius: root.window-radius;
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #050912d9;
+            TouchArea { clicked => { root.dismiss(); } }
+        }
+    }
+
+    Rectangle {
+        x: (root.width - root.panel-width) / 2;
+        y: (root.height - root.panel-height) / 2;
+        width: root.panel-width;
+        height: root.panel-height;
+        border-radius: EchoTheme.radius-lg;
+        background: EchoTheme.surface-topbar;
+        border-width: EchoTheme.border-width;
+        border-color: EchoTheme.border-soft;
+        clip: true;
+
+        // 阻止面板留白处的点击穿透到遮罩并误关设置。
+        TouchArea { width: 100%; height: 100%; clicked => { } }
+
+        VerticalLayout {
+            padding: EchoTheme.space-lg;
+            spacing: EchoTheme.space-md;
+
+            HorizontalLayout {
+                height: EchoTheme.control-size;
+                spacing: EchoTheme.space-sm;
+                EchoVerticalCenter {
+                    width: EchoTheme.icon-size;
+                    EchoIcon {
+                        name: "settings";
+                        height: EchoTheme.icon-size;
+                    }
+                }
+                Text {
+                    text: root.labels.title;
+                    color: EchoTheme.text-primary;
+                    font-size: EchoTheme.font-body + EchoTheme.space-xxs;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                EchoTextButton {
+                    width: EchoTheme.control-size;
+                    height: EchoTheme.control-size;
+                    label: "×";
+                    label-size: EchoTheme.control-size / 2;
+                    hint: root.labels.close;
+                    clicked => { root.dismiss(); }
+                }
+            }
+
+            Rectangle { width: 100%; height: EchoTheme.border-width; background: EchoTheme.border-soft; }
+
+            HorizontalLayout {
+                width: 100%;
+                height: root.page-height;
+                spacing: EchoTheme.space-lg;
+
+                VerticalLayout {
+                    width: EchoTheme.settings-sidebar-width;
+                    height: 100%;
+                    spacing: EchoTheme.space-sm;
+
+                    EchoTextButton {
+                        width: 100%;
+                        label: root.labels.general;
+                        hint: root.labels.general;
+                        selected: root.page-index == 0;
+                        clicked => { root.page-index = 0; }
+                    }
+                    EchoTextButton {
+                        width: 100%;
+                        label: root.labels.offline-ai;
+                        hint: root.labels.offline-ai;
+                        selected: root.page-index == 1;
+                        clicked => { root.page-index = 1; }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+
+                Rectangle { width: EchoTheme.border-width; height: 100%; background: EchoTheme.border-soft; }
+
+                Rectangle {
+                    height: 100%;
+                    horizontal-stretch: 1;
+                    background: transparent;
+
+                    if root.page-index == 0 : VerticalLayout {
+                        width: 100%;
+                        height: 100%;
+                        spacing: EchoTheme.space-lg;
+
+                        Text {
+                            text: root.labels.general;
+                            color: EchoTheme.text-primary;
+                            font-size: EchoTheme.font-body + EchoTheme.space-sm;
+                            font-weight: 700;
+                            height: EchoTheme.control-size;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            width: 100%;
+                            height: EchoTheme.primary-control-height + EchoTheme.space-md;
+                            border-radius: EchoTheme.radius-sm;
+                            background: EchoTheme.surface-card;
+                            HorizontalLayout {
+                                padding-left: EchoTheme.space-md;
+                                padding-right: EchoTheme.space-md;
+                                Text {
+                                    text: root.labels.language;
+                                    color: EchoTheme.text-body;
+                                    font-size: EchoTheme.font-body;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                EchoVerticalCenter {
+                                    width: 3 * EchoTheme.settings-language-choice-width + 2 * EchoTheme.space-xxs;
+                                    HorizontalLayout {
+                                        height: EchoTheme.compact-control-size;
+                                        spacing: EchoTheme.space-xxs;
+                                        for index in [0, 1, 2] : EchoTextButton {
+                                            width: EchoTheme.settings-language-choice-width;
+                                            height: EchoTheme.compact-control-size;
+                                            label: index == 0 ? "English" : index == 1 ? "简体中文" : "繁體中文";
+                                            hint: index == 0 ? "English" : index == 1 ? "简体中文" : "繁體中文";
+                                            selected: root.locale-index == index;
+                                            clicked => { root.select-locale(index); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 100%;
+                            height: EchoTheme.primary-control-height + EchoTheme.space-md;
+                            border-radius: EchoTheme.radius-sm;
+                            background: EchoTheme.surface-card;
+                            HorizontalLayout {
+                                padding-left: EchoTheme.space-md;
+                                padding-right: EchoTheme.space-md;
+                                Text {
+                                    text: root.labels.auto-hide;
+                                    color: EchoTheme.text-body;
+                                    font-size: EchoTheme.font-body;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                EchoVerticalCenter {
+                                    width: EchoTheme.control-size + EchoTheme.space-xs;
+                                    EchoToggleSwitch {
+                                        checked: root.auto-hide;
+                                        label: root.labels.auto-hide + ": " + (root.auto-hide ? root.labels.enabled : root.labels.disabled);
+                                        toggled => { root.toggle-auto-hide(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.message != "" : Text {
+                            text: root.message;
+                            color: root.inference-degraded ? EchoTheme.accent-warning : EchoTheme.text-secondary;
+                            font-size: EchoTheme.font-caption;
+                            wrap: word-wrap;
+                            accessible-label: root.message;
+                            Tooltip { text: @markdown("\{root.message}"); }
+                        }
+
+                        Rectangle { vertical-stretch: 1; }
+                    }
+
+                    if root.page-index == 1 : VerticalLayout {
+                        width: 100%;
+                        height: 100%;
+                        spacing: EchoTheme.space-sm;
+
+                        Text {
+                            text: root.labels.offline-ai;
+                            color: EchoTheme.text-primary;
+                            font-size: EchoTheme.font-body + EchoTheme.space-sm;
+                            font-weight: 700;
+                            height: EchoTheme.control-size;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            width: 100%;
+                            height: EchoTheme.control-size;
+                            border-radius: EchoTheme.radius-sm;
+                            background: root.inference-degraded ? EchoTheme.surface-warning : EchoTheme.surface-card;
+                            HorizontalLayout {
+                                padding-left: EchoTheme.space-md;
+                                padding-right: EchoTheme.space-md;
+                                spacing: EchoTheme.space-sm;
+                                EchoVerticalCenter {
+                                    width: EchoTheme.space-xs;
+                                    Rectangle {
+                                        height: EchoTheme.space-xs;
+                                        border-radius: EchoTheme.space-xs / 2;
+                                        background: root.inference-degraded ? EchoTheme.accent-warning : EchoTheme.accent-ready;
+                                    }
+                                }
+                                status-line := Text {
+                                    text: root.message != "" ? root.message : root.status-badge;
+                                    color: root.inference-degraded ? EchoTheme.accent-warning : EchoTheme.text-secondary;
+                                    font-size: EchoTheme.font-caption;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    accessible-label: root.message != "" ? root.message : root.status-badge;
+                                    Tooltip { text: @markdown("\{status-line.text}"); }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.labels.next-video;
+                            color: EchoTheme.text-secondary;
+                            font-size: EchoTheme.font-caption;
+                            wrap: word-wrap;
+                            accessible-label: root.labels.next-video;
+                            Tooltip { text: @markdown("\{root.labels.next-video}"); }
+                        }
+
+                        HorizontalLayout {
+                            height: EchoTheme.compact-control-size;
+                            spacing: EchoTheme.space-xxs;
+                            EchoTextButton {
+                                width: EchoTheme.welcome-action-width;
+                                height: EchoTheme.compact-control-size;
+                                label: root.labels.asr;
+                                hint: root.labels.asr;
+                                selected: root.model-kind == 0;
+                                clicked => { root.model-kind = 0; }
+                            }
+                            EchoTextButton {
+                                width: EchoTheme.welcome-action-width;
+                                height: EchoTheme.compact-control-size;
+                                label: root.labels.translation;
+                                hint: root.labels.translation;
+                                selected: root.model-kind == 1;
+                                clicked => { root.model-kind = 1; }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            EchoTextButton {
+                                width: EchoTheme.welcome-action-width;
+                                height: EchoTheme.compact-control-size;
+                                label: root.labels.automatic;
+                                hint: root.labels.automatic;
+                                clicked => { root.reset-model(root.model-kind == 0); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            vertical-stretch: 1;
+                            spacing: EchoTheme.space-xs;
+                            Rectangle {
+                                width: parent.width - EchoTheme.space-xs;
+                                vertical-stretch: 1;
+                                background: transparent;
+                                asr-list := Flickable {
+                                    width: 100%;
+                                    height: 100%;
+                                    visible: root.model-kind == 0;
+                                    VerticalLayout {
+                                        width: parent.width;
+                                        spacing: EchoTheme.space-xs;
+                                        for model in root.asr-models : ModelChoice {
+                                            model: model;
+                                            labels: root.labels;
+                                            download(id) => { root.download-model(id); }
+                                            select(id) => { root.select-model(id); }
+                                        }
+                                    }
+                                }
+                                llm-list := Flickable {
+                                    width: 100%;
+                                    height: 100%;
+                                    visible: root.model-kind == 1;
+                                    VerticalLayout {
+                                        width: parent.width;
+                                        spacing: EchoTheme.space-xs;
+                                        for model in root.llm-models : ModelChoice {
+                                            model: model;
+                                            labels: root.labels;
+                                            download(id) => { root.download-model(id); }
+                                            select(id) => { root.select-model(id); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                width: EchoTheme.space-xxs / 2;
+                                vertical-stretch: 1;
+                                visible: root.model-kind == 0
+                                    ? asr-list.content-height > asr-list.height
+                                    : llm-list.content-height > llm-list.height;
+                                border-radius: EchoTheme.space-xxs / 4;
+                                background: EchoTheme.surface-pill;
+                                Rectangle {
+                                    x: 0px;
+                                    y: root.model-kind == 0
+                                        ? (parent.height - self.height) * (-asr-list.content-y / max(1px, asr-list.content-height - asr-list.height))
+                                        : (parent.height - self.height) * (-llm-list.content-y / max(1px, llm-list.content-height - llm-list.height));
+                                    width: parent.width;
+                                    height: max(EchoTheme.space-xxl, parent.height * parent.height / max(parent.height, root.model-kind == 0 ? asr-list.content-height : llm-list.content-height));
+                                    border-radius: EchoTheme.space-xxs / 4;
+                                    background: #91a6b67a;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    panel-focus := FocusScope {
+        x: 0px;
+        width: 0px;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.dismiss();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}

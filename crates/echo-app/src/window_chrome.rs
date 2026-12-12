@@ -39,6 +39,7 @@ pub(crate) fn bind(window: &EchoMainWindow, on_drop: impl Fn(PathBuf) + 'static)
         slint::LogicalSize::new(theme.get_window_min_width(), theme.get_window_min_height());
     let window_fraction = theme.get_window_start_fraction();
     let topbar_height = f64::from(theme.get_topbar_height());
+    let controlbar_height = f64::from(theme.get_controlbar_height());
     let hide_delay =
         Duration::from_millis(theme.get_topbar_hide_delay().try_into().unwrap_or_default());
 
@@ -82,9 +83,26 @@ pub(crate) fn bind(window: &EchoMainWindow, on_drop: impl Fn(PathBuf) + 'static)
 
     let drop_active_window = weak.clone();
     let open_window = weak.clone();
-    let pointer_timer = Timer::default();
+    let pointer_timer = Rc::new(Timer::default());
     let pointer_over_controls = Rc::new(Cell::new(false));
     let pointer_over_controls_for_events = Rc::clone(&pointer_over_controls);
+
+    window.on_reveal_controls({
+        let weak = weak.clone();
+        let timer = Rc::clone(&pointer_timer);
+        let pointer_over_controls = Rc::clone(&pointer_over_controls);
+        move || {
+            if let Some(window) = weak.upgrade() {
+                reveal_controls(
+                    &window,
+                    &timer,
+                    Rc::clone(&pointer_over_controls),
+                    hide_delay,
+                );
+            }
+        }
+    });
+
     let mut current_modifiers = winit::keyboard::ModifiersState::empty();
     let native_setup_window = weak.clone();
     let mut native_setup_initialized = false;
@@ -124,25 +142,21 @@ pub(crate) fn bind(window: &EchoMainWindow, on_drop: impl Fn(PathBuf) + 'static)
 
             match event {
                 winit::event::WindowEvent::CursorMoved { position, .. } => {
-                    // 指针停在标题栏上时保持显示，离开后再延迟淡出。
-                    let over_topbar =
-                        platform::logical_position(slint_window, *position).y <= topbar_height;
-                    pointer_over_controls_for_events.set(over_topbar);
+                    // 指针停在顶部或底部控制条时保持显示，离开后再延迟淡出。
                     if let Some(window) = open_window.upgrade() {
-                        window.set_pointer_active(true);
-                    }
-                    if over_topbar {
-                        pointer_timer.stop();
-                    } else {
-                        let weak = open_window.clone();
-                        let pointer_over_controls = Rc::clone(&pointer_over_controls_for_events);
-                        pointer_timer.start(TimerMode::SingleShot, hide_delay, move || {
-                            if !pointer_over_controls.get()
-                                && let Some(window) = weak.upgrade()
-                            {
-                                window.set_pointer_active(false);
-                            }
-                        });
+                        let logical = platform::logical_position(slint_window, *position);
+                        let logical_size =
+                            logical_window_size(slint_window.size(), slint_window.scale_factor());
+                        let over_topbar = logical.y <= topbar_height;
+                        let over_controlbar = window.get_has_media()
+                            && logical.y >= f64::from(logical_size.height) - controlbar_height;
+                        pointer_over_controls_for_events.set(over_topbar || over_controlbar);
+                        reveal_controls(
+                            &window,
+                            &pointer_timer,
+                            Rc::clone(&pointer_over_controls_for_events),
+                            hide_delay,
+                        );
                     }
                 }
                 winit::event::WindowEvent::CursorLeft { .. } => {
@@ -173,15 +187,51 @@ pub(crate) fn bind(window: &EchoMainWindow, on_drop: impl Fn(PathBuf) + 'static)
                 }
                 winit::event::WindowEvent::KeyboardInput { event, .. }
                     if event.state == winit::event::ElementState::Pressed
+                        && !event.repeat
                         && event.logical_key
                             == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
                 {
                     if let Some(window) = open_window.upgrade() {
+                        if window.get_settings_open() {
+                            window.invoke_dismiss_settings();
+                            return EventResult::PreventDefault;
+                        }
                         let native = window.window();
                         if native.is_fullscreen() {
                             native.set_fullscreen(false);
                             return EventResult::PreventDefault;
                         }
+                    }
+                }
+                winit::event::WindowEvent::KeyboardInput { event, .. }
+                    if event.state == winit::event::ElementState::Pressed
+                        && !event.repeat
+                        && current_modifiers.is_empty()
+                        && event.logical_key
+                            == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Space) =>
+                {
+                    if let Some(window) = open_window.upgrade()
+                        && window.get_has_media()
+                        && !window.get_settings_open()
+                    {
+                        window.invoke_toggle_play();
+                        return EventResult::PreventDefault;
+                    }
+                }
+                winit::event::WindowEvent::KeyboardInput { event, .. }
+                    if event.state == winit::event::ElementState::Pressed
+                        && is_settings_shortcut(&event.key_without_modifiers())
+                        && !cfg!(target_os = "macos")
+                        && current_modifiers.control_key()
+                        && !current_modifiers.shift_key()
+                        && !current_modifiers.alt_key()
+                        && !current_modifiers.super_key() =>
+                {
+                    if let Some(window) = open_window.upgrade()
+                        && !window.get_settings_open()
+                    {
+                        window.invoke_open_settings();
+                        return EventResult::PreventDefault;
                     }
                 }
                 winit::event::WindowEvent::KeyboardInput { event, .. }
@@ -202,4 +252,54 @@ pub(crate) fn bind(window: &EchoMainWindow, on_drop: impl Fn(PathBuf) + 'static)
 
 fn is_open_shortcut(key: &winit::keyboard::Key) -> bool {
     matches!(key, winit::keyboard::Key::Character(character) if character.eq_ignore_ascii_case("o"))
+}
+
+fn is_settings_shortcut(key: &winit::keyboard::Key) -> bool {
+    matches!(key, winit::keyboard::Key::Character(character) if character == ",")
+}
+
+fn logical_window_size(size: slint::PhysicalSize, scale_factor: f32) -> slint::LogicalSize {
+    size.to_logical(scale_factor)
+}
+
+fn reveal_controls(
+    window: &EchoMainWindow,
+    timer: &Timer,
+    pointer_over_controls: Rc<Cell<bool>>,
+    hide_delay: Duration,
+) {
+    window.set_pointer_active(true);
+    timer.stop();
+    if !window.get_auto_hide_controls()
+        || !window.get_is_playing()
+        || window.get_settings_open()
+        || pointer_over_controls.get()
+    {
+        return;
+    }
+
+    let weak = window.as_weak();
+    timer.start(TimerMode::SingleShot, hide_delay, move || {
+        if !pointer_over_controls.get()
+            && let Some(window) = weak.upgrade()
+            && window.get_auto_hide_controls()
+            && window.get_is_playing()
+            && !window.get_settings_open()
+        {
+            window.set_pointer_active(false);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::logical_window_size;
+    use slint::PhysicalSize;
+
+    #[test]
+    fn control_strip_threshold_uses_logical_height_at_fractional_scale() {
+        let logical = logical_window_size(PhysicalSize::new(1400, 900), 1.25);
+        assert_eq!(logical.width, 1120.0);
+        assert_eq!(logical.height, 720.0);
+    }
 }

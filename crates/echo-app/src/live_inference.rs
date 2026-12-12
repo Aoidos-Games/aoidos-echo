@@ -476,8 +476,27 @@ pub(crate) struct LiveInference {
 }
 
 impl LiveInference {
-    pub(crate) fn discover(path: PathBuf, generation: u64, seek_ms: i64) -> Result<Self, String> {
-        let factory = WorkerFactory::discover().map_err(|error| error.to_string())?;
+    pub(crate) fn discover(
+        path: PathBuf,
+        generation: u64,
+        seek_ms: i64,
+        asr_model_override: Option<PathBuf>,
+        llm_model_override: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let discovered = WorkerFactory::discover().map_err(|error| error.to_string())?;
+        let mut config = discovered.config().clone();
+        // 显式环境变量仍优先于用户设置；未指定环境路径时才采用保存的本地模型。
+        if std::env::var_os("AOIDOS_ASR_MODEL").is_none()
+            && let Some(path) = asr_model_override
+        {
+            config.asr.model = path;
+        }
+        if std::env::var_os("AOIDOS_LLM_MODEL").is_none()
+            && let Some(path) = llm_model_override
+        {
+            config.llm.model = path;
+        }
+        let factory = WorkerFactory::new(config);
         if !factory.config().asr.model.is_file() {
             return Err("ASR 模型不可用，继续普通视频播放".into());
         }
@@ -532,6 +551,11 @@ impl LiveInference {
                 }
             }
         } else {
+            set_status(
+                &status,
+                "LLM",
+                Some("未选择已安装的翻译模型，继续生成原文字幕".into()),
+            );
             None
         };
         let cache = CacheBridge::start(

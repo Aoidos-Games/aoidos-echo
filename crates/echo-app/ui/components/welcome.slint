@@ -1,4 +1,4 @@
-// 空闲欢迎页使用与 Echo 标志呼应的圆弧，悬停卡片或拖入文件时暂停旋转。
+// 空闲欢迎页使用与 Echo 标志呼应的圆弧，悬停选片按钮或拖入文件时暂停旋转。
 
 import { EchoTheme } from "../tokens.slint";
 import { EchoRoundedClip } from "../atoms/rounded_clip.slint";
@@ -99,10 +99,13 @@ export component WelcomePanel inherits Rectangle {
         max(EchoTheme.welcome-hero-min-height, root.height * EchoTheme.welcome-hero-height-fraction));
     property <length> content-height: root.hero-height +
         (root.recent-media.length > 0 ? EchoTheme.space-lg + root.history-height : 0px);
-    property <bool> art-paused: root.drop-active || card-pointer.has-hover || browse-pointer.has-hover;
+    property <bool> art-paused: root.drop-active || browse-pointer.has-hover;
     property <bool> art-running: root.motion-enabled && !root.art-paused;
-    property <duration> art-elapsed: 0ms;
+    property <duration> art-offset: 0ms;
     property <duration> art-started: 0ms;
+    property <duration> art-elapsed: root.art-running
+        ? root.art-phase(animation-tick())
+        : root.art-offset;
     property <angle> art-angle: root.art-elapsed / EchoTheme.welcome-art-rotation-period * 360deg;
 
     init => {
@@ -111,23 +114,17 @@ export component WelcomePanel inherits Rectangle {
         }
     }
 
-    // 从当前相位续播，延迟的帧按经过的时间补齐角度。
+    // 用渲染帧的动画时钟驱动角度。暂停时记录相位，恢复从同一角度继续。
     changed art-running => {
         if root.art-running {
-            root.art-started = animation-tick() - root.art-elapsed;
+            root.art-started = animation-tick();
+        } else {
+            root.art-offset = root.art-phase(animation-tick());
         }
     }
 
-    Timer {
-        interval: EchoTheme.welcome-art-rotation-tick;
-        running: root.art-running;
-        triggered => {
-            if root.art-running {
-                root.art-elapsed = Math.mod(
-                    animation-tick() - root.art-started,
-                    EchoTheme.welcome-art-rotation-period);
-            }
-        }
+    function art-phase(now: duration) -> duration {
+        return Math.mod(root.art-offset + now - root.art-started, EchoTheme.welcome-art-rotation-period);
     }
 
     background: #00000000;
@@ -147,12 +144,6 @@ export component WelcomePanel inherits Rectangle {
             border-width: EchoTheme.border-width;
             border-color: root.drop-active ? EchoTheme.accent-primary : #9cc7e13c;
             animate border-color { duration: EchoTheme.motion-fast; }
-
-            // 覆盖整张卡片以监听指针；后续的按钮触控区仍可处理自身点击。
-            card-pointer := TouchArea {
-                width: 100%;
-                height: 100%;
-            }
 
             EchoRoundedClip {
                 width: 100%;

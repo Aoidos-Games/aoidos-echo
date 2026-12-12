@@ -16,10 +16,12 @@ use slint::{ComponentHandle as _, ModelRc, Timer, TimerMode, VecModel};
 
 mod desktop_render;
 mod recent_history;
+mod settings;
 mod window_chrome;
 
 use desktop_render::DesktopRenderer;
 use recent_history::RecentHistory;
+use settings::{AppSettings, ModelEntry, ModelManager, SettingsState};
 
 #[allow(unsafe_code, clippy::unwrap_used, clippy::expect_used)]
 mod ui {
@@ -105,26 +107,18 @@ fn run_desktop_gui(
     let controller = Rc::new(RefCell::new(controller));
     let playback_tick = Rc::new(PlaybackTick::default());
     let rate_idx = Rc::new(RefCell::new(1_usize));
-    let locale = Rc::new(Cell::new(Locale::En));
+    let settings = Rc::new(RefCell::new(SettingsState::load()));
+    let models = Rc::new(RefCell::new(ModelManager::new()));
+    window.set_auto_hide_controls(settings.borrow().current.auto_hide);
     let selection = Rc::new(RefCell::new(initial_video));
     let history = Rc::new(RefCell::new(RecentHistory::load()));
 
-    apply_locale(&window, locale.get());
+    apply_locale(&window, settings.borrow().current.locale);
     update_recent_media(&window, &history.borrow());
     bind_media_selection(&window, &selection, &history);
     let wait_for_gpu = DesktopRenderer::automatic_gpu_requested();
 
-    {
-        let locale = Rc::clone(&locale);
-        let weak = window.as_weak();
-        window.on_cycle_locale(move || {
-            let next = locale.get().next();
-            locale.set(next);
-            if let Some(w) = weak.upgrade() {
-                apply_locale(&w, next);
-            }
-        });
-    }
+    bind_settings(&window, &settings, &models);
 
     {
         let ctrl = Rc::clone(&controller);
@@ -136,6 +130,9 @@ fn run_desktop_gui(
             playback_tick.rebase_for(Instant::now(), &c);
             if let Some(w) = weak.upgrade() {
                 w.set_is_playing(c.state() == PlaybackState::Playing);
+                if w.get_is_playing() {
+                    w.invoke_reveal_controls();
+                }
             }
         });
     }
@@ -145,7 +142,7 @@ fn run_desktop_gui(
         let weak = window.as_weak();
         let renderer = renderer.clone();
         let playback_tick = Rc::clone(&playback_tick);
-        let locale = Rc::clone(&locale);
+        let settings = Rc::clone(&settings);
         window.on_seek_relative(move |delta_ms| {
             {
                 let mut c = ctrl.borrow_mut();
@@ -155,7 +152,7 @@ fn run_desktop_gui(
             if let Some(w) = weak.upgrade()
                 && let Err(error) = sync_ui_frame(&ctrl, &renderer, &w, 0)
             {
-                show_playback_error(&ctrl, &w, locale.get(), &error);
+                show_playback_error(&ctrl, &w, settings.borrow().current.locale, &error);
             }
             playback_tick.rebase_for(Instant::now(), &ctrl.borrow());
         });
@@ -219,16 +216,32 @@ fn run_desktop_gui(
                 if wait_for_gpu && !renderer.gpu_setup_seen() {
                     return;
                 }
+                let download_result = models.borrow_mut().poll();
+                if let Some(result) = download_result {
+                    let strings = UiStrings::for_locale(settings.borrow().current.locale);
+                    let message = match result {
+                        Ok(id) => format!("{} · {id}", strings.settings_download_complete),
+                        Err(error) => {
+                            eprintln!("模型下载失败：{error}");
+                            format!("{} {error}", strings.settings_download_error)
+                        }
+                    };
+                    w.set_settings_message(message.into());
+                    update_model_rows(&w, &models.borrow(), &settings.borrow().current);
+                }
                 if let Some(path) = selection.borrow_mut().take() {
                     match std::path::absolute(path) {
                         Ok(path) if path.is_file() => {
-                            start_playback(&ctrl, &w, &path, locale.get());
+                            let (asr, llm) = settings.borrow().current.model_paths();
+                            ctrl.borrow_mut().set_model_paths(asr, llm);
+                            start_playback(&ctrl, &w, &path, settings.borrow().current.locale);
                             shown_status = None;
                             first_frame = Some(path);
                             playback_tick.rebase_for(Instant::now(), &ctrl.borrow());
                         }
                         _ => {
-                            let message = UiStrings::for_locale(locale.get()).file_unavailable;
+                            let message = UiStrings::for_locale(settings.borrow().current.locale)
+                                .file_unavailable;
                             w.set_open_error(message.into());
                             if w.get_has_media() {
                                 let window = w.as_weak();
@@ -263,6 +276,8 @@ fn run_desktop_gui(
                         Ok(true) => {
                             if let Some(path) = first_frame.take() {
                                 w.set_has_media(true);
+                                w.set_settings_open(false);
+                                w.invoke_reveal_controls();
                                 w.set_media_title(media_name(&path));
                                 let mut history = history.borrow_mut();
                                 history.remember(path);
@@ -273,11 +288,21 @@ fn run_desktop_gui(
                             if first_frame.is_some() && !ctrl.borrow().needs_playback_preview() =>
                         {
                             first_frame = None;
-                            show_playback_error(&ctrl, &w, locale.get(), "没有解码出视频帧");
+                            show_playback_error(
+                                &ctrl,
+                                &w,
+                                settings.borrow().current.locale,
+                                "没有解码出视频帧",
+                            );
                         }
                         Err(error) => {
                             first_frame = None;
-                            show_playback_error(&ctrl, &w, locale.get(), &error);
+                            show_playback_error(
+                                &ctrl,
+                                &w,
+                                settings.borrow().current.locale,
+                                &error,
+                            );
                         }
                         Ok(false) => {}
                     }
@@ -290,7 +315,10 @@ fn run_desktop_gui(
                     sync_ui_subtitles(&controller, &w);
                 }
                 if w.get_has_media() {
-                    let status = (locale.get(), ctrl.borrow().inference_status().is_some());
+                    let status = (
+                        settings.borrow().current.locale,
+                        ctrl.borrow().inference_status().is_some(),
+                    );
                     if shown_status != Some(status) {
                         let strings = UiStrings::for_locale(status.0);
                         let label = if status.1 {
@@ -471,7 +499,7 @@ fn start_playback(
     window.set_open_error("".into());
     let strings = UiStrings::for_locale(locale);
     window.set_media_title(strings.no_media_title.into());
-    window.set_status_badge(strings.status_badge.into());
+    window.set_status_badge(strings.settings_ai_idle.into());
     window.set_inference_degraded(false);
     window.set_video_frame(slint::Image::default());
     window.set_primary_subtitle("".into());
@@ -495,7 +523,7 @@ fn show_playback_error(
     let strings = UiStrings::for_locale(locale);
     window.set_media_title(strings.no_media_title.into());
     window.set_open_error(strings.video_unavailable.into());
-    window.set_status_badge(strings.status_badge.into());
+    window.set_status_badge(strings.settings_ai_idle.into());
     window.set_inference_degraded(false);
     window.set_video_frame(slint::Image::default());
     window.set_primary_subtitle("".into());
@@ -537,12 +565,180 @@ fn sync_ui_subtitles(controller: &PlayerController, window: &ui::EchoMainWindow)
     window.set_secondary_subtitle(secondary.into());
 }
 
+fn bind_settings(
+    window: &ui::EchoMainWindow,
+    settings: &Rc<RefCell<SettingsState>>,
+    models: &Rc<RefCell<ModelManager>>,
+) {
+    {
+        let weak = window.as_weak();
+        let settings = Rc::clone(settings);
+        let models = Rc::clone(models);
+        window.on_open_settings(move || {
+            if let Some(window) = weak.upgrade() {
+                update_model_rows(&window, &models.borrow(), &settings.borrow().current);
+                window.set_settings_open(true);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        window.on_dismiss_settings(move || {
+            if let Some(window) = weak.upgrade() {
+                window.set_settings_open(false);
+                window.invoke_reveal_controls();
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let settings = Rc::clone(settings);
+        window.on_select_locale(move |index| {
+            if let Ok(index) = usize::try_from(index)
+                && let Some(&locale) = Locale::all().get(index)
+                && let Some(window) = weak.upgrade()
+            {
+                let mut next = settings.borrow().current.clone();
+                if next.locale != locale {
+                    next.locale = locale;
+                    save_settings(&window, &settings, next);
+                }
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let settings = Rc::clone(settings);
+        window.on_toggle_auto_hide(move || {
+            if let Some(window) = weak.upgrade() {
+                let mut next = settings.borrow().current.clone();
+                next.auto_hide = !next.auto_hide;
+                save_settings(&window, &settings, next);
+                window.invoke_reveal_controls();
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let models = Rc::clone(models);
+        let settings = Rc::clone(settings);
+        window.on_download_model(move |id| {
+            if let Some(window) = weak.upgrade() {
+                let strings = UiStrings::for_locale(settings.borrow().current.locale);
+                let message = match models.borrow_mut().start_download(&id) {
+                    Ok(()) => format!("{} · {id}", strings.settings_downloading),
+                    Err(error) => {
+                        eprintln!("启动模型下载失败：{error}");
+                        format!("{} {error}", strings.settings_download_error)
+                    }
+                };
+                window.set_settings_message(message.into());
+                update_model_rows(&window, &models.borrow(), &settings.borrow().current);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let models = Rc::clone(models);
+        let settings = Rc::clone(settings);
+        window.on_select_model(move |id| {
+            if let Some(window) = weak.upgrade() {
+                let mut next = settings.borrow().current.clone();
+                match models.borrow().select(&mut next, &id) {
+                    Ok(()) => {
+                        save_settings(&window, &settings, next);
+                    }
+                    Err(error) => {
+                        eprintln!("选择模型失败：{error}");
+                        let strings = UiStrings::for_locale(next.locale);
+                        window.set_settings_message(strings.settings_model_error.into());
+                    }
+                }
+                update_model_rows(&window, &models.borrow(), &settings.borrow().current);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let models = Rc::clone(models);
+        let settings = Rc::clone(settings);
+        window.on_reset_model(move |asr| {
+            if let Some(window) = weak.upgrade() {
+                let mut next = settings.borrow().current.clone();
+                if asr {
+                    next.asr_model = None;
+                } else {
+                    next.llm_model = None;
+                }
+                save_settings(&window, &settings, next);
+                update_model_rows(&window, &models.borrow(), &settings.borrow().current);
+            }
+        });
+    }
+}
+
+fn save_settings(
+    window: &ui::EchoMainWindow,
+    settings: &RefCell<SettingsState>,
+    next: AppSettings,
+) {
+    let mut settings = settings.borrow_mut();
+    let result = settings.update(next);
+    window.set_auto_hide_controls(settings.current.auto_hide);
+    apply_locale(window, settings.current.locale);
+    let message = match result {
+        Ok(()) => String::new(),
+        Err(error) => {
+            eprintln!("保存设置失败：{error}");
+            UiStrings::for_locale(settings.current.locale).settings_saved_error
+        }
+    };
+    window.set_settings_message(message.into());
+}
+
+fn update_model_rows(window: &ui::EchoMainWindow, models: &ModelManager, settings: &AppSettings) {
+    let (asr, llm): (Vec<_>, Vec<_>) = models
+        .rows(settings)
+        .into_iter()
+        .partition(|entry| entry.asr);
+    let model = |entries: Vec<ModelEntry>| {
+        let rows: Vec<_> = entries
+            .into_iter()
+            .map(|entry| {
+                // 清单备注的首段为许可名称，后续中文介绍保留在命令行清单。
+                let license = entry
+                    .details
+                    .split_once(" · ")
+                    .map_or(entry.details.as_str(), |(license, _)| license);
+                let details = match entry.size_bytes {
+                    0 => license.to_owned(),
+                    bytes => format!("{license} · {:.0} MiB", bytes as f64 / 1_048_576.0),
+                };
+                ui::SettingsModelRow {
+                    id: entry.id.into(),
+                    title: entry.title.into(),
+                    details: details.into(),
+                    installed: entry.installed,
+                    selected: entry.selected,
+                    downloading: entry.downloading,
+                    available: entry.available,
+                }
+            })
+            .collect();
+        ModelRc::new(VecModel::from(rows))
+    };
+    window.set_settings_asr_models(model(asr));
+    window.set_settings_llm_models(model(llm));
+}
+
 fn apply_locale(window: &ui::EchoMainWindow, locale: Locale) {
     let s = UiStrings::for_locale(locale);
     if !window.get_has_media() {
         window.set_media_title(s.no_media_title.into());
     }
-    let status = if window.get_inference_degraded() {
+    let status = if !window.get_has_media() {
+        s.settings_ai_idle
+    } else if window.get_inference_degraded() {
         s.status_ai_degraded
     } else {
         s.status_badge
@@ -553,7 +749,6 @@ fn apply_locale(window: &ui::EchoMainWindow, locale: Locale) {
     window.set_open_label(s.open_label.into());
     window.set_fullscreen_label(s.btn_fullscreen.into());
     window.set_change_rate_label(s.btn_change_rate.into());
-    window.set_change_language_label(s.btn_change_language.into());
     window.set_minimize_label(s.btn_window_minimize.into());
     window.set_maximize_label(s.btn_window_maximize.into());
     window.set_close_label(s.btn_window_close.into());
@@ -567,7 +762,38 @@ fn apply_locale(window: &ui::EchoMainWindow, locale: Locale) {
     window.set_seek_forward_label(s.btn_seek_forward.into());
     window.set_sound_label(s.btn_sound.into());
     window.set_muted_label(s.btn_muted.into());
-    window.set_locale_label(s.locale_badge.into());
+    window.set_locale_index(match locale {
+        Locale::En => 0,
+        Locale::ZhHans => 1,
+        Locale::ZhHant => 2,
+    });
+    let model_hint = if ["AOIDOS_ASR_MODEL", "AOIDOS_LLM_MODEL"]
+        .iter()
+        .any(|name| env::var_os(name).is_some())
+    {
+        format!("{} {}", s.settings_next_video, s.settings_model_override)
+    } else {
+        s.settings_next_video
+    };
+    window.set_settings_labels(ui::SettingsLabels {
+        title: s.settings_title.into(),
+        general: s.settings_general.into(),
+        offline_ai: s.settings_offline_ai.into(),
+        enabled: s.settings_enabled.into(),
+        disabled: s.settings_disabled.into(),
+        auto_hide: s.settings_auto_hide.into(),
+        language: s.settings_language.into(),
+        close: s.settings_close.into(),
+        asr: s.settings_asr.into(),
+        translation: s.settings_translation.into(),
+        download: s.settings_download.into(),
+        downloading: s.settings_downloading.into(),
+        use_model: s.settings_use_model.into(),
+        selected: s.settings_selected.into(),
+        automatic: s.settings_automatic.into(),
+        next_video: model_hint.into(),
+        unavailable: s.settings_unavailable.into(),
+    });
 }
 
 fn format_hms(ms: i64) -> String {
