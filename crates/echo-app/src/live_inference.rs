@@ -254,7 +254,7 @@ struct Worker<I, O> {
 }
 
 impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
-    #[cfg(test)]
+    #[cfg(all(test, unix, not(miri)))]
     fn start<S>(
         name: &str,
         spawn: impl Fn(&dyn Fn(&SidecarCancellation) -> bool) -> Result<S, InferenceError>
