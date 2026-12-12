@@ -9,7 +9,8 @@
 ## 快速开始
 
 ```bash
-cargo echo                  # 启动桌面端窗口（等同 cargo run）
+cargo xtask fetch-sdk --package media  # 安装本平台锁定的原生媒体运行时
+cargo echo -- movie.mkv     # 启动桌面播放器并打开本地视频
 cargo echo models           # 查看显存分级推荐与专用翻译模型预设
 cargo echo-cli models download whisper-small-q5_1  # 下载指定模型，重跑同一命令可续传
 cargo echo-cli --version    # 运行独立零 GUI 无头二进制

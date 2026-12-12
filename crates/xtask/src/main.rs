@@ -1,5 +1,6 @@
 //! `aoidos-echo` 工作区开发调度入口（复用 `aoidos-xtask` 核心，并扩展 `fetch-sdk`）。
 
+mod desktop;
 mod fetch_sdk;
 mod package;
 
@@ -133,8 +134,14 @@ fn main() -> ExitCode {
 }
 
 fn dispatch() -> Result {
-    let args = env::args().skip(1).collect::<Vec<_>>();
     let project = Project::from_xtask_manifest(env!("CARGO_MANIFEST_DIR"))?;
+    let mut args_os = env::args_os().skip(1).peekable();
+    if args_os.next_if(|arg| arg == "desktop").is_some() {
+        return desktop::run(&project, args_os);
+    }
+    let args = args_os
+        .map(|arg| arg.into_string().map_err(|_| "参数需要有效的 UTF-8"))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     match args.first().map(String::as_str) {
         Some("format") => match &args[1..] {
             [] => run_format(&project, false),
@@ -202,6 +209,7 @@ fn usage() -> &'static str {
      - cargo format [--check]\n\
      - cargo lint [layering|clippy] --check\n\
      - cargo quality\n\
+     - cargo echo [视频路径 | sub … | models … | --version]\n\
      - cargo xtask fetch-sdk [--target <win-x64|linux-x64|macos-arm64>] [--package <media|ggml|asr-worker|llm-worker|ggml-cuda>] [--from-file <path>|--base-url <url>] [--cache-dir <dir>]\n\
      - cargo xtask package [--target <win-x64|linux-x64|macos-arm64>] [--out-dir <path>]\n\
      - cargo ub-check\n\

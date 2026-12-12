@@ -105,7 +105,6 @@ fn native_background_playback_steps_with_pcm_and_keeps_latest_paused_seek()
         player.enable_background_decode();
         player.open_video(path);
         assert_preview(clip, &wait_for_preview(&mut player)?, 0);
-        assert!(player.pipeline_fallback_reason().is_none(), "{}", clip.name);
         assert_eq!(player.state(), PlaybackState::Playing);
         for (elapsed_ms, expected_pts) in [(100, 100), (400, 500)] {
             let frame = step(&mut player, elapsed_ms)?.ok_or("播放步进没有呈现目标帧")?;

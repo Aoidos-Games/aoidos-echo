@@ -4,6 +4,7 @@
 //! - 桌面播放模式由 [`PlayerController`] 统一装配主时钟、音频引擎、视频/ASS 合成器、
 //!   双解复用预读策略、播放列表与字幕区间索引。
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -22,10 +23,73 @@ use echo_render::{
 
 mod live_inference;
 
-use live_inference::{CacheFlushHandle, LiveInference};
+use live_inference::{CacheFlushHandle, LiveInference, LiveSubtitleOptions};
 
 const VIDEO_SYNC_TOLERANCE_MS: i64 = 20;
 const DEFAULT_LAST_FRAME_DURATION_MS: i64 = 40;
+
+#[cfg(feature = "device-output")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeviceRecovery {
+    attempts: usize,
+    wait_ms: Option<i64>,
+    exhausted: bool,
+}
+
+#[cfg(feature = "device-output")]
+impl DeviceRecovery {
+    const RETRY_DELAYS_MS: [i64; 3] = [250, 500, 1_000];
+
+    const fn new() -> Self {
+        Self {
+            attempts: 0,
+            wait_ms: None,
+            exhausted: false,
+        }
+    }
+
+    fn failed(&mut self) {
+        if let Some(delay) = Self::RETRY_DELAYS_MS.get(self.attempts) {
+            self.wait_ms = Some(*delay);
+            self.attempts += 1;
+        } else {
+            self.wait_ms = None;
+            self.exhausted = true;
+        }
+    }
+
+    fn retry_due(&mut self, elapsed_ms: i64) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        let Some(wait_ms) = self.wait_ms else {
+            return false;
+        };
+        let remaining = wait_ms.saturating_sub(elapsed_ms.max(0));
+        if remaining == 0 {
+            self.wait_ms = None;
+            true
+        } else {
+            self.wait_ms = Some(remaining);
+            false
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn after_media_release(&mut self) {
+        self.reset();
+    }
+
+    fn after_seek(&mut self, output_enabled: bool, device_connected: bool, has_audio: bool) {
+        self.reset();
+        if output_enabled && !device_connected && has_audio {
+            self.failed();
+        }
+    }
+}
 
 /// 声明式 Slint 主窗口源码（供桌面端 Slint 编译与校验引用）。
 pub const MAIN_SLINT_UI: &str = include_str!("../ui/screens/main.slint");
@@ -45,17 +109,40 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let tokens: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
-    match tokens.first().map(String::as_str) {
-        None => Ok(LaunchMode::DesktopGui {
+    resolve_launch_mode_os(args.into_iter().map(|arg| OsString::from(arg.as_ref())))
+}
+
+/// 保留启动参数中的原生文件路径编码；CLI 子命令仍要求 UTF-8 参数。
+pub fn resolve_launch_mode_os<I>(args: I) -> Result<LaunchMode, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let tokens: Vec<OsString> = args.into_iter().collect();
+    let Some(first) = tokens.first() else {
+        return Ok(LaunchMode::DesktopGui {
             initial_video: None,
-        }),
-        Some("sub" | "models" | "-V" | "--version" | "-h" | "--help") => {
+        });
+    };
+    let Some(command) = first.to_str() else {
+        return Ok(LaunchMode::DesktopGui {
+            initial_video: Some(PathBuf::from(first)),
+        });
+    };
+    match command {
+        "sub" | "models" | "-V" | "--version" | "-h" | "--help" => {
+            let tokens = tokens
+                .into_iter()
+                .map(|token| {
+                    token
+                        .into_string()
+                        .map_err(|_| "CLI 参数必须为 UTF-8".to_owned())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(LaunchMode::HeadlessCli(echo_cli::parse_args(tokens)?))
         }
-        Some(flag) if flag.starts_with('-') => Err(format!("未知参数：{flag}")),
-        Some(path) => Ok(LaunchMode::DesktopGui {
-            initial_video: Some(PathBuf::from(path)),
+        flag if flag.starts_with('-') => Err(format!("未知参数：{flag}")),
+        _ => Ok(LaunchMode::DesktopGui {
+            initial_video: Some(PathBuf::from(first)),
         }),
     }
 }
@@ -74,15 +161,50 @@ enum PlaybackCompletion {
     Delivered,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LiveInferenceConfig {
+    asr_model: Option<PathBuf>,
+    llm_model: Option<PathBuf>,
+    asr_model_available: bool,
+    llm_model_available: bool,
+    source_language: &'static str,
+    target_language: &'static str,
+    vad_enabled: Option<bool>,
+}
+
+struct FinishingLiveInference {
+    subtitle_pts_ms: i64,
+    session: LiveInference,
+}
+
+fn live_config_can_restart(
+    changed: bool,
+    media_ready: bool,
+    has_audio: bool,
+    wants_live: bool,
+) -> bool {
+    changed && media_ready && has_audio && wants_live
+}
+
 /// 当前会话可显示的字幕来源。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SubtitleTrack {
     #[default]
     Automatic,
     Live,
+    FullTranslation,
     ExternalSrt,
     ExternalAss,
     Off,
+}
+
+/// 当前播放会话中需要用户关注的离线字幕组件。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InferenceIssues {
+    pub asr: bool,
+    pub translation: bool,
+    pub cache: bool,
+    pub vad_unsupported: bool,
 }
 
 /// 桌面播放器状态与子系统组合根。
@@ -96,6 +218,8 @@ pub struct PlayerController {
     use_device_audio: bool,
     #[cfg(feature = "device-output")]
     device_audio: Option<DeviceAudioOutput>,
+    #[cfg(feature = "device-output")]
+    device_recovery: DeviceRecovery,
     composer: FrameComposer,
     overlay: SubtitleOverlayEngine,
     demux_config: DualDemuxConfig,
@@ -114,6 +238,8 @@ pub struct PlayerController {
     llm_model_override: Option<PathBuf>,
     glossary_path: Option<PathBuf>,
     subtitle_languages: Option<(&'static str, &'static str)>,
+    vad_enabled: bool,
+    last_live_config: Option<LiveInferenceConfig>,
     subtitles: SubtitleIndex,
     file_subtitles: Vec<SubtitleSegment>,
     subtitle_track: SubtitleTrack,
@@ -121,7 +247,10 @@ pub struct PlayerController {
     overlay_frame: Option<VideoFrame>,
     refresh_overlay: bool,
     live_inference: Option<LiveInference>,
+    finishing_live_inference: Option<FinishingLiveInference>,
     retired_cache_writers: Vec<CacheFlushHandle>,
+    full_translation_subtitles: Vec<SubtitleSegment>,
+    full_translation_epoch: u64,
     current_video: Option<PathBuf>,
     ass_vertical_bounds: Option<(f32, f32)>,
 }
@@ -145,6 +274,8 @@ impl PlayerController {
             use_device_audio: false,
             #[cfg(feature = "device-output")]
             device_audio: None,
+            #[cfg(feature = "device-output")]
+            device_recovery: DeviceRecovery::new(),
             composer: FrameComposer::new(ColorSpace::Bt709),
             overlay: SubtitleOverlayEngine::null(),
             demux_config: DualDemuxConfig::default(),
@@ -163,6 +294,8 @@ impl PlayerController {
             llm_model_override: None,
             glossary_path: None,
             subtitle_languages: None,
+            vad_enabled: true,
+            last_live_config: None,
             subtitles: SubtitleIndex::new(),
             file_subtitles: Vec::new(),
             subtitle_track: SubtitleTrack::Automatic,
@@ -170,7 +303,10 @@ impl PlayerController {
             overlay_frame: None,
             refresh_overlay: false,
             live_inference: None,
+            finishing_live_inference: None,
             retired_cache_writers: Vec::new(),
+            full_translation_subtitles: Vec::new(),
+            full_translation_epoch: 0,
             current_video: None,
             ass_vertical_bounds: None,
         }
@@ -205,6 +341,154 @@ impl PlayerController {
         self.subtitle_languages = Some((source, target));
     }
 
+    /// 应用桌面 AI 偏好；仅在当前媒体确实使用实时字幕且有效配置变化时重启推理。
+    pub fn apply_live_settings(
+        &mut self,
+        asr: Option<PathBuf>,
+        llm: Option<PathBuf>,
+        source: &'static str,
+        target: &'static str,
+        vad_enabled: bool,
+    ) -> bool {
+        let previous = self.live_inference_config();
+        self.asr_model_override = asr;
+        self.llm_model_override = llm;
+        self.subtitle_languages = Some((source, target));
+        self.vad_enabled = vad_enabled;
+        let changed = previous != self.live_inference_config();
+        if changed {
+            self.invalidate_full_translation();
+        }
+        self.reconfigure_live_inference();
+        changed
+    }
+
+    fn invalidate_full_translation(&mut self) {
+        self.full_translation_epoch = self.full_translation_epoch.wrapping_add(1).max(1);
+    }
+
+    /// 开始批量翻译前停下实时 Worker，保留当前已显示的字幕和播放状态。
+    pub fn begin_full_translation(&mut self) -> Result<(u64, PathBuf), String> {
+        let path = self
+            .current_video
+            .clone()
+            .ok_or_else(|| "请先打开视频".to_owned())?;
+        let Some(pipe) = &self.pipeline else {
+            return Err("视频仍在打开，请稍后重试".into());
+        };
+        if pipe.is_opening() {
+            return Err("视频仍在打开，请稍后重试".into());
+        }
+        if pipe.info().audio_streams.is_empty() {
+            return Err("当前视频没有可识别的音轨".into());
+        }
+        self.invalidate_full_translation();
+        self.retire_live_inference();
+        self.retire_finishing_live_inference();
+        self.inference_status = None;
+        Ok((self.full_translation_epoch, path))
+    }
+
+    #[must_use]
+    pub const fn full_translation_epoch(&self) -> u64 {
+        self.full_translation_epoch
+    }
+
+    /// 只接受仍属于当前媒体与推理配置的非空整片结果。
+    pub fn apply_full_translation(&mut self, epoch: u64, subtitles: Vec<SubtitleSegment>) -> bool {
+        if epoch != self.full_translation_epoch || subtitles.is_empty() {
+            return false;
+        }
+        let had_ass = self.wants_ass();
+        self.retire_live_inference();
+        self.retire_finishing_live_inference();
+        self.full_translation_subtitles = subtitles;
+        self.subtitle_track = SubtitleTrack::FullTranslation;
+        self.inference_status = None;
+        self.reset_subtitles(self.clock.generation());
+        if had_ass != self.wants_ass() {
+            self.refresh_overlay = self.overlay_frame.is_some();
+        }
+        true
+    }
+
+    /// 失败或空结果时恢复原字幕来源，并从当前播放位置恢复实时推理。
+    pub fn resume_live_after_full_translation(&mut self, epoch: u64) -> bool {
+        if epoch != self.full_translation_epoch {
+            return false;
+        }
+        if self.wants_live_subtitles()
+            && self.recognition_audio().is_some()
+            && self.live_inference.is_none()
+            && let Some(path) = self.current_video.clone()
+        {
+            self.start_live_subtitles(&path);
+        }
+        true
+    }
+
+    fn live_inference_config(&self) -> LiveInferenceConfig {
+        let (source_language, target_language) = self.subtitle_languages.unwrap_or(("auto", "zh"));
+        LiveInferenceConfig {
+            asr_model_available: self
+                .asr_model_override
+                .as_deref()
+                .is_some_and(echo_inference::is_model_available),
+            llm_model_available: self
+                .llm_model_override
+                .as_deref()
+                .is_some_and(echo_inference::is_model_available),
+            asr_model: std::env::var_os("AOIDOS_ASR_MODEL")
+                .is_none()
+                .then(|| self.asr_model_override.clone())
+                .flatten(),
+            llm_model: std::env::var_os("AOIDOS_LLM_MODEL")
+                .is_none()
+                .then(|| self.llm_model_override.clone())
+                .flatten(),
+            source_language: if std::env::var_os("AOIDOS_ASR_SOURCE_LANGUAGE").is_some() {
+                "environment"
+            } else {
+                source_language
+            },
+            target_language: if std::env::var_os("AOIDOS_TARGET_LANGUAGE").is_some() {
+                "environment"
+            } else {
+                target_language
+            },
+            vad_enabled: std::env::var_os("AOIDOS_ASR_VAD_MODE")
+                .is_none()
+                .then_some(self.vad_enabled),
+        }
+    }
+
+    fn reconfigure_live_inference(&mut self) {
+        if self.finishing_live_inference.is_some() {
+            self.last_live_config = None;
+            return;
+        }
+        let Some(pipe) = &self.pipeline else {
+            return;
+        };
+        let media_ready = !pipe.is_opening();
+        let has_audio = !pipe.info().audio_streams.is_empty();
+        let wants_live = self.wants_live_subtitles();
+        let config = self.live_inference_config();
+        let changed = self.last_live_config.as_ref() != Some(&config);
+        if !live_config_can_restart(changed, media_ready, has_audio, wants_live) {
+            return;
+        }
+        let Some(path) = self.current_video.clone() else {
+            return;
+        };
+
+        self.retire_live_inference();
+        self.inference_status = None;
+        self.reset_subtitles(self.clock.generation());
+        self.last_live_config = Some(config);
+        self.start_live_subtitles(&path);
+    }
+
     /// 即使暂停，也需要接收打开结果或呈现 Seek 后的首帧。
     #[must_use]
     pub fn needs_playback_preview(&self) -> bool {
@@ -218,6 +502,39 @@ impl PlayerController {
         }
         self.playback_completion = PlaybackCompletion::Delivered;
         true
+    }
+
+    /// 将自然结束且仍可顺序完成的会话转入单槽后台收尾状态。
+    pub fn finish_live_inference_after_playback(&mut self) -> bool {
+        if self.finishing_live_inference.is_some()
+            || !self
+                .live_inference
+                .as_ref()
+                .is_some_and(LiveInference::can_finish_in_background)
+        {
+            return false;
+        }
+        let Some(session) = self.live_inference.take() else {
+            return false;
+        };
+        self.finishing_live_inference = Some(FinishingLiveInference {
+            subtitle_pts_ms: subtitle_query_pts(self.clock.pts_ms(), self.subtitle_offset_ms),
+            session,
+        });
+        true
+    }
+
+    /// 在界面帧 tick 中推进旧媒体收尾，不向当前字幕索引发布结果。
+    pub fn poll_finishing_live_inference(&mut self) {
+        let Some(finishing) = &mut self.finishing_live_inference else {
+            return;
+        };
+        let _ = finishing.session.step(finishing.subtitle_pts_ms, i64::MAX);
+        if !finishing.session.should_retire_background_finish() {
+            return;
+        }
+        self.retire_finishing_live_inference();
+        self.reconfigure_live_inference();
     }
 
     pub fn open_video(&mut self, path: PathBuf) {
@@ -293,7 +610,7 @@ impl PlayerController {
             self.audio.set_volume(vol);
             self.audio.set_muted(muted);
             #[cfg(feature = "device-output")]
-            if self.use_device_audio && pipe.fallback_reason().is_none() {
+            if self.use_device_audio {
                 match DeviceAudioOutput::open(self.audio.spec(), self.clock.pts_ms()) {
                     Ok(output) => {
                         output.set_volume(vol);
@@ -302,16 +619,16 @@ impl PlayerController {
                         output.set_playing(self.clock.state() == PlaybackState::Playing);
                         self.device_audio = Some(output);
                     }
-                    Err(error) => eprintln!("无法打开音频输出设备：{error}"),
+                    Err(error) => {
+                        eprintln!("无法打开音频输出设备：{error}");
+                        self.device_recovery.failed();
+                    }
                 }
             }
         }
 
         self.audio.reset_for_seek(self.clock.pts_ms());
-        if self.wants_live_subtitles()
-            && pipe.fallback_reason().is_none()
-            && !pipe.info().audio_streams.is_empty()
-        {
+        if self.wants_live_subtitles() && !pipe.info().audio_streams.is_empty() {
             self.start_live_subtitles(path);
         }
 
@@ -325,21 +642,30 @@ impl PlayerController {
     }
 
     fn start_live_subtitles(&mut self, path: &Path) {
+        if self.finishing_live_inference.is_some() {
+            return;
+        }
+        self.last_live_config = Some(self.live_inference_config());
         match LiveInference::discover(
             path.to_path_buf(),
             self.clock.generation(),
             inference_seek_target(self.clock.pts_ms(), self.subtitle_offset_ms),
-            self.asr_model_override.clone(),
-            self.llm_model_override.clone(),
-            self.subtitle_languages,
-            self.glossary_path.as_deref(),
+            LiveSubtitleOptions {
+                asr_model_override: self.asr_model_override.clone(),
+                llm_model_override: self.llm_model_override.clone(),
+                subtitle_languages: self.subtitle_languages,
+                glossary_path: self.glossary_path.as_deref(),
+                vad_enabled: self.vad_enabled,
+            },
         ) {
             Ok(inference) => self.live_inference = Some(inference),
             Err(error) => self.inference_status = Some(format!("实时字幕不可用：{error}")),
         }
     }
 
-    fn wants_live_subtitles(&self) -> bool {
+    /// 当前字幕来源是否需要实时识别。
+    #[must_use]
+    pub fn wants_live_subtitles(&self) -> bool {
         self.subtitle_track == SubtitleTrack::Live
             || (self.subtitle_track == SubtitleTrack::Automatic && self.file_subtitles.is_empty())
     }
@@ -355,12 +681,7 @@ impl PlayerController {
     /// 返回当前解复用器提供的默认识别音轨信息。
     #[must_use]
     pub fn recognition_audio(&self) -> Option<&AudioStreamInfo> {
-        self.pipeline
-            .as_ref()
-            .filter(|pipe| pipe.fallback_reason().is_none())?
-            .info()
-            .audio_streams
-            .first()
+        self.pipeline.as_ref()?.info().audio_streams.first()
     }
 
     /// 返回当前媒体可切换的字幕来源。
@@ -373,8 +694,11 @@ impl PlayerController {
             return Vec::new();
         }
         let mut tracks = vec![SubtitleTrack::Automatic];
-        if pipe.fallback_reason().is_none() && self.recognition_audio().is_some() {
+        if self.recognition_audio().is_some() {
             tracks.push(SubtitleTrack::Live);
+        }
+        if !self.full_translation_subtitles.is_empty() {
+            tracks.push(SubtitleTrack::FullTranslation);
         }
         if !self.file_subtitles.is_empty() {
             tracks.push(SubtitleTrack::ExternalSrt);
@@ -398,18 +722,20 @@ impl PlayerController {
         }
         let had_live = self.wants_live_subtitles();
         let had_ass = self.wants_ass();
+        self.invalidate_full_translation();
         self.subtitle_track = track;
         if had_live != self.wants_live_subtitles() {
             self.retire_live_inference();
             self.inference_status = None;
             self.reset_subtitles(self.clock.generation());
-            if self.wants_live_subtitles()
-                && let Some(path) = self.current_video.clone()
-            {
-                self.start_live_subtitles(&path);
-            }
         } else if !had_live {
             self.reset_subtitles(self.clock.generation());
+        }
+        if self.wants_live_subtitles()
+            && self.live_inference.is_none()
+            && let Some(path) = self.current_video.clone()
+        {
+            self.start_live_subtitles(&path);
         }
         if had_ass != self.wants_ass() {
             self.refresh_overlay = self.overlay_frame.is_some();
@@ -433,6 +759,7 @@ impl PlayerController {
     /// 关闭当前媒体并停止音视频与实时字幕，保留播放器偏好和待写入的字幕缓存。
     pub fn close_video(&mut self) {
         self.release_playback();
+        self.retire_finishing_live_inference();
         self.clock.stop();
         let generation = self.clock.seek(0);
         self.audio_seek_floor = Pts::from_millis(0);
@@ -467,9 +794,13 @@ impl PlayerController {
         self.overlay_frame = None;
         self.refresh_overlay = false;
         self.retire_live_inference();
+        self.last_live_config = None;
+        self.invalidate_full_translation();
+        self.full_translation_subtitles.clear();
         #[cfg(feature = "device-output")]
         {
             self.device_audio = None;
+            self.device_recovery.after_media_release();
         }
     }
 
@@ -481,15 +812,20 @@ impl PlayerController {
         }
     }
 
+    fn retire_finishing_live_inference(&mut self) {
+        if let Some(mut finishing) = self.finishing_live_inference.take()
+            && let Some(cache) = finishing.session.take_cache_bridge()
+        {
+            self.retired_cache_writers.push(cache.retire());
+        }
+    }
+
     /// 有界等待桌面退出前已接受的字幕缓存写入完成。
     pub fn finish_inference_writes(&mut self) -> bool {
         const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
         let deadline = Instant::now() + FLUSH_TIMEOUT;
-        if let Some(inference) = &mut self.live_inference
-            && let Some(cache) = inference.take_cache_bridge()
-        {
-            self.retired_cache_writers.push(cache.retire());
-        }
+        self.retire_live_inference();
+        self.retire_finishing_live_inference();
         let writers = std::mem::take(&mut self.retired_cache_writers);
         let mut finished = true;
         for writer in writers {
@@ -510,14 +846,6 @@ impl PlayerController {
             .map_or(HwAccelBackend::Software, PlaybackPipeline::active_backend)
     }
 
-    /// 若当前处于媒体管线降级模式，返回降级原因摘要。
-    #[must_use]
-    pub fn pipeline_fallback_reason(&self) -> Option<&str> {
-        self.pipeline
-            .as_ref()
-            .and_then(PlaybackPipeline::fallback_reason)
-    }
-
     /// 返回当前字幕缓存或推理 Sidecar 的降级状态，供桌面状态栏展示。
     #[must_use]
     pub fn inference_status(&self) -> Option<String> {
@@ -525,6 +853,17 @@ impl PlayerController {
             .as_ref()
             .and_then(LiveInference::status)
             .or_else(|| self.inference_status.clone())
+    }
+
+    /// 返回当前推理问题涉及的组件，供界面显示本地化指引。
+    #[must_use]
+    pub fn inference_issues(&self) -> InferenceIssues {
+        let mut issues = self
+            .live_inference
+            .as_ref()
+            .map_or_else(InferenceIssues::default, LiveInference::issues);
+        issues.asr |= self.inference_status.is_some();
+        issues
     }
 
     /// 载入内置演示双语字幕时间轴（未打开外部字幕时用于预览实时字幕切换与播控联动）。
@@ -797,11 +1136,58 @@ impl PlayerController {
         delta_ms: i64,
     ) -> Result<bool, MediaError> {
         #[cfg(feature = "device-output")]
-        if let Some(output) = &mut self.device_audio {
-            let failed = output.has_failed();
-            let software_tail = if failed {
-                false
-            } else {
+        {
+            let failure = self.device_audio.as_ref().and_then(|output| {
+                if !output.has_failed() {
+                    return None;
+                }
+                let reason = if output.has_backend_failed() {
+                    "CPAL 后端报告流错误"
+                } else {
+                    "音频环形缓冲区写入失败"
+                };
+                Some((self.clock.pts_ms().max(output.pts_ms()), reason))
+            });
+            if let Some((anchor, reason)) = failure {
+                eprintln!("{reason}，将在退避后尝试恢复音频输出");
+                self.device_audio = None;
+                self.device_recovery.failed();
+                self.audio.reset_for_seek(anchor);
+                self.audio_seek_floor = Pts::from_millis(anchor);
+                self.audio_frames_queued = 0;
+                self.reset_video_tail();
+                seek_playback_pipeline(pipe, self.audio_seek_floor)?;
+                self.preview_pending = self.background_decode;
+            }
+
+            if self.device_audio.is_none()
+                && self.use_device_audio
+                && !pipe.info().audio_streams.is_empty()
+                && self.device_recovery.retry_due(delta_ms)
+            {
+                let anchor = self.clock.pts_ms();
+                match DeviceAudioOutput::open(self.audio.spec(), anchor) {
+                    Ok(output) => {
+                        output.set_volume(self.audio.volume());
+                        output.set_muted(self.audio.is_muted());
+                        output.set_playback_rate(self.clock.playback_rate());
+                        output.set_playing(self.clock.state() == PlaybackState::Playing);
+                        self.audio_seek_floor = Pts::from_millis(anchor);
+                        self.audio_frames_queued = 0;
+                        self.reset_video_tail();
+                        seek_playback_pipeline(pipe, self.audio_seek_floor)?;
+                        self.preview_pending = self.background_decode;
+                        self.device_audio = Some(output);
+                        eprintln!("音频设备流已恢复，继续从当前播放位置输出 PCM");
+                    }
+                    Err(error) => {
+                        eprintln!("音频设备流恢复失败：{error}");
+                        self.device_recovery.failed();
+                    }
+                }
+            }
+
+            if let Some(output) = &mut self.device_audio {
                 while let Some(chunk) = pipe.peek_audio_chunk() {
                     if !queue_timed_audio(
                         chunk,
@@ -814,26 +1200,16 @@ impl PlayerController {
                     }
                     let _ = pipe.pop_audio_chunk();
                 }
-                pipe.audio_finished() && !output.has_queued_audio()
-            };
-            let device_pts_ms = output.pts_ms();
-            if software_tail {
-                // 从本轮开始前的 PTS 补齐无声尾部，避免把设备已计时的采样重复累加。
-                self.advance_software_clock(self.clock.pts_ms(), delta_ms);
-            }
-            self.clock
-                .advance_to(self.clock.pts_ms().max(device_pts_ms));
-            if !failed {
+                let software_tail = pipe.audio_finished() && !output.has_queued_audio();
+                let device_pts_ms = output.pts_ms();
+                if software_tail {
+                    // 从本轮开始前的 PTS 补齐无声尾部，避免把设备已计时的采样重复累加。
+                    self.advance_software_clock(self.clock.pts_ms(), delta_ms);
+                }
+                self.clock
+                    .advance_to(self.clock.pts_ms().max(device_pts_ms));
                 return Ok(software_tail);
             }
-            self.device_audio = None;
-            self.audio.reset_for_seek(self.clock.pts_ms());
-            self.audio_seek_floor = Pts::from_millis(self.clock.pts_ms());
-            self.audio_frames_queued = 0;
-            self.reset_video_tail();
-            seek_playback_pipeline(pipe, self.audio_seek_floor)?;
-            self.preview_pending = self.background_decode;
-            eprintln!("音频设备流已失效，切换到软件时钟");
         }
 
         while let Some(chunk) = pipe.peek_audio_chunk() {
@@ -1007,6 +1383,18 @@ impl PlayerController {
         if let Some(output) = &mut self.device_audio {
             output.reset_for_seek(clamped);
         }
+        #[cfg(feature = "device-output")]
+        {
+            let has_audio = self
+                .pipeline
+                .as_ref()
+                .is_some_and(|pipe| !pipe.info().audio_streams.is_empty());
+            self.device_recovery.after_seek(
+                self.use_device_audio,
+                self.device_audio.is_some(),
+                has_audio,
+            );
+        }
         self.preview_pending = self.background_decode && self.pipeline.is_some();
         if let Some(pipe) = self.pipeline.as_mut()
             && let Err(error) = seek_playback_pipeline(pipe, Pts::from_millis(clamped))
@@ -1025,6 +1413,12 @@ impl PlayerController {
             SubtitleTrack::Automatic | SubtitleTrack::ExternalSrt
         ) {
             for mut segment in self.file_subtitles.iter().cloned() {
+                segment.generation = generation;
+                self.subtitles.insert(segment);
+            }
+        }
+        if self.subtitle_track == SubtitleTrack::FullTranslation {
+            for mut segment in self.full_translation_subtitles.iter().cloned() {
                 segment.generation = generation;
                 self.subtitles.insert(segment);
             }
@@ -1229,10 +1623,370 @@ mod tests {
     use std::{cell::Cell, rc::Rc};
 
     use aoidos_media::{DemuxRole, MediaDecoder, MediaInfo, Pts};
-    #[cfg(not(feature = "native-media"))]
     use aoidos_media::{HwAccelBackend, PixelFormat};
 
     use super::*;
+
+    #[test]
+    fn empty_autoplay_finish_slot_does_not_change_current_subtitles() {
+        let mut player = PlayerController::new();
+        let generation = player.clock.generation();
+        assert!(player.push_subtitle(SubtitleSegment {
+            start_ms: 0,
+            end_ms: 500,
+            source_text: "当前媒体".into(),
+            translated_text: None,
+            generation,
+        }));
+
+        assert!(!player.finish_live_inference_after_playback());
+        player.poll_finishing_live_inference();
+
+        assert_eq!(player.active_subtitles().len(), 1);
+        assert_eq!(player.active_subtitles()[0].source_text, "当前媒体");
+    }
+
+    #[cfg(feature = "device-output")]
+    #[test]
+    fn device_recovery_is_reset_by_rapid_seeks() {
+        let mut recovery = DeviceRecovery::new();
+        recovery.failed();
+        assert!(!recovery.retry_due(100), "250 ms 退避未到期时不应重开设备");
+        assert!(recovery.retry_due(150), "累计 250 ms 后允许一次受控重试");
+
+        recovery.failed();
+        assert_eq!(recovery.wait_ms, Some(500));
+        // 连续 Seek（由控制器对每次 Seek 调用 reset）开启新一轮有限恢复预算。
+        recovery.after_seek(true, true, true);
+        assert_eq!(recovery.attempts, 0, "已连接设备的 Seek 只重置旧代际");
+        assert_eq!(recovery.wait_ms, None);
+        assert!(!recovery.exhausted);
+        assert!(
+            !recovery.retry_due(10_000),
+            "Seek 后需先遇到新设备故障再安排重试"
+        );
+    }
+
+    #[cfg(feature = "device-output")]
+    #[test]
+    fn opening_stream_does_not_reset_budget_before_callback_failure() {
+        let mut recovery = DeviceRecovery::new();
+        recovery.failed();
+        assert!(recovery.retry_due(250), "首个退避到期后应尝试重开设备");
+        // 打开流成功后保持预算；若回调立即失败，只消耗下一次有限重试。
+        recovery.failed();
+        assert_eq!(recovery.wait_ms, Some(500));
+        assert_eq!(recovery.attempts, 2);
+        assert!(recovery.retry_due(500));
+        recovery.failed();
+        assert_eq!(recovery.wait_ms, Some(1_000));
+        assert_eq!(recovery.attempts, 3);
+        assert!(recovery.retry_due(1_000));
+        recovery.failed();
+        assert!(recovery.exhausted, "连续重开后回调失败仍须在三次预算内停止");
+        assert!(!recovery.retry_due(60_000));
+    }
+
+    #[cfg(feature = "device-output")]
+    #[test]
+    fn releasing_media_clears_old_retry_budget_before_opening_silent_media() {
+        let mut recovery = DeviceRecovery::new();
+        for delay_ms in [250, 500, 1_000] {
+            recovery.failed();
+            assert!(recovery.retry_due(delay_ms));
+        }
+        recovery.failed();
+        assert!(recovery.exhausted);
+
+        recovery.after_media_release();
+        recovery.after_seek(true, false, false);
+        assert_eq!(recovery.attempts, 0);
+        assert_eq!(recovery.wait_ms, None);
+        assert!(!recovery.exhausted);
+        assert!(
+            !recovery.retry_due(60_000),
+            "无音轨媒体不能继承旧片重开任务"
+        );
+    }
+
+    #[cfg(feature = "device-output")]
+    #[test]
+    fn device_recovery_stops_after_three_throttled_attempts() {
+        let mut recovery = DeviceRecovery::new();
+        for (attempt, delay_ms) in [250, 500, 1_000].into_iter().enumerate() {
+            recovery.failed();
+            assert_eq!(recovery.wait_ms, Some(delay_ms));
+            assert!(
+                recovery.retry_due(delay_ms),
+                "第 {attempt} 次退避到期后应允许重试"
+            );
+        }
+        recovery.failed();
+        assert!(recovery.exhausted, "第四次失败后应停止自动重开");
+        assert_eq!(recovery.wait_ms, None);
+        assert!(!recovery.retry_due(60_000), "永久失败状态不得持续尝试重开");
+    }
+
+    #[cfg(feature = "device-output")]
+    #[test]
+    fn seek_restarts_bounded_retries_after_exhaustion_only_for_media_with_audio() {
+        let mut recovery = DeviceRecovery::new();
+        for delay_ms in [250, 500, 1_000] {
+            recovery.failed();
+            assert!(recovery.retry_due(delay_ms), "本轮退避应允许受控重试");
+        }
+        recovery.failed();
+        assert!(recovery.exhausted, "设备持续失败后本轮预算应耗尽");
+
+        recovery.after_seek(true, false, true);
+        assert!(!recovery.exhausted, "有效音频媒体的 Seek 应开启新一轮预算");
+        assert_eq!(recovery.attempts, 1);
+        assert_eq!(recovery.wait_ms, Some(250));
+        assert!(!recovery.retry_due(100), "新一轮重试仍需经过退避");
+
+        recovery.after_seek(true, false, false);
+        assert_eq!(recovery.attempts, 0, "没有音轨时不应创建重开尝试");
+        assert_eq!(recovery.wait_ms, None);
+        assert!(!recovery.exhausted);
+        assert!(!recovery.retry_due(10_000));
+    }
+
+    #[test]
+    fn live_setting_changes_preserve_playback_clock_and_only_allow_ready_live_sessions() {
+        let mut player = PlayerController::new();
+        player.clock.play();
+        player.clock.seek(4_321);
+        player.clock.pause();
+        player.clock.set_playback_rate(1.5);
+        let generation = player.clock.generation();
+
+        player.apply_live_settings(None, None, "ja", "en", false);
+
+        assert_eq!(player.pts_ms(), 4_321, "更新配置不能 seek 播放时钟");
+        assert_eq!(
+            player.clock.generation(),
+            generation,
+            "更新配置不能改变播放代际"
+        );
+        assert_eq!(
+            player.state(),
+            PlaybackState::Paused,
+            "更新配置不能改变播放状态"
+        );
+        assert_eq!(player.playback_rate(), 1.5, "更新配置不能改变播放速度");
+        assert!(player.live_inference.is_none(), "未打开媒体时不启动 Worker");
+        assert!(player.last_live_config.is_none());
+
+        assert!(live_config_can_restart(true, true, true, true));
+        assert!(
+            !live_config_can_restart(false, true, true, true),
+            "配置未变化时不重启"
+        );
+        assert!(
+            !live_config_can_restart(true, false, true, true),
+            "媒体打开中不启动 Worker"
+        );
+        assert!(
+            !live_config_can_restart(true, true, false, true),
+            "无音轨不启动 Worker"
+        );
+        assert!(
+            !live_config_can_restart(true, true, true, false),
+            "外部或关闭字幕不启动 Worker"
+        );
+
+        let unavailable = LiveInferenceConfig {
+            asr_model: Some(PathBuf::from("recommended-asr.gguf")),
+            llm_model: Some(PathBuf::from("recommended-llm.gguf")),
+            asr_model_available: false,
+            llm_model_available: false,
+            source_language: "auto",
+            target_language: "zh",
+            vad_enabled: Some(true),
+        };
+        let mut installed = unavailable.clone();
+        installed.asr_model_available = true;
+        assert_ne!(
+            unavailable, installed,
+            "相同推荐路径从缺失变为已安装也必须使推理身份变化"
+        );
+    }
+
+    #[test]
+    fn full_translation_replaces_progressive_subtitles_survives_seek_and_rejects_stale_results()
+    -> Result<(), String> {
+        let mut player = PlayerController::new();
+        player.current_video = Some(PathBuf::from("full-translation.mkv"));
+        player.pipeline = Some(PlaybackPipeline::from_decoders(
+            Box::new(echo_media::SyntheticMediaDecoder::new(
+                DemuxRole::Playback,
+                2,
+                2,
+                3_000,
+            )),
+            None,
+            DualDemuxConfig::default(),
+        ));
+        player.subtitle_track = SubtitleTrack::Live;
+        player.clock.play();
+        player.clock.advance_to(1_000);
+        let generation = player.clock.generation();
+        assert!(player.push_subtitle(SubtitleSegment {
+            start_ms: 900,
+            end_ms: 1_100,
+            source_text: "progressive".into(),
+            translated_text: None,
+            generation,
+        }));
+
+        let (epoch, path) = player.begin_full_translation()?;
+        assert_eq!(path, PathBuf::from("full-translation.mkv"));
+        assert!(player.live_inference.is_none());
+        assert_eq!(player.pts_ms(), 1_000, "启动后台任务不能 seek");
+        assert_eq!(
+            player.state(),
+            PlaybackState::Playing,
+            "启动后台任务不能暂停"
+        );
+        assert_eq!(player.active_subtitles()[0].source_text, "progressive");
+
+        assert!(player.apply_full_translation(
+            epoch,
+            vec![SubtitleSegment {
+                start_ms: 500,
+                end_ms: 1_500,
+                source_text: "whole-film".into(),
+                translated_text: Some("整片字幕".into()),
+                generation,
+            }],
+        ));
+        assert_eq!(player.subtitle_track(), SubtitleTrack::FullTranslation);
+        let displayed = player.active_subtitles();
+        assert_eq!(displayed.len(), 1, "完整结果替换渐进字幕");
+        assert_eq!(displayed[0].source_text, "whole-film");
+        assert_eq!(displayed[0].translated_text.as_deref(), Some("整片字幕"));
+
+        player.seek_ms(750);
+        let displayed_after_seek = player.active_subtitles();
+        assert_eq!(
+            displayed_after_seek.len(),
+            1,
+            "Seek 后完整字幕仍在当前时间轴显示"
+        );
+        assert_eq!(displayed_after_seek[0].source_text, "whole-film");
+
+        let stale_epoch = player.full_translation_epoch();
+        player.select_subtitle_track(SubtitleTrack::Off);
+        assert!(!player.apply_full_translation(
+            stale_epoch,
+            vec![SubtitleSegment {
+                start_ms: 0,
+                end_ms: 2_000,
+                source_text: "stale".into(),
+                translated_text: None,
+                generation,
+            }],
+        ));
+        assert_eq!(player.subtitle_track(), SubtitleTrack::Off);
+        Ok(())
+    }
+
+    #[test]
+    fn changing_to_live_subtitles_expires_a_pending_full_translation() -> Result<(), String> {
+        for starting_track in [SubtitleTrack::Off, SubtitleTrack::ExternalSrt] {
+            let mut player = PlayerController::new();
+            player.current_video = Some(PathBuf::from("cancel-full-translation.mkv"));
+            player.pipeline = Some(PlaybackPipeline::from_decoders(
+                Box::new(echo_media::SyntheticMediaDecoder::new(
+                    DemuxRole::Playback,
+                    2,
+                    2,
+                    3_000,
+                )),
+                None,
+                DualDemuxConfig::default(),
+            ));
+            player.subtitle_track = starting_track;
+            player.asr_model_override = Some(PathBuf::from(
+                "/non-existent-full-translation-test-model.gguf",
+            ));
+            if starting_track == SubtitleTrack::ExternalSrt {
+                player.file_subtitles.push(SubtitleSegment {
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    source_text: "外部字幕".into(),
+                    translated_text: None,
+                    generation: player.clock.generation(),
+                });
+            }
+
+            let (pending_epoch, _) = player.begin_full_translation()?;
+            player.select_subtitle_track(SubtitleTrack::Live);
+            assert_ne!(
+                player.full_translation_epoch(),
+                pending_epoch,
+                "切换到 Live 必须使挂起的整片结果过期"
+            );
+            assert_eq!(player.subtitle_track(), SubtitleTrack::Live);
+            assert!(
+                !player.apply_full_translation(
+                    pending_epoch,
+                    vec![SubtitleSegment {
+                        start_ms: 0,
+                        end_ms: 2_000,
+                        source_text: "过期整片结果".into(),
+                        translated_text: Some("stale".into()),
+                        generation: player.clock.generation(),
+                    }],
+                ),
+                "用户改选 Live 后不得应用旧批次结果"
+            );
+            assert!(player.full_translation_subtitles.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn switching_between_live_and_automatic_resumes_live_after_batch_retirement()
+    -> Result<(), String> {
+        let mut player = PlayerController::new();
+        player.current_video = Some(PathBuf::from("resume-live-after-batch.mkv"));
+        player.pipeline = Some(PlaybackPipeline::from_decoders(
+            Box::new(echo_media::SyntheticMediaDecoder::new(
+                DemuxRole::Playback,
+                2,
+                2,
+                3_000,
+            )),
+            None,
+            DualDemuxConfig::default(),
+        ));
+        player.subtitle_track = SubtitleTrack::Live;
+        player.asr_model_override = Some(PathBuf::from(
+            "/non-existent-full-translation-test-model.gguf",
+        ));
+
+        let (pending_epoch, _) = player.begin_full_translation()?;
+        player.select_subtitle_track(SubtitleTrack::Automatic);
+
+        assert_ne!(player.full_translation_epoch(), pending_epoch);
+        assert_eq!(player.subtitle_track(), SubtitleTrack::Automatic);
+        assert!(
+            player.last_live_config.is_some(),
+            "Automatic 与 Live 同为实时来源时，已退休的 Worker 也要从当前位置重新启动"
+        );
+        assert!(!player.apply_full_translation(
+            pending_epoch,
+            vec![SubtitleSegment {
+                start_ms: 0,
+                end_ms: 2_000,
+                source_text: "过期整片结果".into(),
+                translated_text: Some("stale".into()),
+                generation: player.clock.generation(),
+            }],
+        ));
+        Ok(())
+    }
 
     #[test]
     fn model_path_overrides_are_retained_for_later_video_opens() {
@@ -1511,12 +2265,9 @@ mod tests {
         assert!(matches!(player.step_playback(33, 320, 180), Ok(None)));
         assert_eq!(attempts.get(), 1);
 
-        #[cfg(not(feature = "native-media"))]
-        {
-            player.open_video(PathBuf::from("sample.mkv"));
-            assert_eq!(player.playback_error(), None);
-            assert_eq!(player.state(), PlaybackState::Playing);
-        }
+        player.open_video(PathBuf::from("sample.mkv"));
+        assert!(player.playback_error().is_some());
+        assert_eq!(player.state(), PlaybackState::Stopped);
     }
 
     #[cfg(feature = "native-media")]
@@ -1586,13 +2337,46 @@ mod tests {
         assert!(MAIN_SLINT_UI.contains("EchoMainWindow"));
     }
 
-    #[cfg(not(feature = "native-media"))]
+    #[cfg(unix)]
     #[test]
-    fn player_controller_coordinates_seek_subtitles_and_frame_presentation() {
+    fn startup_media_path_preserves_non_utf8_arguments() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let path = OsString::from_vec(b"movie-\xff.mkv".to_vec());
+        assert_eq!(
+            resolve_launch_mode_os([path.clone()]),
+            Ok(LaunchMode::DesktopGui {
+                initial_video: Some(PathBuf::from(path)),
+            })
+        );
+    }
+
+    #[test]
+    fn player_controller_coordinates_seek_subtitles_and_frame_presentation()
+    -> Result<(), aoidos_media::MediaError> {
+        let path = PathBuf::from("injected-demo-fixture.mkv");
         let mut player = PlayerController::new();
-        player.open_video(PathBuf::from("sample.mkv"));
+        let mut pipeline = PlaybackPipeline::from_decoders(
+            Box::new(echo_media::SyntheticMediaDecoder::new(
+                aoidos_media::DemuxRole::Playback,
+                8,
+                8,
+                180_000,
+            )),
+            Some(Box::new(echo_media::SyntheticMediaDecoder::new(
+                aoidos_media::DemuxRole::AiPrefetch,
+                8,
+                8,
+                180_000,
+            ))),
+            DualDemuxConfig::default(),
+        );
+        pipeline.pump_playback()?;
+        player.current_video = Some(path.clone());
+        player.clock.play();
+        player.pipeline = Some(pipeline);
         assert_eq!(player.state(), PlaybackState::Playing);
-        assert_eq!(player.current_video(), Some(&PathBuf::from("sample.mkv")));
+        assert_eq!(player.current_video(), Some(&path));
 
         let gen_id = player.seek_ms(2_000);
         assert!(player.prefetch_target_ms() >= 17_000);
@@ -1628,6 +2412,7 @@ mod tests {
         assert!(stepped.is_some());
         assert!(player.pts_ms() >= 2_000);
         assert_eq!(player.active_backend(), HwAccelBackend::Software);
+        Ok(())
     }
 
     #[cfg(feature = "native-media")]
@@ -1653,11 +2438,6 @@ mod tests {
         for codec in codecs {
             let mut player = PlayerController::new();
             player.open_video(fixtures.join(format!("{codec}.mkv")));
-            assert!(
-                player.pipeline_fallback_reason().is_none(),
-                "{codec} 应打开原生解码器"
-            );
-
             let mut presented = 0;
             for _ in 0..30 {
                 if let Some((width, height)) =
@@ -1713,7 +2493,6 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(16));
             }
             assert_eq!(played, 5, "{codec} 后台解码应连续呈现画面");
-            assert!(player.pipeline_fallback_reason().is_none());
 
             player.toggle_play_pause();
             player.seek_ms(1_000);

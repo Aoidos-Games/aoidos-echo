@@ -12,7 +12,8 @@
 
 | 入口 | 语义 | 状态 |
 | --- | --- | --- |
-| `cargo run` / `cargo echo` | 启动 `aoidos-echo` 桌面端窗口（传 `sub` / `models` / `--version` 时直通无头 CLI）。 | 已实现 |
+| `cargo echo [-- <视频路径>]` | 检查已安装的媒体 SDK，配置链接和运行库目录后启动原生桌面播放器。`models`、`--version` 和 `--help` 支持无 SDK 运行，`sub` 在媒体 SDK 可用时启用原生媒体。 | 已实现 |
+| `cargo run [--features native-media]` | 直接运行桌面开发构建。默认构建支持无 SDK 的界面开发和测试。开启 `native-media` 后需提供[原生 SDK 环境](../architecture/ai-pipeline/README.md#运行离线推理)。 | 已实现 |
 | `cargo echo-cli [args]` | 运行独立零 GUI 无头二进制 `aoidos-echo-cli`。 | 已实现 |
 | `cargo xtask fetch-sdk [--target <t>] [--package <name>] [--from-file <path> \| --base-url <url>] [--cache-dir <dir>]` | 校验 `sdk-lock.toml`（含 `abi_major`）及归档 SHA-256，安装到 `.toolchain/sdk/<target>/`。指定包名会从 SDK Release 拉取该包，其他包保留。指定缓存目录时，先校验已有归档，摘要不符则重新下载。同一缓存归档和同一安装目标分别互斥，下载与等待锁各有 15 分钟上限。 | 已实现 |
 | `cargo format [--check]` | 运行 `cargo fmt` 检查或格式化 Rust 源码。 | 已实现 |

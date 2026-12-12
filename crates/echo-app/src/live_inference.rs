@@ -11,7 +11,7 @@ use echo_core::SubtitleSegment;
 use echo_inference::cache::{CacheKey, CacheSnapshot, SubtitleCache};
 use echo_inference::{
     AsrSegment, AsrSession, InferenceError, LlmSession, SourceLanguage, TranslationRequest,
-    WorkerFactory, load_glossary,
+    WorkerFactory, is_model_available, load_glossary,
 };
 use echo_ipc::{RetryPolicy, RetryWait, SidecarCancellation};
 use echo_media::{AsrAudioBatch, BackgroundAsrPrefetch};
@@ -265,6 +265,7 @@ struct Worker<I, O> {
     control: Arc<Control>,
     busy: bool,
     disabled: bool,
+    vad_unsupported: bool,
     backend: Arc<Mutex<Option<String>>>,
 }
 
@@ -383,6 +384,9 @@ impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
                             if state.generation.load(Ordering::Acquire) != job.generation {
                                 break Ok(None);
                             }
+                            if error.is_vad_unsupported() {
+                                break Err(error);
+                            }
                             if let Some((component, status)) = &observed_status {
                                 set_status(
                                     status,
@@ -433,6 +437,7 @@ impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
             control,
             busy: false,
             disabled: false,
+            vad_unsupported: false,
             backend,
         })
     }
@@ -459,8 +464,11 @@ impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
 }
 
 impl<I, O> Worker<I, O> {
-    fn seek(&self, generation: u64) {
+    fn seek(&mut self, generation: u64) {
         self.control.generation.store(generation, Ordering::Release);
+        if !self.vad_unsupported {
+            self.disabled = false;
+        }
         let handle = self
             .control
             .active
@@ -486,6 +494,14 @@ struct Translation {
 
 type TranslateWorker = Worker<Translation, Vec<SubtitleSegment>>;
 
+pub(crate) struct LiveSubtitleOptions<'a> {
+    pub(crate) asr_model_override: Option<PathBuf>,
+    pub(crate) llm_model_override: Option<PathBuf>,
+    pub(crate) subtitle_languages: Option<(&'a str, &'a str)>,
+    pub(crate) glossary_path: Option<&'a Path>,
+    pub(crate) vad_enabled: bool,
+}
+
 pub(crate) struct LiveInference {
     asr: Worker<AsrAudioBatch, Vec<AsrSegment>>,
     llm: Option<TranslateWorker>,
@@ -500,6 +516,7 @@ pub(crate) struct LiveInference {
     seek_ms: i64,
     cache: Option<CacheBridge>,
     cache_loaded: bool,
+    cache_usable: bool,
     cached_completed: Vec<(i64, i64)>,
     cache_pending: Vec<(i64, i64)>,
     cached_segments: Vec<SubtitleSegment>,
@@ -507,6 +524,7 @@ pub(crate) struct LiveInference {
     asr_window: Option<(u64, i64, i64)>,
     llm_window: Option<(u64, i64, i64)>,
     cache_finished_at_load: bool,
+    translation_recovery_needed: bool,
     sequential_from_zero: bool,
     export_queued: bool,
     export_base: PathBuf,
@@ -518,25 +536,25 @@ impl LiveInference {
         path: PathBuf,
         generation: u64,
         seek_ms: i64,
-        asr_model_override: Option<PathBuf>,
-        llm_model_override: Option<PathBuf>,
-        subtitle_languages: Option<(&str, &str)>,
-        glossary_path: Option<&Path>,
+        options: LiveSubtitleOptions<'_>,
     ) -> Result<Self, String> {
         let discovered = WorkerFactory::discover().map_err(|error| error.to_string())?;
         let mut config = discovered.config().clone();
         // 显式环境变量仍优先于用户设置；未指定环境路径时才采用保存的本地模型。
         if std::env::var_os("AOIDOS_ASR_MODEL").is_none()
-            && let Some(path) = asr_model_override
+            && let Some(path) = options.asr_model_override
         {
             config.asr.model = path;
         }
         if std::env::var_os("AOIDOS_LLM_MODEL").is_none()
-            && let Some(path) = llm_model_override
+            && let Some(path) = options.llm_model_override
         {
             config.llm.model = path;
         }
-        let (source, target) = subtitle_languages.unwrap_or(("auto", "zh"));
+        if std::env::var_os("AOIDOS_ASR_VAD_MODE").is_none() {
+            config.asr.vad_enabled = options.vad_enabled;
+        }
+        let (source, target) = options.subtitle_languages.unwrap_or(("auto", "zh"));
         if std::env::var_os("AOIDOS_ASR_SOURCE_LANGUAGE").is_none() {
             config.asr.source_language = if source == "auto" {
                 SourceLanguage::Auto
@@ -545,8 +563,11 @@ impl LiveInference {
             };
         }
         let factory = WorkerFactory::new(config);
-        if !factory.config().asr.model.is_file() {
-            return Err("ASR 模型不可用，继续普通视频播放".into());
+        if !is_model_available(&factory.config().asr.model) {
+            return Err(format!(
+                "ASR 模型不可用：{}。视频仍可播放；请在「设置 → 离线 AI」安装并选择语音识别模型，或配置 AOIDOS_ASR_MODEL 后重新打开视频。",
+                factory.config().asr.model.display()
+            ));
         }
         // 媒体探测期间可能已 Seek，让预读线程观察到首次异步定位的代际变化。
         let initial_generation = if seek_ms > 0 {
@@ -564,7 +585,7 @@ impl LiveInference {
         let glossary = glossary_override
             .as_deref()
             .map(Path::new)
-            .or_else(|| glossary_path.filter(|path| path.is_file()))
+            .or_else(|| options.glossary_path.filter(|path| path.is_file()))
             .and_then(|path| load_glossary(path).map_err(|err| eprintln!("{err}")).ok())
             .unwrap_or_default();
         let status = Arc::new(Mutex::new(BTreeMap::new()));
@@ -580,7 +601,7 @@ impl LiveInference {
             AsrSession::backend,
         )
         .map_err(|error| format!("启动 ASR 工作线程失败：{error}"))?;
-        let llm = if factory.config().llm.model.is_file() {
+        let llm = if is_model_available(&factory.config().llm.model) {
             match Worker::start_reported(
                 "echo-translate",
                 "LLM",
@@ -604,7 +625,10 @@ impl LiveInference {
             set_status(
                 &status,
                 "LLM",
-                Some("未选择已安装的翻译模型，继续生成原文字幕".into()),
+                Some(format!(
+                    "未选择已安装的翻译模型，继续生成原文字幕；请在「设置 → 离线 AI」安装并选择翻译模型，或配置 AOIDOS_LLM_MODEL 后重新打开视频（当前路径：{}）",
+                    factory.config().llm.model.display()
+                )),
             );
             None
         };
@@ -657,6 +681,7 @@ impl LiveInference {
             seek_ms: 0,
             cache,
             cache_loaded: false,
+            cache_usable: false,
             cached_completed: Vec::new(),
             cache_pending: Vec::new(),
             cached_segments: Vec::new(),
@@ -664,6 +689,7 @@ impl LiveInference {
             asr_window: None,
             llm_window: None,
             cache_finished_at_load: false,
+            translation_recovery_needed: false,
             sequential_from_zero: seek_ms == 0,
             export_queued: false,
             export_base,
@@ -676,13 +702,19 @@ impl LiveInference {
     pub(crate) fn seek(&mut self, generation: u64, seek_ms: i64) {
         self.generation = generation;
         self.seek_ms = seek_ms;
-        if seek_ms != 0 {
-            self.sequential_from_zero = false;
-        }
         self.asr.seek(generation);
         self.prefetch.seek(generation, seek_ms);
-        if let Some(llm) = &self.llm {
+        if let Some(llm) = &mut self.llm {
             llm.seek(generation);
+        }
+        if seek_ms != 0 {
+            self.sequential_from_zero = false;
+        } else if !self.asr.disabled
+            && !self.asr.vad_unsupported
+            && !self.llm.as_ref().is_some_and(|worker| worker.disabled)
+            && !self.export_queued
+        {
+            self.sequential_from_zero = true;
         }
         self.translations.clear();
         self.context.clear();
@@ -700,31 +732,46 @@ impl LiveInference {
         }
         let Some(cache) = &self.cache else {
             self.cache_loaded = true;
+            self.cache_usable = false;
             return;
         };
         match cache.ready.try_recv() {
             Ok(Ok(bootstrap)) => {
+                self.cache_usable = true;
                 self.cached_completed = bootstrap.snapshot.completed;
                 normalize_ranges(&mut self.cached_completed);
-                self.cached_segments = bootstrap.snapshot.segments;
                 self.cache_finished_at_load = bootstrap.snapshot.finished;
+                self.translation_recovery_needed = self.cache_finished_at_load
+                    && self.llm.is_some()
+                    && bootstrap
+                        .snapshot
+                        .segments
+                        .iter()
+                        .any(|segment| segment.translated_text.is_none());
+                self.cached_segments = bootstrap.snapshot.segments;
                 self.cache_loaded = true;
                 self.restore_cached_for_generation(self.generation, self.seek_ms);
             }
-            Ok(Err(_)) | Err(TryRecvError::Disconnected) => self.cache_loaded = true,
+            Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                self.cache_loaded = true;
+                self.cache_usable = false;
+            }
             Err(TryRecvError::Empty) => {}
         }
     }
 
     fn restore_cached_for_generation(&mut self, generation: u64, seek_ms: i64) {
         self.restored.clear();
-        self.translations.clear();
+        restore_translation_candidates(
+            &mut self.translations,
+            &self.cached_segments,
+            generation,
+            seek_ms,
+            self.llm.is_some(),
+        );
         for cached in &self.cached_segments {
             let mut segment = cached.clone();
             segment.generation = generation;
-            if segment.translated_text.is_none() && segment.end_ms > seek_ms {
-                self.translations.push_back(segment.clone());
-            }
             self.restored.push_back(segment);
         }
     }
@@ -750,6 +797,18 @@ impl LiveInference {
         })
     }
 
+    pub(crate) fn issues(&self) -> crate::InferenceIssues {
+        self.status.lock().map_or_else(
+            |_| crate::InferenceIssues::default(),
+            |status| crate::InferenceIssues {
+                asr: status.contains_key("ASR"),
+                translation: status.contains_key("LLM"),
+                cache: status.contains_key("缓存"),
+                vad_unsupported: self.asr.vad_unsupported,
+            },
+        )
+    }
+
     /// 返回已加载或已确认写入 SQLite 的识别窗口范围。
     pub(crate) fn timeline_ranges(&self) -> &[(i64, i64)] {
         &self.cached_completed
@@ -767,6 +826,29 @@ impl LiveInference {
 
     pub(crate) fn take_cache_bridge(&mut self) -> Option<CacheBridge> {
         self.cache.take()
+    }
+
+    pub(crate) fn can_finish_in_background(&self) -> bool {
+        background_finish_allowed(
+            self.sequential_from_zero,
+            self.cache.is_some(),
+            self.export_queued,
+            self.asr.disabled,
+            self.asr.vad_unsupported,
+            self.llm.as_ref().is_some_and(|worker| worker.disabled),
+            self.cache.as_ref().is_some_and(CacheBridge::has_failed),
+        )
+    }
+
+    pub(crate) fn should_retire_background_finish(&self) -> bool {
+        self.export_queued
+            || !self.sequential_from_zero
+            || self.asr.disabled
+            || self.asr.vad_unsupported
+            || self.llm.as_ref().is_some_and(|worker| worker.disabled)
+            || self.cache.as_ref().is_some_and(CacheBridge::has_failed)
+            || (self.cache_loaded && !self.cache_usable)
+            || (self.cache_finished_at_load && !self.translation_recovery_needed)
     }
 
     pub(crate) fn step(
@@ -875,10 +957,10 @@ impl LiveInference {
                     })
                 })
                 .collect();
-            if !translated.is_empty()
-                && let Some(cache) = &self.cache
-            {
-                if !cache.save_translations(translated.clone()) {
+            if !translated.is_empty() {
+                if let Some(cache) = &self.cache
+                    && !cache.save_translations(translated.clone())
+                {
                     set_status(
                         &self.status,
                         "缓存",
@@ -888,9 +970,13 @@ impl LiveInference {
                 merge_cached_segments(&mut self.cached_segments, &translated);
             }
             if !llm.busy
+                && !llm.disabled
                 && (self.parallel_workers || !self.asr.busy)
-                && let Some(segments) =
-                    take_current_translation_batch(&mut self.translations, subtitle_pts_ms)
+                && let Some(segments) = take_current_translation_batch(
+                    &mut self.translations,
+                    subtitle_pts_ms,
+                    self.sequential_from_zero && self.prefetch.reached_eof(),
+                )
             {
                 let lines: Vec<_> = segments.iter().map(|seg| seg.source_text.clone()).collect();
                 let mut request = TranslationRequest::new(
@@ -916,6 +1002,7 @@ impl LiveInference {
         let translation_busy = self.llm.as_ref().is_some_and(|llm| llm.busy);
         if self.cache_loaded
             && !self.asr.busy
+            && !self.asr.disabled
             && (self.parallel_workers || !translation_busy)
             && let Some(result) = self.prefetch.poll(prefetch_target_ms)
         {
@@ -937,12 +1024,34 @@ impl LiveInference {
                 }
                 Err(err) => {
                     self.sequential_from_zero = false;
-                    eprintln!("AI 音频预读失败：{err}");
+                    set_status(
+                        &self.status,
+                        "ASR",
+                        Some(format!(
+                            "无法读取可用于语音识别的音频：{err}。请检查媒体音轨，或重新打开文件。"
+                        )),
+                    );
                 }
             }
         }
         if self.cache_loaded
-            && !self.cache_finished_at_load
+            && self.sequential_from_zero
+            && self.prefetch.reached_eof()
+            && !self.asr.busy
+            && !self.asr.disabled
+            && self.translations.is_empty()
+            && let Some(llm) = self.llm.as_ref()
+            && !llm.busy
+            && !llm.disabled
+        {
+            enqueue_missing_translations(
+                &mut self.translations,
+                &self.cached_segments,
+                self.generation,
+            );
+        }
+        if self.cache_loaded
+            && (!self.cache_finished_at_load || self.translation_recovery_needed)
             && !self.export_queued
             && self.sequential_from_zero
             && self.prefetch.reached_eof()
@@ -966,6 +1075,7 @@ impl LiveInference {
                     .complete_and_publish(self.cached_segments.clone(), self.export_base.clone())
             {
                 self.export_queued = true;
+                self.translation_recovery_needed = false;
             }
         }
         (original, translated, replaced_windows)
@@ -975,13 +1085,81 @@ impl LiveInference {
 fn take_current_translation_batch(
     translations: &mut VecDeque<SubtitleSegment>,
     pts_ms: i64,
+    keep_expired: bool,
 ) -> Option<Vec<SubtitleSegment>> {
-    translations.retain(|segment| segment.end_ms > pts_ms);
+    if !keep_expired {
+        translations.retain(|segment| segment.end_ms > pts_ms);
+    }
     if translations.is_empty() {
         return None;
     }
     let count = translations.len().min(4);
     Some(translations.drain(..count).collect())
+}
+
+fn background_finish_allowed(
+    sequential_from_zero: bool,
+    has_cache: bool,
+    export_queued: bool,
+    asr_failed: bool,
+    vad_unsupported: bool,
+    llm_failed: bool,
+    cache_failed: bool,
+) -> bool {
+    sequential_from_zero
+        && has_cache
+        && !export_queued
+        && !asr_failed
+        && !vad_unsupported
+        && !llm_failed
+        && !cache_failed
+}
+
+fn restore_translation_candidates(
+    translations: &mut VecDeque<SubtitleSegment>,
+    cached: &[SubtitleSegment],
+    generation: u64,
+    seek_ms: i64,
+    llm_available: bool,
+) {
+    translations.clear();
+    if llm_available {
+        translations.extend(
+            cached
+                .iter()
+                .filter(|segment| segment.translated_text.is_none() && segment.end_ms > seek_ms)
+                .cloned()
+                .map(|mut segment| {
+                    segment.generation = generation;
+                    segment
+                }),
+        );
+    }
+}
+
+fn enqueue_missing_translations(
+    translations: &mut VecDeque<SubtitleSegment>,
+    cached: &[SubtitleSegment],
+    generation: u64,
+) {
+    for segment in cached
+        .iter()
+        .filter(|segment| segment.translated_text.is_none())
+    {
+        if translations.len() >= 64 {
+            break;
+        }
+        let queued = translations.iter().any(|queued| {
+            queued.start_ms == segment.start_ms
+                && queued.end_ms == segment.end_ms
+                && queued.source_text == segment.source_text
+        });
+        if !queued {
+            let mut segment = segment.clone();
+            segment.generation = generation;
+            translations.push_back(segment);
+        }
+    }
 }
 
 fn merge_cached_segments(target: &mut Vec<SubtitleSegment>, incoming: &[SubtitleSegment]) {
@@ -1088,6 +1266,7 @@ fn current_reply<I: Send + 'static, O: Send + 'static>(
         Err(err) => {
             eprintln!("字幕推理失败：{err}");
             worker.disabled = true;
+            worker.vad_unsupported = err.is_vad_unsupported();
             None
         }
     }
@@ -1128,6 +1307,81 @@ mod tests {
         assert_eq!(ranges, [(10, 100), (110, 220)]);
         assert!(!ranges_cover(ranges.iter(), 20, 120));
         assert!(ranges_cover(ranges.iter().chain(&[(101, 109)]), 20, 120));
+    }
+
+    #[test]
+    fn background_finish_requires_sequential_cache_and_healthy_workers() {
+        assert!(!background_finish_allowed(
+            false, true, false, false, false, false, false,
+        ));
+        assert!(!background_finish_allowed(
+            true, false, false, false, false, false, false,
+        ));
+        for (asr_failed, vad_unsupported, llm_failed, cache_failed) in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            assert!(!background_finish_allowed(
+                true,
+                true,
+                false,
+                asr_failed,
+                vad_unsupported,
+                llm_failed,
+                cache_failed,
+            ));
+        }
+        assert!(background_finish_allowed(
+            true, true, false, false, false, false, false,
+        ));
+    }
+
+    #[test]
+    fn restoring_asr_only_cache_does_not_queue_unconsumable_translations() {
+        let cached = vec![SubtitleSegment {
+            start_ms: 100,
+            end_ms: 300,
+            source_text: "缓存原文".into(),
+            translated_text: None,
+            generation: 3,
+        }];
+        let mut queue = VecDeque::new();
+
+        restore_translation_candidates(&mut queue, &cached, 4, 0, false);
+        assert!(queue.is_empty(), "没有 LLM 时恢复不得留下无人消费的任务");
+
+        restore_translation_candidates(&mut queue, &cached, 4, 0, true);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].generation, 4);
+    }
+
+    #[test]
+    fn eof_translation_backlog_refills_after_the_live_queue_limit() {
+        let mut cached: Vec<_> = (0..65)
+            .map(|index| SubtitleSegment {
+                start_ms: index * 1_000,
+                end_ms: index * 1_000 + 500,
+                source_text: format!("字幕 {index}"),
+                translated_text: None,
+                generation: 1,
+            })
+            .collect();
+        let mut queue = VecDeque::new();
+
+        enqueue_missing_translations(&mut queue, &cached, 2);
+        assert_eq!(queue.len(), 64, "待翻译队列保持有界");
+        assert!(queue.iter().all(|segment| segment.generation == 2));
+
+        for segment in &mut cached[..64] {
+            segment.translated_text = Some("已译".into());
+        }
+        queue.clear();
+        enqueue_missing_translations(&mut queue, &cached, 3);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].source_text, "字幕 64");
+        assert_eq!(queue[0].generation, 3);
     }
 
     struct Session(SidecarClient, SidecarCancellation);
@@ -1247,7 +1501,7 @@ mod tests {
         ]);
 
         // LLM 忙碌期间，播放器越过前两条字幕，随后没有新的 ASR 结果可触发清理。
-        let Some(batch) = take_current_translation_batch(&mut translations, 550) else {
+        let Some(batch) = take_current_translation_batch(&mut translations, 550, false) else {
             panic!("应提交仍有效的当前字幕");
         };
         assert_eq!(batch.len(), 1);
@@ -1266,9 +1520,25 @@ mod tests {
         }]);
 
         // 播放时钟已到 550 ms，但 +300 ms 延迟下字幕时间仍为 250 ms。
-        let Some(batch) = take_current_translation_batch(&mut translations, 250) else {
+        let Some(batch) = take_current_translation_batch(&mut translations, 250, false) else {
             panic!("延后字幕尚未过期，仍应进入翻译");
         };
         assert_eq!(batch[0].source_text, "延后显示的字幕");
+    }
+
+    #[test]
+    fn eof_backfill_keeps_expired_rows_for_complete_export() {
+        let mut translations = VecDeque::from([SubtitleSegment {
+            start_ms: 100,
+            end_ms: 300,
+            source_text: "已离开屏幕但仍需导出的字幕".into(),
+            translated_text: None,
+            generation: 1,
+        }]);
+
+        let Some(batch) = take_current_translation_batch(&mut translations, 10_000, true) else {
+            panic!("顺序完成后的补译应保留已过播放位置的行");
+        };
+        assert_eq!(batch[0].source_text, "已离开屏幕但仍需导出的字幕");
     }
 }

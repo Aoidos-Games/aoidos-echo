@@ -39,10 +39,7 @@ impl Samples {
 }
 
 fn check_media(player: &PlayerController) -> Result<(), String> {
-    if let Some(error) = player
-        .playback_error()
-        .or_else(|| player.pipeline_fallback_reason())
-    {
+    if let Some(error) = player.playback_error() {
         return Err(error.to_owned());
     }
     Ok(())

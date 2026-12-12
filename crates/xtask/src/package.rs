@@ -15,7 +15,7 @@ const SDK_PACKAGES: [&str; 3] = ["media", "asr-worker", "llm-worker"];
 const PACKAGE_MARKER: &str = ".aoidos-echo-package-root";
 
 pub(crate) fn run(project: &Project, args: &[String]) -> Result {
-    let host = host_target()
+    let host = SdkTarget::current()
         .ok_or("release packaging supports only x86_64 Windows/Linux and arm64 macOS hosts")?;
     let mut target = host;
     let mut out_dir = project.root().join("target/release-package");
@@ -47,6 +47,17 @@ pub(crate) fn run(project: &Project, args: &[String]) -> Result {
     let _package_lock = install_lock(project, "release-package")?;
 
     let sdk_root = project.root().join(".toolchain/sdk").join(target.as_str());
+    for package in SDK_PACKAGES {
+        let source = sdk_root.join(format!("aoidos-sdk-{package}-{}", target.as_str()));
+        if !source.is_dir() {
+            return Err(format!(
+                "缺少已校验 SDK package {}；先运行 cargo xtask fetch-sdk --target {} --package {package}",
+                source.display(),
+                target.as_str()
+            )
+            .into());
+        }
+    }
     let media_lib = sdk_root.join(format!("aoidos-sdk-media-{}/lib", target.as_str()));
     let profile = project.root().join("target/release");
     let mut build_gui = project.cargo();
@@ -77,18 +88,6 @@ pub(crate) fn run(project: &Project, args: &[String]) -> Result {
         .env("AOIDOS_SDK_DIR", &sdk_root)
         .env("AOIDOS_SDK_MEDIA_LIB_DIR", &media_lib);
     command::run(&mut build_cli)?;
-    for package in SDK_PACKAGES {
-        let source = sdk_root.join(format!("aoidos-sdk-{package}-{}", target.as_str()));
-        if !source.is_dir() {
-            return Err(format!(
-                "缺少已校验 SDK package {}；先运行 cargo xtask fetch-sdk --target {}",
-                source.display(),
-                target.as_str()
-            )
-            .into());
-        }
-    }
-
     if out_dir.exists() && !is_owned_package_directory(&out_dir) {
         return Err(format!(
             "refusing to replace unowned package output directory {}",
@@ -231,29 +230,6 @@ fn smoke_workers(package: &Path, target: SdkTarget) -> Result {
         }
     }
     Ok(())
-}
-
-fn host_target() -> Option<SdkTarget> {
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        Some(SdkTarget::WinX64)
-    }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        Some(SdkTarget::MacosArm64)
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        Some(SdkTarget::LinuxX64)
-    }
-    #[cfg(not(any(
-        all(target_os = "windows", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64")
-    )))]
-    {
-        None
-    }
 }
 
 fn executable(dir: &Path, name: &str, target: SdkTarget) -> PathBuf {

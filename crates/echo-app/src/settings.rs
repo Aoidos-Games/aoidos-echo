@@ -1,5 +1,6 @@
 //! 桌面设置的独立持久化与模型下载管理。
 
+use std::cell::OnceCell;
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -39,6 +40,7 @@ pub(crate) struct AppSettings {
     pub llm_model: Option<String>,
     pub source_language: &'static str,
     pub target_language: &'static str,
+    pub vad_enabled: bool,
 }
 
 /// 会话使用的设置与最近一次成功写入的设置。
@@ -74,6 +76,7 @@ impl Default for AppSettings {
             llm_model: None,
             source_language: DEFAULT_SOURCE_LANGUAGE,
             target_language: DEFAULT_TARGET_LANGUAGE,
+            vad_enabled: true,
         }
     }
 }
@@ -122,6 +125,9 @@ impl AppSettings {
         }
         if self.target_language != previous.target_language {
             merged.target_language = self.target_language;
+        }
+        if self.vad_enabled != previous.vad_enabled {
+            merged.vad_enabled = self.vad_enabled;
         }
         merged.save_to(path)?;
         Ok(merged)
@@ -180,6 +186,10 @@ impl AppSettings {
                 .and_then(|value| value.as_str())
                 .and_then(target_language)
                 .unwrap_or(DEFAULT_TARGET_LANGUAGE),
+            vad_enabled: object
+                .get("vad_enabled")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true),
         }
     }
 
@@ -207,6 +217,7 @@ impl AppSettings {
             "llm_model": self.llm_model,
             "source_language": self.source_language,
             "target_language": self.target_language,
+            "vad_enabled": self.vad_enabled,
         });
         serde_json::to_writer(&mut temporary, &value).map_err(|error| error.to_string())?;
         temporary.flush().map_err(|error| error.to_string())?;
@@ -214,20 +225,39 @@ impl AppSettings {
         Ok(())
     }
 
-    /// 环境变量覆盖优先；未安装或无效模型不覆盖现有默认解析。
+    /// 返回当前有效模型路径；自动档使用推理工厂的推荐路径以跟踪模型安装变化。
     pub fn model_paths(&self) -> (Option<PathBuf>, Option<PathBuf>) {
         let directory = models_dir();
-        let resolve = |id: Option<&str>, asr: bool, env: &str| {
+        let discovered = echo_inference::WorkerFactory::discover().ok();
+        let automatic = discovered.as_ref().map(|factory| {
+            (
+                factory.config().asr.model.clone(),
+                factory.config().llm.model.clone(),
+            )
+        });
+        let resolve = |id: Option<&str>, asr: bool, env: &str, fallback: Option<&PathBuf>| {
             if std::env::var_os(env).is_some() {
-                return None;
+                return fallback.cloned();
             }
-            let model = model_by_role(id?, asr)?;
-            let path = model.local_path(directory.as_deref()?);
-            installed(&model, &path).then_some(path)
+            let selected = id.and_then(|id| model_by_role(id, asr)).and_then(|model| {
+                let path = model.local_path(directory.as_deref()?);
+                installed(&model, &path).then_some(path)
+            });
+            selected.or_else(|| fallback.cloned())
         };
         (
-            resolve(self.asr_model.as_deref(), true, "AOIDOS_ASR_MODEL"),
-            resolve(self.llm_model.as_deref(), false, "AOIDOS_LLM_MODEL"),
+            resolve(
+                self.asr_model.as_deref(),
+                true,
+                "AOIDOS_ASR_MODEL",
+                automatic.as_ref().map(|(asr, _)| asr),
+            ),
+            resolve(
+                self.llm_model.as_deref(),
+                false,
+                "AOIDOS_LLM_MODEL",
+                automatic.as_ref().map(|(_, llm)| llm),
+            ),
         )
     }
 }
@@ -299,6 +329,7 @@ pub(crate) struct ModelEntry {
 /// 每次只启动一个可续传且完成后校验的后台下载。
 pub(crate) struct ModelManager {
     directory: Option<PathBuf>,
+    hardware: OnceCell<echo_models::HardwareProfile>,
     active: Option<ActiveDownload>,
     mirror: Arc<Mutex<ModelMirror>>,
     mirror_index: i32,
@@ -325,6 +356,7 @@ impl ModelManager {
     pub fn new() -> Self {
         Self {
             directory: models_dir(),
+            hardware: OnceCell::new(),
             active: None,
             mirror: Arc::new(Mutex::new(ModelMirror::HuggingFace)),
             mirror_index: 0,
@@ -536,11 +568,8 @@ impl ModelManager {
             }
         }
     }
-    pub fn hardware(&self) -> echo_models::HardwareProfile {
-        detect_hardware_profile()
-    }
     pub fn center_summary(&self, locale: Locale) -> super::model_center::ModelCenterSummary {
-        let profile = self.hardware();
+        let profile = *self.hardware.get_or_init(detect_hardware_profile);
         let recommendation = recommend_models(&profile);
         super::model_center::ModelCenterSummary::from_profile(
             profile,
@@ -647,6 +676,7 @@ mod tests {
             llm_model: Some("hy-mt2-1.8b-q4_k_m".into()),
             source_language: "ja",
             target_language: TRADITIONAL_CHINESE.0,
+            vad_enabled: false,
         };
         settings.save_to(&path)?;
         assert_eq!(AppSettings::load_from(&path), settings);
@@ -672,6 +702,7 @@ mod tests {
         assert_eq!(old.asr_model, None);
         assert_eq!(old.source_language, "auto");
         assert_eq!(old.target_language, "zh");
+        assert!(old.vad_enabled, "旧配置缺少 VAD 项时默认为开启");
         std::fs::write(
             &path,
             r#"{"version":1,"locale":"zh-Hans","source_language":"zh-Hant","target_language":"auto"}"#,
@@ -701,6 +732,7 @@ mod tests {
         let playback = AppSettings {
             auto_hide: false,
             target_language: "en",
+            vad_enabled: false,
             ..previous.clone()
         };
         let saved = playback.save_changes_to(&previous, &path)?;
@@ -708,6 +740,7 @@ mod tests {
         assert_eq!(saved.source_language, "ja", "保留其他实例保存的声源语言");
         assert_eq!(saved.target_language, "en", "保存当前实例的译文目标语言");
         assert!(!saved.auto_hide, "保存当前实例的播控偏好");
+        assert!(!saved.vad_enabled, "保存当前实例的 VAD 偏好");
         assert_eq!(AppSettings::load_from(&path), saved);
         Ok(())
     }
@@ -717,11 +750,7 @@ mod tests {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
         let mut manager = ModelManager {
             directory: Some(directory.path().to_path_buf()),
-            active: None,
-            mirror: Arc::new(Mutex::new(ModelMirror::HuggingFace)),
-            mirror_index: 0,
-            custom_mirror: String::new(),
-            cuda_active: None,
+            ..ModelManager::new()
         };
         let spec = find_model("whisper-small-q5_1").ok_or_else(|| "缺少模型清单".to_owned())?;
         let path = spec.local_path(directory.path());
@@ -757,11 +786,7 @@ mod tests {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
         let manager = ModelManager {
             directory: Some(directory.path().to_path_buf()),
-            active: None,
-            mirror: Arc::new(Mutex::new(ModelMirror::HuggingFace)),
-            mirror_index: 0,
-            custom_mirror: String::new(),
-            cuda_active: None,
+            ..ModelManager::new()
         };
         let mut settings = AppSettings::default();
         let spec = find_model("whisper-small-q5_1").ok_or_else(|| "缺少模型清单".to_owned())?;

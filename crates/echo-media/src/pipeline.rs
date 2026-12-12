@@ -2,16 +2,15 @@
 //!
 //! - 封装主播放解复用器（[`DemuxRole::Playback`]）与 AI 预读解复用器（[`DemuxRole::AiPrefetch`]）；
 //! - 维护有界视频帧队列、播放音频队列与 16kHz Mono ASR 预读队列，防止内存无界增长；
-//! - 当本地尚未拉取 `aoidos-sdk-media` 动态库或未启用 `native-ffmpeg` 时，自动优雅降级至
-//!   [`SyntheticMediaDecoder`]，确保上层播放主循环、音频主时钟与字幕同步链路全量可验证。
+//! - 真实文件始终由原生媒体解码器打开；合成解码器只通过外部注入用于测试与演示。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use aoidos_media::{
-    AudioPcmChunk, AudioStreamInfo, DemuxRole, FfmpegDecoder, HwAccelBackend, HwAccelPolicy,
-    MediaDecoder, MediaError, MediaInfo, PixelFormat, Pts, VideoFrame, VideoStreamInfo,
+    AudioPcmChunk, AudioStreamInfo, DemuxRole, FfmpegDecoder, HwAccelBackend, MediaDecoder,
+    MediaError, MediaInfo, PixelFormat, Pts, VideoFrame, VideoStreamInfo,
 };
 use echo_core::AudioMasterClock;
 
@@ -232,7 +231,6 @@ pub struct PlaybackPipeline {
     asr_eof: bool,
     last_prefetch_ms: i64,
     active_backend: HwAccelBackend,
-    fallback_reason: Option<String>,
 }
 
 impl PlaybackPipeline {
@@ -269,7 +267,6 @@ impl PlaybackPipeline {
             last_prefetch_ms: 0,
             // 只有解码后的帧能证实所用后端，探测优先级不能用作运行状态。
             active_backend: HwAccelBackend::Software,
-            fallback_reason: None,
         }
     }
 
@@ -297,63 +294,11 @@ impl PlaybackPipeline {
         matches!(&self.playback, PlaybackSource::Background(source) if source.is_opening())
     }
 
-    /// 优先尝试使用 `aoidos-media::FfmpegDecoder` 打开本地媒体文件；
-    /// 若原生 SDK 尚未就绪或动态库不可用，自动优雅降级为合成演示解码器并记录降级原因。
-    #[must_use]
-    pub fn open_or_fallback(path: &Path, config: DualDemuxConfig) -> Self {
-        match FfmpegDecoder::open(path, DemuxRole::Playback, config.playback_hw_policy.clone()) {
-            Ok(playback) => {
-                let prefetch = FfmpegDecoder::open(
-                    path,
-                    DemuxRole::AiPrefetch,
-                    HwAccelPolicy::software_only(),
-                )
-                .ok()
-                .map(|dec| Box::new(dec) as Box<dyn MediaDecoder>);
-                Self::from_decoders(Box::new(playback), prefetch, config)
-            }
-            Err(err) => {
-                let mut pipe = Self::from_decoders(
-                    Box::new(SyntheticMediaDecoder::new(
-                        DemuxRole::Playback,
-                        320,
-                        180,
-                        180_000,
-                    )),
-                    Some(Box::new(SyntheticMediaDecoder::new(
-                        DemuxRole::AiPrefetch,
-                        320,
-                        180,
-                        180_000,
-                    ))),
-                    config,
-                );
-                pipe.fallback_reason = Some(err.to_string());
-                pipe
-            }
-        }
-    }
-
-    /// 打开主播放解复用器，AI 预读由后台任务独立管理。无原生功能的构建使用演示解码器。
+    /// 使用原生媒体解码器打开真实文件；失败时将具体原因交给调用方展示。
     pub fn open_playback(path: &Path, config: DualDemuxConfig) -> Result<Self, MediaError> {
-        match FfmpegDecoder::open(path, DemuxRole::Playback, config.playback_hw_policy.clone()) {
-            Ok(playback) => Ok(Self::from_decoders(Box::new(playback), None, config)),
-            Err(err) if cfg!(feature = "native-media") => Err(err),
-            Err(err) => {
-                let mut pipe = Self::from_decoders(
-                    Box::new(SyntheticMediaDecoder::new(
-                        DemuxRole::Playback,
-                        320,
-                        180,
-                        180_000,
-                    )),
-                    None,
-                    config,
-                );
-                pipe.fallback_reason = Some(err.to_string());
-                Ok(pipe)
-            }
-        }
+        let playback =
+            FfmpegDecoder::open(path, DemuxRole::Playback, config.playback_hw_policy.clone())?;
+        Ok(Self::from_decoders(Box::new(playback), None, config))
     }
 
     #[must_use]
@@ -367,14 +312,6 @@ impl PlaybackPipeline {
     #[must_use]
     pub const fn active_backend(&self) -> HwAccelBackend {
         self.active_backend
-    }
-
-    #[must_use]
-    pub fn fallback_reason(&self) -> Option<&str> {
-        match &self.playback {
-            PlaybackSource::Synchronous(_) => self.fallback_reason.as_deref(),
-            PlaybackSource::Background(source) => source.fallback_reason(),
-        }
     }
 
     #[must_use]
@@ -917,13 +854,8 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_falls_back_gracefully_and_pumps_bounded_queues() {
-        // 先验证无原生 SDK 时 open_or_fallback 优雅降级为软件后端
-        let fallback_pipe =
-            PlaybackPipeline::open_or_fallback(Path::new("demo.mkv"), DualDemuxConfig::default());
-        assert_eq!(fallback_pipe.active_backend(), HwAccelBackend::Software);
-        assert!(fallback_pipe.fallback_reason().is_some());
-
+    fn injected_synthetic_decoder_pumps_bounded_queues() {
+        // 通过显式注入合成解码器验证完整队列管线。
         // 使用紧凑 8x8 合成帧验证完整队列拉取、AI 预读与 Seek（确保 Miri 下毫秒级完成）
         let mut pipe = PlaybackPipeline::from_decoders(
             Box::new(SyntheticMediaDecoder::new(

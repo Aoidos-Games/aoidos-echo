@@ -14,17 +14,36 @@ use serde::{Deserialize, Serialize};
 
 /// 桌面与 CLI 推理统一使用的错误；第三方错误类型不越过 crate 边界。
 #[derive(Debug)]
-pub struct InferenceError(String);
+pub struct InferenceError {
+    message: String,
+    vad_unsupported: bool,
+}
 
 impl InferenceError {
     pub fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            message: message.into(),
+            vad_unsupported: false,
+        }
+    }
+
+    fn vad_unsupported() -> Self {
+        Self {
+            message: "当前 ASR Worker 不支持关闭 VAD（握手未确认 vad_enabled=false）".into(),
+            vad_unsupported: true,
+        }
+    }
+
+    /// 判断错误是否表示 Worker 无法满足显式关闭 VAD 的请求。
+    #[must_use]
+    pub fn is_vad_unsupported(&self) -> bool {
+        self.vad_unsupported
     }
 }
 
 impl fmt::Display for InferenceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -76,6 +95,7 @@ pub struct AsrWorkerConfig {
     pub binary: Option<PathBuf>,
     pub model: PathBuf,
     pub vad_model: Option<PathBuf>,
+    pub vad_enabled: bool,
     pub source_language: SourceLanguage,
     pub cpu: bool,
 }
@@ -112,13 +132,26 @@ impl WorkerFactory {
     pub fn discover() -> Result<Self, InferenceError> {
         let models_dir = models_dir()
             .ok_or_else(|| InferenceError::new("无法确定默认模型目录，请显式配置模型路径"))?;
-        let recommendation = echo_models::recommend_models(&echo_models::detect_hardware_profile());
+        static HARDWARE_PROFILE: std::sync::OnceLock<echo_models::HardwareProfile> =
+            std::sync::OnceLock::new();
+        let profile = HARDWARE_PROFILE.get_or_init(echo_models::detect_hardware_profile);
+        let recommendation = echo_models::recommend_models(profile);
         let lightweight_asr = echo_models::find_model("whisper-small-q5_1")
             .ok_or_else(|| InferenceError::new("内置清单缺少轻量 ASR 模型"))?;
         let lightweight_llm = echo_models::find_model("hy-mt2-1.8b-q4_k_m")
             .ok_or_else(|| InferenceError::new("内置清单缺少轻量翻译模型"))?;
-        let asr_default = preferred_cached_path(&recommendation.asr, &lightweight_asr, &models_dir);
-        let llm_default = preferred_cached_path(&recommendation.llm, &lightweight_llm, &models_dir);
+        let asr_default = preferred_cached_path(
+            &recommendation.asr,
+            &lightweight_asr,
+            &echo_models::builtin_asr_presets(),
+            &models_dir,
+        );
+        let llm_default = preferred_cached_path(
+            &recommendation.llm,
+            &lightweight_llm,
+            &echo_models::builtin_translation_presets(),
+            &models_dir,
+        );
         let asr_name = WorkerKind::Asr.binary_filename();
         let llm_name = WorkerKind::Llm.binary_filename();
         let sdk_dir = std::env::var_os("AOIDOS_SDK_DIR")
@@ -134,6 +167,15 @@ impl WorkerFactory {
         let source_language = env_string("AOIDOS_ASR_SOURCE_LANGUAGE")
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "auto".to_owned());
+        let vad_enabled = match env_string("AOIDOS_ASR_VAD_MODE").as_deref() {
+            None | Some("on") => true,
+            Some("off") => false,
+            Some(value) => {
+                return Err(InferenceError::new(format!(
+                    "AOIDOS_ASR_VAD_MODE 值无效：{value}（仅支持 on 或 off）"
+                )));
+            }
+        };
         let gpu_layers = env_string("AOIDOS_LLM_GPU_LAYERS")
             .and_then(|value| value.parse::<u32>().ok())
             .or_else(|| {
@@ -144,6 +186,7 @@ impl WorkerFactory {
                 binary: env_path("AOIDOS_ASR_WORKER").or_else(|| binary(&asr_name)),
                 model: env_path("AOIDOS_ASR_MODEL").unwrap_or(asr_default),
                 vad_model: env_path("AOIDOS_VAD_MODEL"),
+                vad_enabled,
                 source_language: if source_language == "auto" {
                     SourceLanguage::Auto
                 } else {
@@ -177,7 +220,9 @@ impl WorkerFactory {
     ) -> Result<AsrSession, InferenceError> {
         let config = &self.config.asr;
         require_model(&config.model, "ASR")?;
-        if let Some(path) = config.vad_model.as_deref() {
+        if config.vad_enabled
+            && let Some(path) = config.vad_model.as_deref()
+        {
             require_model(path, "VAD")?;
         }
         let binary = config
@@ -188,7 +233,9 @@ impl WorkerFactory {
             OsString::from("--model"),
             config.model.as_os_str().to_owned(),
         ];
-        if let Some(path) = config.vad_model.as_deref() {
+        if config.vad_enabled
+            && let Some(path) = config.vad_model.as_deref()
+        {
             args.push(OsString::from("--vad-model"));
             args.push(path.as_os_str().to_owned());
         }
@@ -197,13 +244,22 @@ impl WorkerFactory {
         if config.cpu {
             args.push(OsString::from("--cpu"));
         }
-        let mut client = SidecarClient::spawn_with_args(WorkerKind::Asr, &binary, &args)
-            .map_err(|err| InferenceError::new(format!("启动 ASR Sidecar 失败：{err}")))?;
+        let envs = [(
+            OsString::from("AOIDOS_ASR_VAD_MODE"),
+            OsString::from(if config.vad_enabled { "on" } else { "off" }),
+        )];
+        let mut client = SidecarClient::spawn_with_args_and_env(WorkerKind::Asr, &binary, &args, &envs)
+            .map_err(|err| {
+                InferenceError::new(format!(
+                    "启动 ASR Worker 失败（{}）：{err}。请运行 `cargo xtask fetch-sdk --package asr-worker` 安装当前平台的 Worker，或通过 AOIDOS_ASR_WORKER 指定可执行文件。",
+                    binary.display()
+                ))
+            })?;
         let cancel = client.cancellation_handle();
         if !register(&cancel) {
             return Err(InferenceError::new("ASR Sidecar 启动已取消"));
         }
-        let backend = check_inference_hello(&mut client, "ASR")?;
+        let backend = check_inference_hello(&mut client, "ASR", Some(config.vad_enabled))?;
         Ok(AsrSession {
             client,
             cancel,
@@ -246,12 +302,17 @@ impl WorkerFactory {
             .unwrap_or_default();
         let mut client =
             SidecarClient::spawn_with_args_and_env(WorkerKind::Llm, &binary, &args, &plugin_env)
-                .map_err(|err| InferenceError::new(format!("启动 LLM Sidecar 失败：{err}")))?;
+                .map_err(|err| {
+                    InferenceError::new(format!(
+                        "启动翻译 Worker 失败（{}）：{err}。请运行 `cargo xtask fetch-sdk --package llm-worker` 安装当前平台的 Worker，或通过 AOIDOS_LLM_WORKER 指定可执行文件。",
+                        binary.display()
+                    ))
+                })?;
         let cancel = client.cancellation_handle();
         if !register(&cancel) {
             return Err(InferenceError::new("LLM Sidecar 启动已取消"));
         }
-        let backend = check_inference_hello(&mut client, "LLM")?;
+        let backend = check_inference_hello(&mut client, "LLM", None)?;
         Ok(LlmSession {
             client,
             cancel,
@@ -270,19 +331,28 @@ fn models_dir() -> Option<PathBuf> {
 fn preferred_cached_path(
     preferred: &echo_models::ModelSpec,
     lightweight: &echo_models::ModelSpec,
+    candidates: &[echo_models::ModelSpec],
     models_dir: &Path,
 ) -> PathBuf {
     let preferred_path = preferred.local_path(models_dir);
-    if preferred_path.is_file() {
+    if valid_cached_model(preferred, models_dir) {
         preferred_path
     } else {
         let lightweight_path = lightweight.local_path(models_dir);
-        if lightweight_path.is_file() {
-            lightweight_path
-        } else {
-            preferred_path
+        if valid_cached_model(lightweight, models_dir) {
+            return lightweight_path;
         }
+        candidates
+            .iter()
+            .find(|candidate| valid_cached_model(candidate, models_dir))
+            .map(|candidate| candidate.local_path(models_dir))
+            .unwrap_or(preferred_path)
     }
+}
+
+fn valid_cached_model(model: &echo_models::ModelSpec, models_dir: &Path) -> bool {
+    std::fs::metadata(model.local_path(models_dir))
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == model.size_bytes)
 }
 
 fn resolve_binary(sdk_dir: Option<&Path>, name: &str) -> Option<PathBuf> {
@@ -324,12 +394,58 @@ fn sdk_target_name() -> &'static str {
     "unsupported"
 }
 
+/// 检查模型文件是否可用；受管目录中的内置模型还必须匹配清单大小。
+/// 外部自定义路径保留原有行为，只要求它是普通文件。
+#[must_use]
+pub fn is_model_available(path: &Path) -> bool {
+    let Some(models_dir) = std::env::var_os("AOIDOS_MODELS_DIR")
+        .map(PathBuf::from)
+        .or_else(echo_models::default_models_dir)
+    else {
+        return path.is_file();
+    };
+    is_model_available_in(path, Some(&models_dir))
+}
+
+fn is_model_available_in(path: &Path, models_dir: Option<&Path>) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let Some(models_dir) = models_dir else {
+        return true;
+    };
+    let Ok(managed_dir) = models_dir.canonicalize() else {
+        return true;
+    };
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(canonical_parent) = parent.canonicalize() else {
+        return false;
+    };
+    if canonical_parent != managed_dir {
+        return true;
+    }
+    let Some(file_name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+        return true;
+    };
+    let model = echo_models::builtin_asr_presets()
+        .into_iter()
+        .chain(echo_models::builtin_translation_presets())
+        .find(|model| model.filename == file_name);
+    model.is_none_or(|model| metadata.len() == model.size_bytes)
+}
+
 fn require_model(path: &Path, role: &str) -> Result<(), InferenceError> {
-    if path.is_file() {
+    if is_model_available(path) {
         Ok(())
     } else {
         Err(InferenceError::new(format!(
-            "缺少{role}模型文件：{}（请先运行 models download 或指定模型路径）",
+            "缺少或不完整的{role}模型文件：{}（请先运行 models download 或指定模型路径）",
             path.display()
         )))
     }
@@ -338,6 +454,7 @@ fn require_model(path: &Path, role: &str) -> Result<(), InferenceError> {
 fn check_inference_hello(
     client: &mut SidecarClient,
     role: &str,
+    expected_vad: Option<bool>,
 ) -> Result<Option<String>, InferenceError> {
     let response = client
         .hello()
@@ -355,6 +472,21 @@ fn check_inference_hello(
         return Err(InferenceError::new(format!(
             "{role} Sidecar 未声明 inference=true：{response}"
         )));
+    }
+    if let Some(expected) = expected_vad {
+        let actual = match value.get("vad_enabled") {
+            None => true,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                InferenceError::new("ASR Sidecar 握手字段 vad_enabled 必须是布尔值")
+            })?,
+        };
+        if actual != expected {
+            return Err(if !expected {
+                InferenceError::vad_unsupported()
+            } else {
+                InferenceError::new("ASR Worker 的 vad_enabled 与请求配置冲突")
+            });
+        }
     }
     check_heartbeat(client, role)?;
     Ok(value
@@ -390,12 +522,18 @@ fn decode_asr_response(
 ) -> Result<Vec<AsrSegment>, InferenceError> {
     let mut parsed: AsrResponse = serde_json::from_str(response)
         .map_err(|err| InferenceError::new(format!("ASR 响应 JSON 无效：{err}")))?;
+    let original_count = parsed.segments.len();
     let duration_ms = (sample_count / 16) as i64;
     parsed.segments.retain_mut(|segment| {
         segment.start_ms = segment.start_ms.max(0);
         segment.end_ms = segment.end_ms.min(duration_ms);
         segment.end_ms > segment.start_ms && !segment.text.trim().is_empty()
     });
+    if original_count > 0 && parsed.segments.is_empty() {
+        return Err(InferenceError::new(
+            "ASR 响应包含字幕段，但所有时间轴或文本均无效",
+        ));
+    }
     Ok(parsed.segments)
 }
 
@@ -606,6 +744,57 @@ mod tests {
             }],
             "越过窗口尾部的字幕不可影响同批合法字幕"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_nonempty_asr_response_when_every_segment_is_invalid() {
+        let result = decode_asr_response(
+            r#"{"segments":[{"start_ms":10,"end_ms":10,"text":"invalid"}]}"#,
+            16_000,
+        );
+        assert!(result.is_err(), "全非法 ASR 响应必须暴露错误");
+    }
+
+    #[test]
+    fn empty_asr_response_is_valid_silence() -> Result<(), InferenceError> {
+        assert!(decode_asr_response(r#"{"segments":[]}"#, 16_000)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_truncated_managed_model_but_accepts_custom_file() -> Result<(), InferenceError> {
+        let directory =
+            tempfile::tempdir().map_err(|error| InferenceError::new(error.to_string()))?;
+        let model = echo_models::find_model("whisper-small-q5_1")
+            .ok_or_else(|| InferenceError::new("测试模型缺失"))?;
+        let managed_path = model.local_path(directory.path());
+        std::fs::write(&managed_path, b"truncated")
+            .map_err(|error| InferenceError::new(error.to_string()))?;
+        assert!(
+            !is_model_available_in(&managed_path, Some(directory.path())),
+            "受管模型截断时不能通过可用性检查"
+        );
+
+        let custom_dir = directory.path().join("custom");
+        std::fs::create_dir(&custom_dir).map_err(|error| InferenceError::new(error.to_string()))?;
+        let custom_path = custom_dir.join(&model.filename);
+        std::fs::write(&custom_path, b"custom payload")
+            .map_err(|error| InferenceError::new(error.to_string()))?;
+        assert!(
+            is_model_available_in(&custom_path, Some(directory.path())),
+            "自定义模型路径维持普通文件判定"
+        );
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&managed_path)
+                .and_then(|()| std::os::unix::fs::symlink(&custom_path, &managed_path))
+                .map_err(|error| InferenceError::new(error.to_string()))?;
+            assert!(
+                !is_model_available_in(&managed_path, Some(directory.path())),
+                "受管模型通过符号链接指向外部文件时仍须校验大小"
+            );
+        }
         Ok(())
     }
 }

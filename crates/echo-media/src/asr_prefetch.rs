@@ -118,6 +118,7 @@ fn run_worker(
     let mut batcher = AsrAudioBatcher::default();
     let mut eof = false;
     let mut pending_chunk: Option<AudioPcmChunk> = None;
+    let mut generation_start_ms = 0;
 
     loop {
         let (next_generation, seek_ms, target_ms) = match control.state.lock() {
@@ -126,6 +127,7 @@ fn run_worker(
         };
         if next_generation != generation {
             generation = next_generation;
+            generation_start_ms = seek_ms.max(0);
             batcher = AsrAudioBatcher::default();
             pending_chunk = None;
             eof = false;
@@ -220,6 +222,9 @@ fn run_worker(
         }
         match prepare_asr_audio(chunk) {
             Ok(chunk) => {
+                let Some(chunk) = trim_audio_before(chunk, generation_start_ms) else {
+                    continue;
+                };
                 if let Some(batch) = batcher.push(chunk)
                     && !publish(&control, generation, Ok(batch))
                 {
@@ -233,6 +238,31 @@ fn run_worker(
             }
         }
     }
+}
+
+/// 解码器可能回退到 Seek 目标之前；裁掉回退产生的前缀，避免把未识别区间标为完成。
+fn trim_audio_before(mut chunk: AudioPcmChunk, start_ms: i64) -> Option<AudioPcmChunk> {
+    if chunk.samples.is_empty() || chunk.pts.as_millis() >= start_ms {
+        return (!chunk.samples.is_empty()).then_some(chunk);
+    }
+    let sample_rate = u64::from(chunk.sample_rate);
+    if sample_rate == 0 {
+        return None;
+    }
+    let delta_us = i128::from(start_ms)
+        .saturating_mul(1_000)
+        .saturating_sub(i128::from(chunk.pts.as_micros()));
+    let samples_numerator = delta_us * i128::from(sample_rate);
+    let samples_to_drop = (samples_numerator + 999_999) / 1_000_000;
+    let samples_to_drop = usize::try_from(samples_to_drop).ok()?;
+    if samples_to_drop >= chunk.samples.len() {
+        return None;
+    }
+    chunk.samples.drain(..samples_to_drop);
+    let elapsed_us = (samples_to_drop as i128 * 1_000_000) / i128::from(sample_rate);
+    let pts_us = i128::from(chunk.pts.as_micros()).saturating_add(elapsed_us);
+    chunk.pts = Pts::from_micros(i64::try_from(pts_us).ok()?);
+    Some(chunk)
 }
 
 fn publish(control: &Control, generation: u64, result: Result<AsrAudioBatch, MediaError>) -> bool {
@@ -429,6 +459,26 @@ mod tests {
             channels: 1,
             samples: vec![value; 160],
         }
+    }
+
+    #[test]
+    fn trims_seek_fallback_pcm_at_the_requested_sample() {
+        let chunk = AudioPcmChunk {
+            pts: Pts::from_millis(4_990),
+            sample_rate: 16_000,
+            channels: 1,
+            samples: (0..320).map(|sample| sample as f32).collect(),
+        };
+
+        let Some(trimmed) = trim_audio_before(chunk, 5_000) else {
+            panic!("目标后仍有采样");
+        };
+
+        assert_eq!(trimmed.pts.as_micros(), 5_000_000);
+        assert_eq!(
+            trimmed.samples,
+            (160..320).map(|sample| sample as f32).collect::<Vec<_>>()
+        );
     }
 
     #[test]
