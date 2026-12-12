@@ -661,6 +661,15 @@ mod tests {
             first_read: Option<(Sender<()>, Receiver<()>)>,
             seeks: Sender<Pts>,
             seek_lands_on_first_keyframe: bool,
+            dropped: Option<Sender<()>>,
+        }
+
+        impl Drop for GateDecoder {
+            fn drop(&mut self) {
+                if let Some(dropped) = self.dropped.take() {
+                    let _ = dropped.send(());
+                }
+            }
         }
 
         impl MediaDecoder for GateDecoder {
@@ -713,6 +722,7 @@ mod tests {
                             first_read: Some((reading, read_gate)),
                             seeks,
                             seek_lands_on_first_keyframe: false,
+                            dropped: None,
                         }),
                         None,
                         DualDemuxConfig::default(),
@@ -749,6 +759,40 @@ mod tests {
         }
 
         #[test]
+        fn dropping_playback_releases_the_decoder_after_an_in_flight_read()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let (reading, first_read) = mpsc::channel();
+            let (allow_decode, read_gate) = mpsc::channel();
+            let (seeks, _) = mpsc::channel();
+            let (notify_drop, dropped) = mpsc::channel();
+            let mut pipeline =
+                PlaybackPipeline::with_background_opener(DualDemuxConfig::default(), move || {
+                    Ok(PlaybackPipeline::from_decoders(
+                        Box::new(GateDecoder {
+                            inner: SyntheticMediaDecoder::new(DemuxRole::Playback, 8, 8, 1_000),
+                            first_read: Some((reading, read_gate)),
+                            seeks,
+                            seek_lands_on_first_keyframe: false,
+                            dropped: Some(notify_drop),
+                        }),
+                        None,
+                        DualDemuxConfig::default(),
+                    ))
+                })?;
+
+            wait_for(&mut pipeline, |pipeline| !pipeline.is_opening())?;
+            first_read.recv_timeout(TIMEOUT)?;
+            drop(pipeline);
+            assert!(
+                matches!(dropped.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "关闭控制器应在解码调用返回前完成"
+            );
+            allow_decode.send(())?;
+            dropped.recv_timeout(TIMEOUT)?;
+            Ok(())
+        }
+
+        #[test]
         fn background_seek_skips_keyframe_preroll_and_preserves_overlapping_audio()
         -> Result<(), Box<dyn std::error::Error>> {
             let (seeks, seek_events) = mpsc::channel();
@@ -760,6 +804,7 @@ mod tests {
                             first_read: None,
                             seeks,
                             seek_lands_on_first_keyframe: true,
+                            dropped: None,
                         }),
                         None,
                         DualDemuxConfig::default(),
