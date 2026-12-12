@@ -10,6 +10,7 @@ use slint::winit_030::winit::platform::modifier_supplement::KeyEventExtModifierS
 use slint::winit_030::{EventResult, WinitWindowAccessor as _, winit};
 use slint::{Timer, TimerMode};
 
+use crate::playback_ui::show_osd;
 use crate::ui::{EchoMainWindow, EchoTheme};
 
 mod platform;
@@ -31,7 +32,7 @@ pub(crate) fn configure_gpu_backend(selector: slint::BackendSelector) -> slint::
 }
 
 /// 绑定窗口动作、文件拖放、键盘快捷键和指针显隐。
-pub(crate) fn bind(window: &EchoMainWindow, on_drop: impl Fn(PathBuf) + 'static) {
+pub(crate) fn bind(window: &EchoMainWindow, osd: Rc<Timer>, on_drop: impl Fn(PathBuf) + 'static) {
     let weak = window.as_weak();
     platform::configure_window(window);
     let theme = window.global::<EchoTheme>();
@@ -164,6 +165,7 @@ pub(crate) fn bind(window: &EchoMainWindow, on_drop: impl Fn(PathBuf) + 'static)
                     pointer_over_controls_for_events.set(false);
                     if let Some(window) = open_window.upgrade() {
                         window.set_pointer_active(false);
+                        set_cursor_visible(&window, true);
                     }
                 }
                 winit::event::WindowEvent::HoveredFile(_) => {
@@ -193,7 +195,10 @@ pub(crate) fn bind(window: &EchoMainWindow, on_drop: impl Fn(PathBuf) + 'static)
                 {
                     if let Some(window) = open_window.upgrade() {
                         if window.get_settings_open() {
-                            window.invoke_dismiss_settings();
+                            return EventResult::Propagate;
+                        }
+                        if window.get_keep_playback_controls() {
+                            window.invoke_dismiss_playback_popup();
                             return EventResult::PreventDefault;
                         }
                         let native = window.window();
@@ -205,16 +210,13 @@ pub(crate) fn bind(window: &EchoMainWindow, on_drop: impl Fn(PathBuf) + 'static)
                 }
                 winit::event::WindowEvent::KeyboardInput { event, .. }
                     if event.state == winit::event::ElementState::Pressed
-                        && !event.repeat
-                        && current_modifiers.is_empty()
-                        && event.logical_key
-                            == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Space) =>
+                        && current_modifiers.is_empty() =>
                 {
                     if let Some(window) = open_window.upgrade()
                         && window.get_has_media()
                         && !window.get_settings_open()
+                        && playback_shortcut(&window, &osd, &event.logical_key, event.repeat)
                     {
-                        window.invoke_toggle_play();
                         return EventResult::PreventDefault;
                     }
                 }
@@ -250,6 +252,89 @@ pub(crate) fn bind(window: &EchoMainWindow, on_drop: impl Fn(PathBuf) + 'static)
         });
 }
 
+fn playback_shortcut(
+    window: &EchoMainWindow,
+    osd: &Timer,
+    key: &winit::keyboard::Key,
+    repeat: bool,
+) -> bool {
+    use winit::keyboard::{Key, NamedKey};
+    let (icon, label) = match key {
+        Key::Named(NamedKey::Space) => {
+            if repeat {
+                return true;
+            }
+            window.invoke_toggle_play();
+            if window.get_is_playing() {
+                ("play", window.get_play_label())
+            } else {
+                ("pause", window.get_pause_label())
+            }
+        }
+        Key::Named(NamedKey::ArrowLeft) => {
+            window.invoke_seek_relative(-5000);
+            ("rewind", window.get_seek_back_label())
+        }
+        Key::Named(NamedKey::ArrowRight) => {
+            window.invoke_seek_relative(5000);
+            ("forward", window.get_seek_forward_label())
+        }
+        Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) => {
+            let step = if *key == Key::Named(NamedKey::ArrowUp) {
+                0.05
+            } else {
+                -0.05
+            };
+            window.invoke_change_volume((window.get_volume() + step).clamp(0.0, 1.0));
+            let volume = window.get_volume();
+            let icon = if volume == 0.0 { "mute" } else { "volume" };
+            (icon, format!("{:.0}%", volume * 100.0).into())
+        }
+        Key::Character(character) if character.eq_ignore_ascii_case("f") => {
+            if repeat {
+                return true;
+            }
+            let icon = if window.window().is_fullscreen() {
+                "fullscreen-exit"
+            } else {
+                "fullscreen"
+            };
+            window.invoke_toggle_fullscreen();
+            (icon, "".into())
+        }
+        Key::Character(character) if character.eq_ignore_ascii_case("c") => {
+            if repeat {
+                return true;
+            }
+            window.invoke_set_subtitle_mode((window.get_subtitle_mode() + 1) % 4);
+            let labels = window.get_playback_labels();
+            let label = match window.get_subtitle_mode() {
+                0 => labels.bilingual,
+                1 => labels.translation_only,
+                2 => labels.original_only,
+                _ => labels.hidden,
+            };
+            let icon = if window.get_subtitle_mode() == 3 {
+                "captions-off"
+            } else {
+                "captions"
+            };
+            (icon, label)
+        }
+        Key::Character(character) if character == "[" || character == "]" => {
+            let step = if character == "[" { -0.05 } else { 0.05 };
+            let rate = ((window.get_playback_rate() + step) * 20.0).round() / 20.0;
+            window.invoke_change_rate(rate);
+            ("speed", window.get_rate_label())
+        }
+        _ => return false,
+    };
+    if window.get_has_media() {
+        show_osd(window, osd, icon, &label);
+    }
+    true
+}
+
 fn is_open_shortcut(key: &winit::keyboard::Key) -> bool {
     matches!(key, winit::keyboard::Key::Character(character) if character.eq_ignore_ascii_case("o"))
 }
@@ -268,11 +353,15 @@ fn reveal_controls(
     pointer_over_controls: Rc<Cell<bool>>,
     hide_delay: Duration,
 ) {
-    window.set_pointer_active(true);
+    if !window.get_pointer_active() {
+        window.set_pointer_active(true);
+        set_cursor_visible(window, true);
+    }
     timer.stop();
     if !window.get_auto_hide_controls()
         || !window.get_is_playing()
         || window.get_settings_open()
+        || window.get_keep_playback_controls()
         || pointer_over_controls.get()
     {
         return;
@@ -285,10 +374,18 @@ fn reveal_controls(
             && window.get_auto_hide_controls()
             && window.get_is_playing()
             && !window.get_settings_open()
+            && !window.get_keep_playback_controls()
         {
             window.set_pointer_active(false);
+            set_cursor_visible(&window, false);
         }
     });
+}
+
+fn set_cursor_visible(window: &EchoMainWindow, visible: bool) {
+    let _ = window
+        .window()
+        .with_winit_window(|native| native.set_cursor_visible(visible));
 }
 
 #[cfg(test)]

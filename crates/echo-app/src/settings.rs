@@ -12,14 +12,30 @@ use echo_models::{
 };
 
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
+const DEFAULT_SOURCE_LANGUAGE: &str = "auto";
+const DEFAULT_TARGET_LANGUAGE: &str = "zh";
 
-/// 用户界面设置与所选内置模型。
+// 两种 Worker 均支持的语言短码，名称按各语言本身书写。
+pub(crate) const SUBTITLE_LANGUAGES: &[(&str, &str)] = &[
+    ("zh", "中文"),
+    ("en", "English"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+    ("de", "Deutsch"),
+    ("es", "Español"),
+    ("fr", "Français"),
+];
+pub(crate) const TRADITIONAL_CHINESE: (&str, &str) = ("zh-Hant", "繁體中文");
+
+/// 用户界面、内置模型和字幕语言设置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AppSettings {
     pub locale: Locale,
     pub auto_hide: bool,
     pub asr_model: Option<String>,
     pub llm_model: Option<String>,
+    pub source_language: &'static str,
+    pub target_language: &'static str,
 }
 
 /// 会话使用的设置与最近一次成功写入的设置。
@@ -53,6 +69,8 @@ impl Default for AppSettings {
             auto_hide: true,
             asr_model: None,
             llm_model: None,
+            source_language: DEFAULT_SOURCE_LANGUAGE,
+            target_language: DEFAULT_TARGET_LANGUAGE,
         }
     }
 }
@@ -95,6 +113,12 @@ impl AppSettings {
         }
         if self.llm_model != previous.llm_model {
             merged.llm_model.clone_from(&self.llm_model);
+        }
+        if self.source_language != previous.source_language {
+            merged.source_language = self.source_language;
+        }
+        if self.target_language != previous.target_language {
+            merged.target_language = self.target_language;
         }
         merged.save_to(path)?;
         Ok(merged)
@@ -143,6 +167,16 @@ impl AppSettings {
             auto_hide,
             asr_model: model("asr_model", true),
             llm_model: model("llm_model", false),
+            source_language: object
+                .get("source_language")
+                .and_then(|value| value.as_str())
+                .and_then(source_language)
+                .unwrap_or(DEFAULT_SOURCE_LANGUAGE),
+            target_language: object
+                .get("target_language")
+                .and_then(|value| value.as_str())
+                .and_then(target_language)
+                .unwrap_or(DEFAULT_TARGET_LANGUAGE),
         }
     }
 
@@ -155,9 +189,22 @@ impl AppSettings {
                 return Err("设置中包含无效的模型 ID".into());
             }
         }
+        if source_language(self.source_language).is_none()
+            || target_language(self.target_language).is_none()
+        {
+            return Err("设置中包含无效的字幕语言".into());
+        }
         let mut temporary = tempfile::NamedTempFile::new_in(settings_directory(path)?)
             .map_err(|error| error.to_string())?;
-        let value = serde_json::json!({ "version": 1, "locale": self.locale.tag(), "auto_hide": self.auto_hide, "asr_model": self.asr_model, "llm_model": self.llm_model });
+        let value = serde_json::json!({
+            "version": 1,
+            "locale": self.locale.tag(),
+            "auto_hide": self.auto_hide,
+            "asr_model": self.asr_model,
+            "llm_model": self.llm_model,
+            "source_language": self.source_language,
+            "target_language": self.target_language,
+        });
         serde_json::to_writer(&mut temporary, &value).map_err(|error| error.to_string())?;
         temporary.flush().map_err(|error| error.to_string())?;
         temporary.persist(path).map_err(|error| error.to_string())?;
@@ -180,6 +227,26 @@ impl AppSettings {
             resolve(self.llm_model.as_deref(), false, "AOIDOS_LLM_MODEL"),
         )
     }
+}
+
+fn shared_language(code: &str) -> Option<&'static str> {
+    SUBTITLE_LANGUAGES
+        .iter()
+        .find_map(|&(language, _)| (language == code).then_some(language))
+}
+
+fn source_language(code: &str) -> Option<&'static str> {
+    if code == DEFAULT_SOURCE_LANGUAGE {
+        return Some(DEFAULT_SOURCE_LANGUAGE);
+    }
+    shared_language(code)
+}
+
+fn target_language(code: &str) -> Option<&'static str> {
+    if code == TRADITIONAL_CHINESE.0 {
+        return Some(TRADITIONAL_CHINESE.0);
+    }
+    shared_language(code)
 }
 
 fn settings_directory(path: &Path) -> Result<&Path, String> {
@@ -339,6 +406,8 @@ mod tests {
             auto_hide: false,
             asr_model: Some("whisper-small-q5_1".into()),
             llm_model: Some("hy-mt2-1.8b-q4_k_m".into()),
+            source_language: "ja",
+            target_language: TRADITIONAL_CHINESE.0,
         };
         settings.save_to(&path)?;
         assert_eq!(AppSettings::load_from(&path), settings);
@@ -362,6 +431,17 @@ mod tests {
         assert_eq!(old.locale, Locale::ZhHans);
         assert!(old.auto_hide);
         assert_eq!(old.asr_model, None);
+        assert_eq!(old.source_language, "auto");
+        assert_eq!(old.target_language, "zh");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"locale":"zh-Hans","source_language":"zh-Hant","target_language":"auto"}"#,
+        )
+        .map_err(|error| error.to_string())?;
+        let invalid_languages = AppSettings::load_from(&path);
+        assert_eq!(invalid_languages.locale, Locale::ZhHans);
+        assert_eq!(invalid_languages.source_language, "auto");
+        assert_eq!(invalid_languages.target_language, "zh");
         std::fs::write(&path, vec![b' '; MAX_SETTINGS_BYTES as usize + 1])
             .map_err(|error| error.to_string())?;
         assert_eq!(AppSettings::load_from(&path), AppSettings::default());
@@ -375,15 +455,19 @@ mod tests {
         let previous = AppSettings::default();
         let locale = AppSettings {
             locale: Locale::ZhHant,
+            source_language: "ja",
             ..previous.clone()
         };
         locale.save_changes_to(&previous, &path)?;
         let playback = AppSettings {
             auto_hide: false,
+            target_language: "en",
             ..previous.clone()
         };
         let saved = playback.save_changes_to(&previous, &path)?;
         assert_eq!(saved.locale, Locale::ZhHant, "保留其他实例保存的语言");
+        assert_eq!(saved.source_language, "ja", "保留其他实例保存的声源语言");
+        assert_eq!(saved.target_language, "en", "保存当前实例的译文目标语言");
         assert!(!saved.auto_hide, "保存当前实例的播控偏好");
         assert_eq!(AppSettings::load_from(&path), saved);
         Ok(())

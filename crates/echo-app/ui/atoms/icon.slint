@@ -1,13 +1,18 @@
 // 统一的原创线性图标库；SVG 资源在 icons/ 下独立维护。
+import { EchoTheme } from "../tokens.slint";
 export component EchoIcon inherits Image {
     in property <string> name;
+    in property <color> tint: EchoTheme.icon-foreground;
     source: name == "play" ? @image-url("../icons/play.svg") :
         name == "pause" ? @image-url("../icons/pause.svg") :
         name == "volume" ? @image-url("../icons/volume.svg") :
         name == "mute" ? @image-url("../icons/mute.svg") :
         name == "captions" ? @image-url("../icons/captions.svg") :
+        name == "captions-off" ? @image-url("../icons/captions-off.svg") :
+        name == "copy" ? @image-url("../icons/copy.svg") :
         name == "speed" ? @image-url("../icons/speed.svg") :
         name == "fullscreen" ? @image-url("../icons/fullscreen.svg") :
+        name == "fullscreen-exit" ? @image-url("../icons/fullscreen-exit.svg") :
         name == "settings" ? @image-url("../icons/settings.svg") :
         name == "playlist" ? @image-url("../icons/playlist.svg") :
         name == "rewind" ? @image-url("../icons/rewind.svg") :
@@ -17,4 +22,5 @@ export component EchoIcon inherits Image {
         name == "sparkle" ? @image-url("../icons/sparkle.svg") :
         @image-url("../icons/play.svg");
     image-fit: contain;
+    colorize: root.tint;
 }

@@ -6,6 +6,8 @@ import { EchoIconButton } from "../atoms/icon_button.slint";
 
 export component EchoTopBar inherits Rectangle {
     in property <string> media-title: "Aoidos Echo";
+    in property <bool> has-media: false;
+    in property <string> back-label: "Back to welcome";
     in property <string> settings-label: "Settings";
     in property <string> minimize-label: "Minimize window";
     in property <string> maximize-label: "Maximize or restore window";
@@ -18,6 +20,7 @@ export component EchoTopBar inherits Rectangle {
     in property <[string]> window-buttons-left: [];
     in property <[string]> window-buttons-right: [];
 
+    callback back-to-welcome();
     callback open-settings();
     callback minimize-window();
     callback toggle-maximize-window();
@@ -47,18 +50,18 @@ export component EchoTopBar inherits Rectangle {
             HorizontalLayout {
                 width: 100%;
                 height: EchoTheme.compact-control-size;
-                padding-left: EchoTheme.space-md + EchoTheme.space-xxs / 2;
+                padding-left: EchoTheme.space-md;
                 padding-right: EchoTheme.space-md;
                 spacing: EchoTheme.space-sm + EchoTheme.space-xxs / 2;
 
                 // macOS 的交通灯覆盖在全尺寸内容视图内；保留动态安全区及最小触控余量。
-                Rectangle {
-                    width: root.native-titlebar-controls ? (root.native-left-inset > EchoTheme.macos-controls-inset ? root.native-left-inset : EchoTheme.macos-controls-inset) : 0px;
+                if root.native-titlebar-controls : Rectangle {
+                    width: max(root.native-left-inset, EchoTheme.macos-controls-inset) - EchoTheme.space-md;
                     height: EchoTheme.border-width;
                     background: transparent;
                 }
 
-                HorizontalLayout {
+                if root.window-buttons-left.length > 0 : HorizontalLayout {
                     spacing: EchoTheme.space-xxs;
                     for button in root.window-buttons-left: WindowControlButton {
                         kind: button;
@@ -70,7 +73,32 @@ export component EchoTopBar inherits Rectangle {
 
                 HorizontalLayout {
                     spacing: EchoTheme.space-sm;
-                    Rectangle {
+                    if root.has-media : EchoIconButton {
+                        width: EchoTheme.compact-control-size;
+                        height: EchoTheme.compact-control-size;
+                        icon-name: "chevron";
+                        hint: root.back-label;
+                        enabled: root.active;
+                        forward-focus: back-focus;
+                        border-width: back-focus.has-focus ? EchoTheme.border-width : 0px;
+                        border-color: EchoTheme.accent-primary;
+                        clicked => { root.back-to-welcome(); }
+                        back-focus := FocusScope {
+                            x: 0px;
+                            y: 0px;
+                            width: 0px;
+                            height: 0px;
+                            enabled: root.active;
+                            key-pressed(event) => {
+                                if !event.repeat && event.text == Key.Return {
+                                    root.back-to-welcome();
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+                    }
+                    if !root.has-media : Rectangle {
                         width: EchoTheme.mark-size + EchoTheme.space-xs;
                         height: EchoTheme.mark-size + EchoTheme.space-xs;
                         border-radius: EchoTheme.radius-sm;
@@ -100,7 +128,7 @@ export component EchoTopBar inherits Rectangle {
                     horizontal-stretch: 1;
                 }
 
-                    HorizontalLayout {
+                HorizontalLayout {
                     spacing: EchoTheme.space-xs + EchoTheme.space-xxs / 2;
                     alignment: end;
                     if !root.native-titlebar-controls : EchoIconButton {

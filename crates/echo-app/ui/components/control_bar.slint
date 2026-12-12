@@ -1,7 +1,56 @@
-// 悬浮玻璃播控条。图标使用悬停说明，时间与倍速保持可见。
+// 影院播控浮层：本地预览拖动时间轴，释放时才提交 seek。
 
 import { EchoTheme } from "../tokens.slint";
 import { EchoIconButton } from "../atoms/icon_button.slint";
+
+export struct TimelineRange {
+    start: float,
+    end: float,
+    kind: int,
+}
+
+export struct PlaybackLabels {
+    volume: string,
+    captions: string,
+    bilingual: string,
+    translation_only: string,
+    original_only: string,
+    hidden: string,
+    offset_back: string,
+    offset_forward: string,
+    hover_pause: string,
+    backdrop: string,
+    copy: string,
+    seek: string,
+    subtitle-progress: string,
+    cached: string,
+    recognizing: string,
+    translating: string,
+}
+
+// 用与时间轴区段一致的色条标出每种字幕处理状态。
+component TimelineLegendItem inherits HorizontalLayout {
+    in property <color> indicator;
+    in property <string> label;
+    spacing: EchoTheme.space-xxs;
+    horizontal-stretch: 0;
+
+    VerticalLayout {
+        width: EchoTheme.space-sm;
+        alignment: center;
+        Rectangle {
+            height: 2 * EchoTheme.border-width;
+            border-radius: EchoTheme.border-width;
+            background: root.indicator;
+        }
+    }
+    Text {
+        text: root.label;
+        color: EchoTheme.text-secondary;
+        font-size: EchoTheme.font-caption;
+        vertical-alignment: center;
+    }
+}
 
 export component EchoControlBar inherits Rectangle {
     in property <bool> active: true;
@@ -9,26 +58,75 @@ export component EchoControlBar inherits Rectangle {
     in property <bool> is-muted: false;
     in property <string> play-label: "Play";
     in property <string> pause-label: "Pause";
-    in property <string> seek-back-label: "-10s";
-    in property <string> seek-forward-label: "+10s";
+    in property <string> seek-back-label: "-5s";
+    in property <string> seek-forward-label: "+5s";
     in property <string> sound-label: "Unmute";
     in property <string> muted-label: "Mute";
     in property <string> fullscreen-label: "Fullscreen";
     in property <string> change-rate-label: "Change playback speed";
     in property <string> rate-label: "1.00x";
     in property <string> current-time-label: "00:00:00";
+    in property <float> duration-seconds: 0;
+    in property <float> position-seconds: 0;
+    in property <[TimelineRange]> timeline-ranges: [];
+    in property <float> volume: 1;
+    in property <float> playback-rate: 1;
+    in property <int> subtitle-mode: 0;
+    in property <string> subtitle-offset-label: "0.0s";
+    in property <bool> subtitle-hover-pause: false;
+    in property <bool> subtitle-backdrop: true;
+    in property <bool> full-screen: false;
+    in property <[string]> primary-subtitle-lines: [];
+    in property <[string]> secondary-subtitle-lines: [];
+    property <string> hover-time-label: "00:00:00";
+    in property <PlaybackLabels> labels;
 
+    out property <bool> popup-open: rate-open || volume-open || captions-open;
+    out property <bool> timeline-dragging: root.timeline-seeking;
+    property <bool> rate-open: false;
+    property <bool> volume-open: false;
+    property <bool> captions-open: false;
+    property <bool> timeline-hovered: root.active && root.duration-seconds > 0 && (timeline.has-hover || root.timeline-seeking);
+    property <bool> volume-dragging: false;
+    property <bool> timeline-seeking: false;
+    property <length> timeline-top: EchoTheme.space-xl;
+    property <length> timeline-height: EchoTheme.space-xl;
+    property <float> shown-fraction: root.timeline-hovered
+        ? clamp(timeline.mouse-x / timeline.width, 0, 1)
+        : (root.duration-seconds > 0 ? clamp(root.position-seconds / root.duration-seconds, 0, 1) : 0);
+    property <float> shown-seconds: root.duration-seconds * root.shown-fraction;
     callback toggle-play();
     callback seek-relative(int);
-    callback cycle-rate();
+    callback seek-to(float);
+    callback change-rate(float);
+    callback change-volume(float);
     callback toggle-mute();
     callback toggle-fullscreen();
+    callback set-subtitle-mode(int);
+    callback adjust-subtitle-offset(int);
+    callback toggle-subtitle-hover-pause();
+    callback toggle-subtitle-backdrop();
+    callback dismiss-playback-popup();
+    callback copy-subtitle(string);
+    callback format-timeline-time(float) -> string;
+
+    changed shown-seconds => { if root.timeline-hovered { root.hover-time-label = root.format-timeline-time(root.shown-seconds); } }
+    changed timeline-hovered => { if root.timeline-hovered { root.hover-time-label = root.format-timeline-time(root.shown-seconds); } }
+    changed volume-open => { if !root.volume-open { root.volume-dragging = false; } }
+    dismiss-playback-popup => {
+        root.rate-open = false;
+        root.volume-open = false;
+        root.captions-open = false;
+        root.volume-dragging = false;
+        root.timeline-seeking = false;
+    }
 
     height: EchoTheme.controlbar-height;
+    background: transparent;
 
     Rectangle {
         x: EchoTheme.space-xl;
-        y: EchoTheme.space-sm;
+        y: 8px;
         width: parent.width - EchoTheme.space-xl * 2;
         height: EchoTheme.controlbar-surface-height;
         border-radius: EchoTheme.radius-lg;
@@ -36,14 +134,126 @@ export component EchoControlBar inherits Rectangle {
         border-width: EchoTheme.border-width;
         border-color: EchoTheme.border-soft;
 
+        if root.timeline-ranges.length > 0 : HorizontalLayout {
+            x: EchoTheme.space-lg;
+            y: EchoTheme.space-xxs;
+            width: parent.width - EchoTheme.space-lg * 2;
+            height: EchoTheme.font-caption + EchoTheme.space-xxs;
+            spacing: EchoTheme.space-md;
+            Text {
+                text: root.labels.subtitle-progress;
+                color: EchoTheme.text-secondary;
+                font-size: EchoTheme.font-caption;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            TimelineLegendItem { indicator: EchoTheme.subtitle-cache-color; label: root.labels.cached; }
+            TimelineLegendItem { indicator: EchoTheme.subtitle-recognition-color; label: root.labels.recognizing; }
+            TimelineLegendItem { indicator: EchoTheme.subtitle-translation-color; label: root.labels.translating; }
+        }
+
+        // 播放位置与字幕处理各占一条轨道，共用媒体时间坐标。
         Rectangle {
-            width: 100%;
-            height: EchoTheme.primary-control-height;
+            x: EchoTheme.space-lg;
+            y: root.timeline-top;
+            width: parent.width - EchoTheme.space-lg * 2;
+            height: root.timeline-height;
+            background: transparent;
+
+            Rectangle {
+                x: 0;
+                y: EchoTheme.space-xxs;
+                width: parent.width;
+                height: root.timeline-hovered ? EchoTheme.radius-xs : EchoTheme.space-xxs - EchoTheme.border-width;
+                border-radius: self.height / 2;
+                background: #ffffff35;
+                animate height { duration: EchoTheme.motion-normal; }
+                Rectangle {
+                    x: 0px;
+                    width: parent.width * (root.duration-seconds > 0 ? clamp(root.position-seconds / root.duration-seconds, 0, 1) : 0);
+                    height: 100%;
+                    border-radius: self.height / 2;
+                    background: EchoTheme.text-primary;
+                }
+            }
+            if root.timeline-ranges.length > 0 : Rectangle {
+                y: EchoTheme.space-md + EchoTheme.border-width;
+                width: parent.width;
+                height: 2 * EchoTheme.border-width;
+                border-radius: EchoTheme.border-width;
+                background: EchoTheme.border-soft;
+                for range in root.timeline-ranges : Rectangle {
+                    x: clamp(range.start, 0, 1) * parent.width;
+                    width: min(parent.width - self.x, max(parent.height, (clamp(range.end, 0, 1) - clamp(range.start, 0, 1)) * parent.width));
+                    height: parent.height;
+                    border-radius: EchoTheme.border-width;
+                    background: range.kind == 0 ? EchoTheme.subtitle-cache-color
+                        : range.kind == 1 ? EchoTheme.subtitle-recognition-color : EchoTheme.subtitle-translation-color;
+                }
+            }
+            Rectangle {
+                x: root.shown-fraction * parent.width - self.width / 2;
+                y: EchoTheme.border-width;
+                width: 2 * EchoTheme.radius-xs;
+                height: self.width;
+                border-radius: self.width / 2;
+                background: EchoTheme.text-primary;
+                visible: root.timeline-hovered;
+            }
+            timeline := TouchArea {
+                enabled: root.active && root.duration-seconds > 0;
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                accessible-role: slider;
+                accessible-enabled: self.enabled;
+                accessible-label: root.labels.seek;
+                accessible-value: root.current-time-label;
+                accessible-action-increment => { if self.enabled { root.seek-relative(5000); } }
+                accessible-action-decrement => { if self.enabled { root.seek-relative(-5000); } }
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        root.timeline-seeking = true;
+                    } else if event.kind == PointerEventKind.up && root.timeline-seeking {
+                        if root.duration-seconds > 0 { root.seek-to(clamp(self.mouse-x / self.width, 0, 1)); }
+                        root.timeline-seeking = false;
+                    } else if event.kind == PointerEventKind.cancel {
+                        root.timeline-seeking = false;
+                    }
+                }
+            }
+            if root.timeline-hovered : Rectangle {
+                x: clamp(root.shown-fraction * parent.width - self.width / 2, 0px, parent.width - self.width);
+                y: -root.timeline-top - self.height - EchoTheme.space-xxs;
+                width: 92px;
+                height: 24px;
+                border-radius: EchoTheme.radius-xs;
+                background: #080b11ee;
+                Text {
+                    text: root.hover-time-label;
+                    color: EchoTheme.text-primary;
+                    font-size: EchoTheme.font-caption;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+        }
+
+        Rectangle {
+            x: EchoTheme.space-md;
+            y: root.timeline-top + root.timeline-height;
+            width: parent.width - EchoTheme.space-md * 2;
+            height: 48px;
+            background: transparent;
 
             Text {
-                x: EchoTheme.space-md;
-                width: 96px;
-                height: 100%;
+                x: 0;
+                y: 0;
+                width: 76px;
+                height: parent.height;
                 text: root.current-time-label;
                 color: EchoTheme.text-body;
                 font-size: EchoTheme.font-body;
@@ -52,76 +262,183 @@ export component EchoControlBar inherits Rectangle {
             }
 
             HorizontalLayout {
-                x: (parent.width - EchoTheme.control-size * 2 - EchoTheme.play-button-width - 2 * EchoTheme.space-sm) / 2;
-                width: EchoTheme.control-size * 2 + EchoTheme.play-button-width + 2 * EchoTheme.space-sm;
-                height: EchoTheme.primary-control-height;
+                x: (parent.width - 136px) / 2;
+                y: 3px;
+                width: 136px;
+                height: 42px;
                 spacing: EchoTheme.space-sm;
-
                 EchoIconButton {
-                    icon-name: "rewind";
-                    hint: root.seek-back-label;
-                    enabled: root.active;
-                    clicked => { if root.active { root.seek-relative(-10000); } }
+                    icon-name: "rewind"; hint: root.seek-back-label; enabled: root.active;
+                    clicked => { if root.active { root.seek-relative(-5000); } }
                 }
-
                 EchoIconButton {
-                    width: EchoTheme.play-button-width;
-                    height: EchoTheme.primary-control-height;
-                    primary: true;
+                    width: EchoTheme.play-button-width; height: EchoTheme.primary-control-height; primary: true;
                     icon-name: root.is-playing ? "pause" : "play";
-                    hint: root.is-playing ? root.pause-label : root.play-label;
-                    enabled: root.active;
+                    hint: root.is-playing ? root.pause-label : root.play-label; enabled: root.active;
                     clicked => { if root.active { root.toggle-play(); } }
                 }
-
                 EchoIconButton {
-                    icon-name: "forward";
-                    hint: root.seek-forward-label;
-                    enabled: root.active;
-                    clicked => { if root.active { root.seek-relative(10000); } }
+                    icon-name: "forward"; hint: root.seek-forward-label; enabled: root.active;
+                    clicked => { if root.active { root.seek-relative(5000); } }
                 }
             }
 
             HorizontalLayout {
-                x: parent.width - self.width - EchoTheme.space-md;
-                width: EchoTheme.rate-button-width + EchoTheme.control-size * 2 + 2 * EchoTheme.space-sm;
-                height: EchoTheme.primary-control-height;
+                x: parent.width - self.width;
+                y: 4px;
+                width: EchoTheme.rate-button-width + EchoTheme.control-size * 4 + EchoTheme.space-sm * 4;
+                height: EchoTheme.control-size;
                 spacing: EchoTheme.space-sm;
+                Rectangle {
+                    width: EchoTheme.rate-button-width; height: EchoTheme.control-size;
+                    border-radius: EchoTheme.radius-sm;
+                    background: rate-hit.has-hover || root.rate-open ? EchoTheme.surface-card-raised : EchoTheme.surface-card;
+                    accessible-role: button;
+                    accessible-label: root.change-rate-label + " " + root.rate-label;
+                    accessible-enabled: root.active;
+                    accessible-action-default => {
+                        if root.active { root.rate-open = !root.rate-open; root.volume-open = false; root.captions-open = false; }
+                    }
+                    Text { text: root.rate-label; color: EchoTheme.text-body; font-size: EchoTheme.font-body; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                    rate-hit := TouchArea { enabled: root.active; clicked => { root.rate-open = !root.rate-open; root.volume-open = false; root.captions-open = false; } }
+                    Tooltip { text: @markdown("\{root.change-rate-label}"); }
+                    if root.rate-open : Rectangle {
+                        x: -44px; y: -154px; width: 144px; height: 144px;
+                        border-radius: EchoTheme.radius-md; background: #10151ff5; border-width: 1px; border-color: EchoTheme.border-soft;
+                        VerticalLayout {
+                            padding: EchoTheme.space-sm; spacing: 3px;
+                            for option in [
+                                { rate: 0.5, label: "0.50×" },
+                                { rate: 0.75, label: "0.75×" },
+                                { rate: 1.0, label: "1.00×" },
+                                { rate: 1.25, label: "1.25×" },
+                                { rate: 1.5, label: "1.50×" },
+                                { rate: 2.0, label: "2.00×" },
+                            ] : Rectangle {
+                                height: 18px;
+                                border-radius: EchoTheme.radius-xs;
+                                background: rate-option.has-hover ? EchoTheme.surface-card-raised : transparent;
+                                callback choose();
+                                choose => { if root.active { root.change-rate(option.rate); root.rate-open = false; } }
+                                accessible-role: button;
+                                accessible-enabled: root.active;
+                                accessible-label: option.label;
+                                accessible-action-default => { self.choose(); }
+                                Text {
+                                    text: option.label;
+                                    color: root.playback-rate == option.rate ? EchoTheme.accent-ready : EchoTheme.text-body;
+                                    font-size: EchoTheme.font-caption;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                rate-option := TouchArea { enabled: root.active; clicked => { parent.choose(); } }
+                            }
+                        }
+                    }
+                }
 
                 Rectangle {
-                    width: EchoTheme.rate-button-width;
-                    height: EchoTheme.control-size;
+                    width: EchoTheme.control-size; height: EchoTheme.control-size;
                     border-radius: EchoTheme.radius-sm;
-                    background: pace.has-hover ? EchoTheme.surface-card-raised : EchoTheme.surface-card;
-                    accessible-role: button;
-                    accessible-enabled: root.active;
-                    accessible-label: root.change-rate-label + " " + root.rate-label;
-                    accessible-action-default => { if root.active { root.cycle-rate(); } }
-                    Text {
-                        text: root.rate-label;
-                        color: EchoTheme.text-body;
-                        font-size: EchoTheme.font-body;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    background: root.volume-open ? EchoTheme.surface-card-raised : EchoTheme.surface-card;
+                EchoIconButton { width: parent.width; height: parent.height; enabled: root.active; icon-name: root.is-muted || root.volume <= 0 ? "mute" : "volume"; hint: root.labels.volume; clicked => { root.volume-open = !root.volume-open; root.rate-open = false; root.captions-open = false; } }
+                    if root.volume-open : Rectangle {
+                        x: -45px; y: -124px; width: 128px; height: 112px;
+                        border-radius: EchoTheme.radius-md; background: #10151ff5; border-width: 1px; border-color: EchoTheme.border-soft;
+                        VerticalLayout {
+                            padding: EchoTheme.space-sm; spacing: EchoTheme.space-xs;
+                            Text { text: root.labels.volume; color: EchoTheme.text-secondary; font-size: EchoTheme.font-caption; horizontal-alignment: center; }
+                            Rectangle {
+                                height: 20px;
+                                background: transparent;
+                                Rectangle {
+                                    x: 0; y: 8px; width: parent.width; height: 4px;
+                                    border-radius: 2px; background: #ffffff35;
+                                    Rectangle { x: 0; width: parent.width * root.volume; height: 100%; border-radius: 2px; background: EchoTheme.accent-primary; }
+                                    Rectangle { x: parent.width * root.volume - 6px; y: -4px; width: 12px; height: 12px; border-radius: 6px; background: EchoTheme.accent-ready; }
+                                }
+                                volume-slider := TouchArea {
+                                    width: parent.width; height: parent.height;
+                                    enabled: root.active;
+                                    accessible-role: slider;
+                                    accessible-label: root.labels.volume;
+                                    accessible-action-increment => { if self.enabled { root.change-volume(clamp(root.volume + 0.05, 0, 1)); } }
+                                    accessible-action-decrement => { if self.enabled { root.change-volume(clamp(root.volume - 0.05, 0, 1)); } }
+                                    pointer-event(event) => {
+                                        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                            root.volume-dragging = true;
+                                            root.change-volume(clamp(self.mouse-x / self.width, 0, 1));
+                                        } else if event.kind == PointerEventKind.move && root.volume-dragging {
+                                            root.change-volume(clamp(self.mouse-x / self.width, 0, 1));
+                                        } else if event.kind == PointerEventKind.up && root.volume-dragging {
+                                            root.change-volume(clamp(self.mouse-x / self.width, 0, 1));
+                                            root.volume-dragging = false;
+                                        } else if event.kind == PointerEventKind.cancel {
+                                            root.volume-dragging = false;
+                                        }
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                height: 22px; background: transparent;
+                                Text { text: root.is-muted ? root.sound-label : root.muted-label; color: EchoTheme.text-body; font-size: EchoTheme.font-caption; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { enabled: root.active; width: parent.width; height: parent.height; clicked => { root.toggle-mute(); } }
+                            }
+                        }
                     }
-                    pace := TouchArea { enabled: root.active; clicked => { if root.active { root.cycle-rate(); } } }
-                    Tooltip { text: @markdown("\{root.change-rate-label}"); }
                 }
 
-                EchoIconButton {
-                    icon-name: root.is-muted ? "mute" : "volume";
-                    hint: root.is-muted ? root.sound-label : root.muted-label;
-                    enabled: root.active;
-                    clicked => { if root.active { root.toggle-mute(); } }
+                Rectangle {
+                    width: EchoTheme.control-size; height: EchoTheme.control-size;
+                    border-radius: EchoTheme.radius-sm;
+                    background: root.captions-open ? EchoTheme.surface-card-raised : EchoTheme.surface-card;
+                    EchoIconButton { width: parent.width; height: parent.height; enabled: root.active; icon-name: root.subtitle-mode == 3 ? "captions-off" : "captions"; hint: root.labels.captions; clicked => { root.captions-open = !root.captions-open; root.rate-open = false; root.volume-open = false; } }
+                    if root.captions-open : Rectangle {
+                        x: -182px; y: -210px; width: 220px; height: 198px;
+                        border-radius: EchoTheme.radius-md; background: #10151ff5; border-width: 1px; border-color: EchoTheme.border-soft;
+                        VerticalLayout {
+                            padding: EchoTheme.space-sm; spacing: 3px;
+                            Text { text: root.labels.captions; color: EchoTheme.text-secondary; font-size: EchoTheme.font-caption; }
+                            for mode in [0, 1, 2, 3] : Rectangle {
+                                height: 22px; background: transparent;
+                                Text {
+                                    x: 0; y: 0; width: parent.width; height: parent.height;
+                                    text: mode == 0 ? root.labels.bilingual : (mode == 1 ? root.labels.translation_only : (mode == 2 ? root.labels.original_only : root.labels.hidden));
+                                    color: root.subtitle-mode == mode ? EchoTheme.accent-primary : EchoTheme.text-body;
+                                    font-size: EchoTheme.font-body; vertical-alignment: center;
+                                }
+                                TouchArea { enabled: root.active; x: 0; y: 0; width: parent.width; height: parent.height; clicked => { root.set-subtitle-mode(mode); root.captions-open = false; } }
+                            }
+                            Rectangle {
+                                height: 22px; background: transparent;
+                                Text { x: 0; y: 0; width: 64px; height: parent.height; text: "−0.1s"; color: EchoTheme.text-body; font-size: EchoTheme.font-caption; vertical-alignment: center; }
+                                TouchArea { enabled: root.active; x: 0; y: 0; width: 64px; height: parent.height; accessible-role: button; accessible-label: root.labels.offset_back; accessible-action-default => { if root.active { root.adjust-subtitle-offset(-100); } } clicked => { root.adjust-subtitle-offset(-100); } }
+                                Text { x: 64px; y: 0; width: parent.width - 128px; height: parent.height; text: root.subtitle-offset-label; color: EchoTheme.text-secondary; font-size: EchoTheme.font-caption; horizontal-alignment: center; vertical-alignment: center; }
+                                Text { x: parent.width - 64px; y: 0; width: 64px; height: parent.height; text: "+0.1s"; color: EchoTheme.text-body; font-size: EchoTheme.font-caption; horizontal-alignment: right; vertical-alignment: center; }
+                                TouchArea { enabled: root.active; x: parent.width - 64px; y: 0; width: 64px; height: parent.height; accessible-role: button; accessible-label: root.labels.offset_forward; accessible-action-default => { if root.active { root.adjust-subtitle-offset(100); } } clicked => { root.adjust-subtitle-offset(100); } }
+                            }
+                            Rectangle {
+                                height: 20px; background: transparent;
+                                Text { x: 0; y: 0; width: parent.width; height: parent.height; text: (root.subtitle-hover-pause ? "✓ " : "") + root.labels.hover_pause; color: EchoTheme.text-body; font-size: EchoTheme.font-caption; vertical-alignment: center; }
+                                TouchArea { enabled: root.active; x: 0; y: 0; width: parent.width; height: parent.height; clicked => { root.toggle-subtitle-hover-pause(); } }
+                            }
+                            Rectangle {
+                                height: 20px; background: transparent;
+                                Text { x: 0; y: 0; width: parent.width; height: parent.height; text: (root.subtitle-backdrop ? "✓ " : "") + root.labels.backdrop; color: EchoTheme.text-body; font-size: EchoTheme.font-caption; vertical-alignment: center; }
+                                TouchArea { enabled: root.active; x: 0; y: 0; width: parent.width; height: parent.height; clicked => { root.toggle-subtitle-backdrop(); } }
+                            }
+                        }
+                    }
                 }
-
                 EchoIconButton {
-                    icon-name: "fullscreen";
-                    hint: root.fullscreen-label;
-                    enabled: root.active;
-                    clicked => { if root.active { root.toggle-fullscreen(); } }
+                    enabled: root.active && (root.primary-subtitle-lines.length > 0 || root.secondary-subtitle-lines.length > 0);
+                    icon-name: "copy"; hint: root.labels.copy;
+                    clicked => {
+                        if root.primary-subtitle-lines.length > 0 { root.copy-subtitle(root.primary-subtitle-lines[0]); }
+                        else if root.secondary-subtitle-lines.length > 0 { root.copy-subtitle(root.secondary-subtitle-lines[0]); }
+                    }
                 }
+                EchoIconButton { enabled: root.active; icon-name: root.full-screen ? "fullscreen-exit" : "fullscreen"; hint: root.fullscreen-label; clicked => { root.toggle-fullscreen(); } }
             }
         }
     }

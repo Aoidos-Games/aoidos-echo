@@ -168,3 +168,60 @@ fn native_background_playback_switches_media_and_recovers_from_invalid_input()
     assert_eq!(reopened.pts_ms(), 0);
     Ok(())
 }
+
+#[test]
+fn native_background_close_cancels_preview_and_can_reopen() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut player = PlayerController::new();
+    player.enable_background_decode();
+    player.open_video(fixture(H264.name));
+    assert_preview(H264, &wait_for_preview(&mut player)?, 0);
+    player.set_muted(true);
+    player.seek_ms(1_300);
+
+    player.close_video();
+    assert_eq!(player.state(), PlaybackState::Stopped);
+    assert_eq!(player.current_video(), None, "关闭后不再持有旧视频");
+    assert_eq!(player.pts_ms(), 0);
+    assert!(!player.needs_playback_preview(), "关闭后不再等待旧预览");
+    assert_eq!(player.duration_ms(), None, "关闭后已释放旧媒体管线");
+
+    player.open_video(fixture(HEVC.name));
+    assert_preview(HEVC, &wait_for_preview(&mut player)?, 0);
+    assert!(player.is_muted(), "重新打开媒体仍保留静音偏好");
+    Ok(())
+}
+
+#[test]
+fn native_background_seek_to_duration_end_shows_last_decoded_frame()
+-> Result<(), Box<dyn std::error::Error>> {
+    let path = fixture(H264.name);
+    let mut decoder =
+        FfmpegDecoder::open(&path, DemuxRole::Playback, HwAccelPolicy::software_only())?;
+    let duration_ms = i64::try_from(
+        decoder
+            .info()
+            .duration
+            .ok_or("H.264 fixture must report a duration")?
+            .as_millis(),
+    )?;
+    let mut last_frame_pts = None;
+    while let Some(frame) = decoder.next_video_frame()? {
+        last_frame_pts = Some(frame.pts.as_millis());
+    }
+    let last_frame_pts = last_frame_pts.ok_or("H.264 fixture must contain video frames")?;
+
+    let mut player = PlayerController::new();
+    player.enable_background_decode();
+    player.open_video(path);
+    let _ = wait_for_preview(&mut player)?;
+    assert_eq!(player.duration_ms(), Some(duration_ms));
+    player.toggle_play_pause();
+    player.seek_ms(duration_ms.saturating_sub(1));
+
+    let preview = wait_for_preview(&mut player)?;
+    assert_preview(H264, &preview, last_frame_pts);
+    assert_eq!(player.state(), PlaybackState::Paused);
+    assert_eq!(player.pts_ms(), duration_ms - 1);
+    Ok(())
+}
