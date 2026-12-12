@@ -265,6 +265,7 @@ struct Worker<I, O> {
     control: Arc<Control>,
     busy: bool,
     disabled: bool,
+    backend: Arc<Mutex<Option<String>>>,
 }
 
 impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
@@ -280,7 +281,7 @@ impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
     where
         S: 'static,
     {
-        Self::start_inner(name, spawn, handle, run, None)
+        Self::start_inner(name, spawn, handle, run, None, |_| None)
     }
 
     fn start_reported<S>(
@@ -292,11 +293,19 @@ impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
         + 'static,
         handle: fn(&S) -> &SidecarCancellation,
         run: fn(&mut S, &I) -> Result<O, InferenceError>,
+        backend_of: fn(&S) -> Option<&str>,
     ) -> std::io::Result<Self>
     where
         S: 'static,
     {
-        Self::start_inner(name, spawn, handle, run, Some((component, status)))
+        Self::start_inner(
+            name,
+            spawn,
+            handle,
+            run,
+            Some((component, status)),
+            backend_of,
+        )
     }
 
     fn start_inner<S>(
@@ -307,6 +316,7 @@ impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
         handle: fn(&S) -> &SidecarCancellation,
         run: fn(&mut S, &I) -> Result<O, InferenceError>,
         observed_status: Option<(&'static str, Status)>,
+        backend_of: fn(&S) -> Option<&str>,
     ) -> std::io::Result<Self>
     where
         S: 'static,
@@ -318,6 +328,8 @@ impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
             active: Mutex::new(None),
         });
         let state = Arc::clone(&control);
+        let backend = Arc::new(Mutex::new(None));
+        let reported_backend = Arc::clone(&backend);
         thread::Builder::new().name(name.into()).spawn(move || {
             let mut session = None;
             for job in input {
@@ -343,7 +355,13 @@ impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
                     let attempt = (|| {
                         let instance = match session.as_mut() {
                             Some(instance) => instance,
-                            None => session.insert(spawn(&register)?),
+                            None => {
+                                let instance = session.insert(spawn(&register)?);
+                                if let Ok(mut label) = reported_backend.lock() {
+                                    *label = backend_of(instance).map(str::to_owned);
+                                }
+                                instance
+                            }
                         };
                         if !register(handle(instance)) {
                             return Ok(None);
@@ -359,6 +377,9 @@ impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
                         }
                         Err(error) => {
                             session = None;
+                            if let Ok(mut label) = reported_backend.lock() {
+                                *label = None;
+                            }
                             if state.generation.load(Ordering::Acquire) != job.generation {
                                 break Ok(None);
                             }
@@ -412,6 +433,7 @@ impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
             control,
             busy: false,
             disabled: false,
+            backend,
         })
     }
 
@@ -499,6 +521,7 @@ impl LiveInference {
         asr_model_override: Option<PathBuf>,
         llm_model_override: Option<PathBuf>,
         subtitle_languages: Option<(&str, &str)>,
+        glossary_path: Option<&Path>,
     ) -> Result<Self, String> {
         let discovered = WorkerFactory::discover().map_err(|error| error.to_string())?;
         let mut config = discovered.config().clone();
@@ -537,12 +560,12 @@ impl LiveInference {
         let source_language = config.asr.source_language.as_str().to_owned();
         let target_language =
             std::env::var("AOIDOS_TARGET_LANGUAGE").unwrap_or_else(|_| target.to_owned());
-        let glossary = std::env::var_os("AOIDOS_GLOSSARY")
-            .and_then(|path| {
-                load_glossary(Path::new(&path))
-                    .map_err(|err| eprintln!("{err}"))
-                    .ok()
-            })
+        let glossary_override = std::env::var_os("AOIDOS_GLOSSARY");
+        let glossary = glossary_override
+            .as_deref()
+            .map(Path::new)
+            .or_else(|| glossary_path.filter(|path| path.is_file()))
+            .and_then(|path| load_glossary(path).map_err(|err| eprintln!("{err}")).ok())
             .unwrap_or_default();
         let status = Arc::new(Mutex::new(BTreeMap::new()));
         let export_path = path.clone();
@@ -554,6 +577,7 @@ impl LiveInference {
             move |register| asr_factory.spawn_asr_controlled(register),
             AsrSession::cancellation_handle,
             |session, batch: &AsrAudioBatch| session.transcribe_at(batch.start_ms, &batch.samples),
+            AsrSession::backend,
         )
         .map_err(|error| format!("启动 ASR 工作线程失败：{error}"))?;
         let llm = if factory.config().llm.model.is_file() {
@@ -564,6 +588,7 @@ impl LiveInference {
                 move |register| factory.spawn_llm_controlled(register),
                 LlmSession::cancellation_handle,
                 translate,
+                LlmSession::backend,
             ) {
                 Ok(worker) => Some(worker),
                 Err(error) => {
@@ -702,6 +727,15 @@ impl LiveInference {
             }
             self.restored.push_back(segment);
         }
+    }
+
+    pub(crate) fn backends(&self) -> [Option<String>; 2] {
+        [
+            self.asr.backend.lock().ok().and_then(|label| label.clone()),
+            self.llm
+                .as_ref()
+                .and_then(|worker| worker.backend.lock().ok()?.clone()),
+        ]
     }
 
     pub(crate) fn status(&self) -> Option<String> {

@@ -8,3 +8,6 @@ libasound2-dev
 # SDK 媒体库的 VA-API 运行时依赖
 libva2
 libva-drm2
+
+# AppImage 桌面图标转换
+imagemagick

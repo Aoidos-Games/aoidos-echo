@@ -1,6 +1,7 @@
 //! `aoidos-echo` 工作区开发调度入口（复用 `aoidos-xtask` 核心，并扩展 `fetch-sdk`）。
 
 mod fetch_sdk;
+mod package;
 
 use std::env;
 use std::process::ExitCode;
@@ -162,6 +163,7 @@ fn dispatch() -> Result {
             hooks::check_build(&project, XTASK_PACKAGE, HOOK_BINARY, false)
         }
         Some("fetch-sdk") => fetch_sdk::run(&project, &args[1..]),
+        Some("package") => package::run(&project, &args[1..]),
         Some("ub-check") => {
             reject_extra_args("ub-check", &args[1..])?;
             diagnostics::miri(&project, &MIRI_SPEC)
@@ -196,11 +198,12 @@ fn dispatch() -> Result {
 }
 
 fn usage() -> &'static str {
-    "用法：cargo <format|lint|quality|ub-check|coverage|dependency-audit|test-plan|verify-changed|hooks|xtask fetch-sdk>\n\
+    "用法：cargo <format|lint|quality|ub-check|coverage|dependency-audit|test-plan|verify-changed|hooks|xtask fetch-sdk|package>\n\
      - cargo format [--check]\n\
      - cargo lint [layering|clippy] --check\n\
      - cargo quality\n\
      - cargo xtask fetch-sdk [--target <win-x64|linux-x64|macos-arm64>] [--package <media|ggml|asr-worker|llm-worker|ggml-cuda>] [--from-file <path>|--base-url <url>] [--cache-dir <dir>]\n\
+     - cargo xtask package [--target <win-x64|linux-x64|macos-arm64>] [--out-dir <path>]\n\
      - cargo ub-check\n\
      - cargo coverage\n\
      - cargo dependency-audit\n\

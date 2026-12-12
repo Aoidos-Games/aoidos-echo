@@ -160,6 +160,9 @@ pub(crate) fn seek_target(target: i64, duration: Option<i64>) -> i64 {
 }
 
 pub(crate) fn clear_media(window: &EchoMainWindow) {
+    if window.get_glossary_open() && window.get_glossary_media_scope() {
+        window.invoke_dismiss_glossary();
+    }
     window.set_video_frame(slint::Image::default());
     window.set_duration_seconds(0.0);
     window.set_position_seconds(0.0);

@@ -14,13 +14,286 @@ use echo_core::{Glossary, SubtitleSegment, resolve_non_overwriting_srt_path};
 mod download;
 mod hardware;
 
-pub use download::{DownloadError, download_model};
+pub use download::{
+    DownloadControl, DownloadError, DownloadProgress, download_model, download_model_with_progress,
+};
 pub use hardware::detect_hardware_profile;
 
 /// 返回当前宿主平台上 `aoidos-echo` 的默认本地模型缓存目录。
 #[must_use]
 pub fn default_models_dir() -> Option<PathBuf> {
     dirs::cache_dir("aoidos-echo").map(|root| root.join("models"))
+}
+
+/// 返回模型缓存当前占用的普通文件字节数；符号链接和子目录不会跟随统计。
+pub fn model_cache_bytes(directory: &Path) -> io::Result<u64> {
+    fn walk(path: &Path, total: &mut u64) -> io::Result<()> {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if metadata.is_file() {
+                *total = total.saturating_add(metadata.len());
+            } else if metadata.is_dir() {
+                walk(&entry.path(), total)?;
+            }
+        }
+        Ok(())
+    }
+    if !directory.exists() {
+        return Ok(0);
+    }
+    let mut total = 0;
+    walk(directory, &mut total)?;
+    Ok(total)
+}
+
+/// 返回模型缓存中未完成下载文件的占用字节数。
+pub fn partial_download_bytes(directory: &Path) -> io::Result<u64> {
+    let staging = directory.join(".downloads");
+    let entries = match fs::read_dir(staging) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut total = 0_u64;
+    for entry in entries {
+        let path = entry?.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.is_file()
+            && path
+                .extension()
+                .is_some_and(|extension| extension == "part")
+        {
+            total = total.saturating_add(metadata.len());
+        }
+    }
+    Ok(total)
+}
+
+/// 删除 `.downloads` 中未被其他下载持锁的暂存文件，返回释放的字节数。
+pub fn clean_partial_downloads(directory: &Path) -> io::Result<u64> {
+    let staging = directory.join(".downloads");
+    let entries = match fs::read_dir(&staging) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut freed = 0_u64;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "part")
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let Some(_lock) = try_model_download_lock(&path.with_extension("lock"))? else {
+            continue;
+        };
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                fs::remove_file(&path)?;
+                freed = freed.saturating_add(metadata.len());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(freed)
+}
+
+struct DownloadLock(fs::File);
+
+impl Drop for DownloadLock {
+    fn drop(&mut self) {
+        // 显式解锁，避免其他线程并发启动子进程时短暂继承的句柄延迟释放。
+        let _ = self.0.unlock();
+    }
+}
+
+fn try_model_download_lock(path: &Path) -> io::Result<Option<DownloadLock>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "模型下载锁须为普通文件",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(DownloadLock(file))),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// 返回已安装的 CUDA 动态后端目录；优先使用用户显式配置。
+#[must_use]
+pub fn cuda_plugin_dir() -> Option<PathBuf> {
+    let configured = std::env::var_os("AOIDOS_GGML_PLUGIN_DIR").map(PathBuf::from);
+    configured
+        .filter(|path| {
+            path.join("ggml-cuda").exists()
+                || path.join("libggml-cuda.so").exists()
+                || path.join("ggml-cuda.dll").exists()
+        })
+        .or_else(|| {
+            let version = sdk_lock_version()?;
+            let root =
+                dirs::cache_dir("aoidos-echo")?.join(format!("plugins/ggml-cuda/{version}/lib"));
+            root.is_dir().then_some(root)
+        })
+}
+
+fn sdk_lock_version() -> Option<String> {
+    include_str!("../../../sdk-lock.toml")
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("sdk_version = "))
+        .map(|version| version.trim_matches('"').to_owned())
+}
+
+/// 下载、校验并安装 sdk-lock.toml 锁定的 Linux CUDA 动态后端包。
+///
+/// # Errors
+/// 当前平台无锁定 CUDA 产物、网络传输、SHA-256 校验或归档展开失败时返回错误。
+pub fn install_cuda_plugin() -> Result<PathBuf, String> {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    return Err("当前平台没有锁定的 CUDA 插件包（仅 Linux x86_64 可用）".into());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        install_cuda_plugin_linux()
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn install_cuda_plugin_linux() -> Result<PathBuf, String> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // 版本与归档摘要来自仓库锁文件，下载内容必须通过摘要校验后才解压。
+    let lock = include_str!("../../../sdk-lock.toml");
+    let mut version = sdk_lock_version();
+    let mut in_cuda_section = false;
+    let mut filename = None;
+    let mut expected_digest = None;
+    for line in lock.lines().map(str::trim) {
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_cuda_section = section == "ggml-cuda.linux-x64";
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("sdk_version = ") {
+            version = Some(value.trim_matches('"').to_owned());
+        } else if in_cuda_section && line.starts_with("filename = ") {
+            filename = Some(line[11..].trim().trim_matches('"').to_owned());
+        } else if in_cuda_section && line.starts_with("sha256 = ") {
+            expected_digest = Some(line[9..].trim().trim_matches('"').to_owned());
+        }
+    }
+    let version = version.ok_or("sdk-lock.toml 缺少 SDK 版本")?;
+    let filename = filename.ok_or("sdk-lock.toml 缺少 Linux CUDA 包名")?;
+    let expected_digest = expected_digest.ok_or("sdk-lock.toml 缺少 Linux CUDA 摘要")?;
+    let cache = dirs::cache_dir("aoidos-echo").ok_or("无法确定模型缓存目录")?;
+    let plugins = cache.join("plugins/ggml-cuda");
+    let target = plugins.join(format!("{version}/lib"));
+    if target.join("libggml-cuda.so").is_file() {
+        return Ok(target);
+    }
+    fs::create_dir_all(&plugins).map_err(|error| error.to_string())?;
+    let _install_lock = try_model_download_lock(&plugins.join(".install.lock"))
+        .map_err(|error| error.to_string())?
+        .ok_or("CUDA 插件安装已在进行")?;
+    if target.join("libggml-cuda.so").is_file() {
+        return Ok(target);
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_nanos();
+    let staging = plugins.join(format!(".install-{}-{nonce}", std::process::id()));
+    fs::create_dir(&staging).map_err(|error| error.to_string())?;
+    let archive = staging.join(&filename);
+    let url = format!(
+        "https://github.com/Aoidos-Games/aoidos-sdk/releases/download/v{version}/{filename}"
+    );
+    let status = Command::new("curl")
+        .args([
+            "--disable",
+            "--fail",
+            "--location",
+            "--proto",
+            "=https",
+            "--retry",
+            "3",
+            "--retry-all-errors",
+            "--output",
+        ])
+        .arg(&archive)
+        .arg(url)
+        .status()
+        .map_err(|error| format!("无法运行系统 curl：{error}"))?;
+    if !status.success() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!("CUDA 插件下载失败：{status}"));
+    }
+    let mut file = fs::File::open(&archive).map_err(|error| error.to_string())?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(|error| error.to_string())?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    let actual = digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if !actual.eq_ignore_ascii_case(&expected_digest) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!(
+            "CUDA 插件 SHA-256 不匹配：期望 {expected_digest}，实际 {actual}"
+        ));
+    }
+    let unpacked = staging.join("unpacked");
+    fs::create_dir(&unpacked).map_err(|error| error.to_string())?;
+    let status = Command::new("tar")
+        .args(["-xzf"])
+        .arg(&archive)
+        .args(["-C"])
+        .arg(&unpacked)
+        .arg("--strip-components=1")
+        .status()
+        .map_err(|error| format!("无法运行系统 tar：{error}"))?;
+    if !status.success() || !unpacked.join("lib/libggml-cuda.so").is_file() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err("CUDA 插件归档结构无效".into());
+    }
+    let final_root = plugins.join(&version);
+    match fs::rename(&unpacked, &final_root) {
+        Ok(()) => {}
+        Err(_error) if final_root.join("lib/libggml-cuda.so").is_file() => {}
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!("无法发布 CUDA 插件目录：{error}"));
+        }
+    }
+    let _ = fs::remove_dir_all(&staging);
+    Ok(target)
 }
 
 /// 宿主 GPU / 统一内存硬件画像，用于自动推荐离线模型档位与后端策略。
@@ -638,6 +911,53 @@ fn parse_srt_timestamp(raw: &str) -> Result<i64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(miri))]
+    #[test]
+    fn partial_cleanup_only_removes_part_files_and_reports_freed_bytes() -> io::Result<()> {
+        let dir = test_directory("partial-cleanup")?;
+        let staging = dir.join(".downloads");
+        fs::create_dir_all(&staging)?;
+        fs::write(staging.join("abc.part"), b"12345")?;
+        fs::write(staging.join("abc.lock"), b"lock")?;
+        let busy = staging.join("busy.part");
+        fs::write(&busy, b"abc")?;
+        let lock = try_model_download_lock(&busy.with_extension("lock"))?
+            .ok_or_else(|| io::Error::other("无法获取测试下载锁"))?;
+        assert_eq!(clean_partial_downloads(&dir)?, 5);
+        assert!(!staging.join("abc.part").exists());
+        assert!(staging.join("abc.lock").exists());
+        assert_eq!(fs::read(&busy)?, b"abc");
+        drop(lock);
+        assert_eq!(clean_partial_downloads(&dir)?, 3);
+        assert!(!busy.exists());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cache_size_counts_regular_files_without_following_links() -> io::Result<()> {
+        let dir = test_directory("cache-size")?;
+        fs::write(dir.join("model.bin"), b"123456")?;
+        fs::create_dir(dir.join("nested"))?;
+        fs::write(dir.join("nested/part"), b"123")?;
+        assert_eq!(model_cache_bytes(&dir)?, 9);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    fn test_directory(label: &str) -> io::Result<PathBuf> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "aoidos-echo-models-{label}-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&path)?;
+        Ok(path)
+    }
 
     #[test]
     fn hardware_tiering_recommends_specialized_translation_models() {

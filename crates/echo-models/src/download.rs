@@ -1,15 +1,17 @@
 //! 使用系统 `curl` 续传模型权重，按锁定的字节长度和 SHA-256 校验后再发布。
 
 use std::fmt::{self, Write as _};
-use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::{ModelMirror, ModelSpec, publish_model_without_replace};
+use crate::{ModelMirror, ModelSpec, publish_model_without_replace, try_model_download_lock};
 
 /// 下载、中断恢复与完整性校验的失败原因。
 #[derive(Debug)]
@@ -17,6 +19,9 @@ pub enum DownloadError {
     InvalidSpec,
     InvalidSource,
     Busy,
+    Paused {
+        received: u64,
+    },
     Io(io::Error),
     Transfer {
         status: ExitStatus,
@@ -43,6 +48,7 @@ impl fmt::Display for DownloadError {
             Self::InvalidSpec => write!(f, "模型条目缺少有效的文件名、长度或 SHA-256"),
             Self::InvalidSource => write!(f, "模型源必须是 HTTP 或 HTTPS 下载地址"),
             Self::Busy => write!(f, "相同模型权重已有下载任务正在运行"),
+            Self::Paused { received } => write!(f, "模型下载已暂停（已接收 {received} 字节）"),
             Self::Io(err) => write!(f, "{err}"),
             Self::Transfer {
                 status,
@@ -74,6 +80,49 @@ impl fmt::Display for DownloadError {
     }
 }
 
+/// 可在线程间共享的下载暂停开关；暂停保留 `.part`，再次启动时自动续传。
+#[derive(Debug, Clone, Default)]
+pub struct DownloadControl(Arc<AtomicBool>);
+
+impl DownloadControl {
+    /// 请求暂停当前下载。
+    pub fn pause(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+    /// 清除暂停标记，供恢复任务使用。
+    pub fn resume(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+    /// 返回当前是否处于暂停状态。
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// 下载进度快照。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub received: u64,
+    pub total: u64,
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::DownloadControl;
+
+    #[test]
+    fn download_control_pause_and_resume_are_shared_across_clones() {
+        let control = DownloadControl::default();
+        let worker = control.clone();
+        assert!(!worker.is_paused());
+        control.pause();
+        assert!(worker.is_paused());
+        worker.resume();
+        assert!(!control.is_paused());
+    }
+}
+
 impl std::error::Error for DownloadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -100,15 +149,6 @@ impl ModelSpec {
     }
 }
 
-struct DownloadLock(File);
-
-impl Drop for DownloadLock {
-    fn drop(&mut self) {
-        // 显式解锁，避免其他线程并发 spawn 时短暂继承的句柄延迟释放。
-        let _ = self.0.unlock();
-    }
-}
-
 /// 下载清单锁定的模型权重，并返回已校验的本地路径。
 ///
 /// 暂存文件按摘要命名，可跨镜像续传。只在长度与摘要吻合时发布到模型目录。
@@ -121,6 +161,23 @@ pub fn download_model(
     spec: &ModelSpec,
     mirror: &ModelMirror,
     models_dir: &Path,
+) -> Result<PathBuf, DownloadError> {
+    download_model_with_progress(
+        spec,
+        mirror,
+        models_dir,
+        &DownloadControl::default(),
+        |_| {},
+    )
+}
+
+/// 带暂停控制和进度通知的可续传模型下载。
+pub fn download_model_with_progress(
+    spec: &ModelSpec,
+    mirror: &ModelMirror,
+    models_dir: &Path,
+    control: &DownloadControl,
+    mut progress: impl FnMut(DownloadProgress),
 ) -> Result<PathBuf, DownloadError> {
     let filename = &spec.filename;
     if filename.is_empty()
@@ -154,18 +211,7 @@ pub fn download_model(
     let staging_dir = models_dir.join(".downloads");
     fs::create_dir_all(&staging_dir)?;
     let lock_path = staging_dir.join(format!("{digest}.lock"));
-    let _ = regular_file_size(&lock_path)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)?;
-    let _lock = match lock.try_lock() {
-        Ok(()) => DownloadLock(lock),
-        Err(TryLockError::WouldBlock) => return Err(DownloadError::Busy),
-        Err(TryLockError::Error(err)) => return Err(err.into()),
-    };
+    let _lock = try_model_download_lock(&lock_path)?.ok_or(DownloadError::Busy)?;
 
     // 保留锁文件，让后续进程与已打开该文件的进程互斥。
     if let Some(size) = regular_file_size(&target)? {
@@ -179,7 +225,7 @@ pub fn download_model(
         offset = 0;
     }
     if offset < spec.size_bytes {
-        transfer(&url, &part, offset, spec.size_bytes)?;
+        transfer(&url, &part, offset, spec.size_bytes, control, &mut progress)?;
     }
 
     let size = regular_file_size(&part)?.unwrap_or(0);
@@ -250,7 +296,14 @@ fn verify_file(path: &Path, size: u64, spec: &ModelSpec) -> Result<(), DownloadE
     Ok(())
 }
 
-fn transfer(url: &str, part: &Path, mut offset: u64, size: u64) -> Result<(), DownloadError> {
+fn transfer(
+    url: &str,
+    part: &Path,
+    mut offset: u64,
+    size: u64,
+    control: &DownloadControl,
+    progress: &mut impl FnMut(DownloadProgress),
+) -> Result<(), DownloadError> {
     loop {
         let mut file = OpenOptions::new()
             .write(true)
@@ -302,8 +355,27 @@ fn transfer(url: &str, part: &Path, mut offset: u64, size: u64) -> Result<(), Do
             .map_err(|err| io::Error::new(err.kind(), format!("无法运行系统 curl：{err}")))?;
         let limit = (size - offset).saturating_add(1);
         // 由持锁进程写入，主进程被终止后 curl 无法再改变暂存文件。
-        let (copied, status, diagnostics) = thread::scope(|scope| {
-            let stderr = child.stderr.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let child = Mutex::new(child);
+        let pause_observed = AtomicBool::new(false);
+        let (copied, status, diagnostics, paused) = thread::scope(|scope| {
+            let (finish, finished) = mpsc::channel::<()>();
+            let observed_pause = &pause_observed;
+            let watched_child = &child;
+            let watchdog = scope.spawn(move || {
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    finished.recv_timeout(std::time::Duration::from_millis(25))
+                {
+                    if control.is_paused() {
+                        observed_pause.store(true, Ordering::Release);
+                        if let Ok(mut process) = watched_child.lock() {
+                            let _ = process.kill();
+                        }
+                        break;
+                    }
+                }
+            });
             let diagnostics = scope.spawn(move || -> io::Result<Vec<u8>> {
                 let mut bytes = Vec::new();
                 if let Some(mut pipe) = stderr {
@@ -311,24 +383,60 @@ fn transfer(url: &str, part: &Path, mut offset: u64, size: u64) -> Result<(), Do
                 }
                 Ok(bytes)
             });
-            let copied = child
-                .stdout
-                .take()
+            let copied = stdout
                 .ok_or_else(|| io::Error::other("无法获取 curl stdout 管道"))
-                .and_then(|pipe| io::copy(&mut pipe.take(limit), &mut file));
-            if !copied.as_ref().is_ok_and(|count| *count <= size - offset) {
+                .and_then(|mut pipe| {
+                    let mut received = 0_u64;
+                    let mut buffer = [0_u8; 64 * 1024];
+                    loop {
+                        if control.is_paused() {
+                            pause_observed.store(true, Ordering::Release);
+                            break;
+                        }
+                        let allowance =
+                            limit.saturating_sub(received).min(buffer.len() as u64) as usize;
+                        if allowance == 0 {
+                            break;
+                        }
+                        let count = pipe.read(&mut buffer[..allowance])?;
+                        if count == 0 {
+                            break;
+                        }
+                        file.write_all(&buffer[..count])?;
+                        received = received.saturating_add(count as u64);
+                        progress(DownloadProgress {
+                            received: offset.saturating_add(received),
+                            total: size,
+                        });
+                    }
+                    Ok(received)
+                });
+            // 先退出观察线程，再回收 curl，避免暂停请求触及已经结束的进程。
+            drop(finish);
+            watchdog
+                .join()
+                .map_err(|_| io::Error::other("curl 暂停监视线程异常退出"))?;
+            let paused = pause_observed.load(Ordering::Acquire);
+            let mut child = child
+                .lock()
+                .map_err(|_| io::Error::other("curl 进程句柄不可用"))?;
+            if paused || !copied.as_ref().is_ok_and(|count| *count <= size - offset) {
                 let _ = child.kill();
             }
             let status = child.wait()?;
             let diagnostics = diagnostics
                 .join()
                 .map_err(|_| io::Error::other("curl stderr 读取线程异常退出"))??;
-            Ok::<_, io::Error>((copied?, status, diagnostics))
+            Ok::<_, io::Error>((copied?, status, diagnostics, paused))
         })?;
         let diagnostics = String::from_utf8_lossy(&diagnostics);
         let (detail, code) = diagnostics.rsplit_once('\n').unwrap_or((&diagnostics, ""));
         let http_status = code.parse().ok().filter(|code| *code != 0);
         let actual = offset.saturating_add(copied);
+        if paused {
+            file.sync_all()?;
+            return Err(DownloadError::Paused { received: actual });
+        }
         if actual > size {
             drop(file);
             fs::remove_file(part)?;

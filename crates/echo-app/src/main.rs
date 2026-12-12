@@ -12,14 +12,18 @@ use std::time::{Duration, Instant};
 use echo_app::{LaunchMode, PlayerController, resolve_launch_mode};
 use echo_core::{Locale, PlaybackState, UiStrings};
 use slint::winit_030::WinitWindowAccessor as _;
-use slint::{ComponentHandle as _, ModelRc, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 mod desktop_render;
+mod glossary;
+mod glossary_ui;
+mod model_center;
 mod playback_ui;
 mod playlist;
 mod playlist_ui;
 mod recent_history;
 mod settings;
+mod tracks_ui;
 mod window_chrome;
 
 use desktop_render::DesktopRenderer;
@@ -104,6 +108,7 @@ fn run_desktop_gui(
 
     DesktopRenderer::select_backend()?;
     let window = ui::EchoMainWindow::new()?;
+    window.set_cuda_plugin_supported(cfg!(all(target_os = "linux", target_arch = "x86_64")));
     let renderer = attach_desktop_renderer(&window, *retry_software)?;
     let startup_error = Rc::new(Cell::new(false));
     let startup_deadline = Instant::now() + Duration::from_secs(15);
@@ -116,6 +121,7 @@ fn run_desktop_gui(
     let selection = Rc::new(RefCell::new(initial_video));
     let playlist = Rc::new(RefCell::new(Playlist::load()));
     let history = Rc::new(RefCell::new(RecentHistory::load()));
+    glossary_ui::bind(&window, &controller);
 
     apply_locale(&window, settings.borrow().current.locale);
     update_subtitle_language_settings(&window, &settings.borrow().current);
@@ -127,6 +133,7 @@ fn run_desktop_gui(
 
     bind_settings(&window, &settings, &models);
     playback_ui::bind(&window, &controller, &osd);
+    tracks_ui::bind(&window, &controller);
 
     {
         let controller = Rc::clone(&controller);
@@ -240,6 +247,8 @@ fn run_desktop_gui(
         let mut shown_status = None;
         let mut timeline = playback_ui::Timeline::default();
         let mut next_playlist_check = Instant::now();
+        let mut next_tracks_check = Instant::now();
+        let mut next_download_refresh = Instant::now();
         frame_timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
             if let Some(w) = weak.upgrade() {
                 if wait_for_gpu
@@ -265,6 +274,12 @@ fn run_desktop_gui(
                     };
                     w.set_settings_message(message.into());
                     update_model_rows(&w, &models.borrow(), &settings.borrow().current);
+                } else if w.get_settings_open()
+                    && models.borrow().download_active()
+                    && Instant::now() >= next_download_refresh
+                {
+                    update_model_rows(&w, &models.borrow(), &settings.borrow().current);
+                    next_download_refresh = Instant::now() + Duration::from_millis(250);
                 }
                 if w.get_playlist_open() && Instant::now() >= next_playlist_check {
                     playlist_ui::prune_missing(&w, &playlist, &selection);
@@ -288,6 +303,7 @@ fn run_desktop_gui(
                             {
                                 let mut controller = ctrl.borrow_mut();
                                 controller.set_model_paths(asr, llm);
+                                controller.set_glossary_path(glossary::playback_path(&path));
                                 controller.set_subtitle_languages(
                                     settings.current.source_language,
                                     settings.current.target_language,
@@ -337,7 +353,9 @@ fn run_desktop_gui(
                         Ok(true) => {
                             if let Some(path) = first_frame.take() {
                                 w.set_has_media(true);
-                                w.set_settings_open(false);
+                                if w.get_settings_open() {
+                                    w.set_dialog(ui::DesktopDialog::None);
+                                }
                                 w.invoke_reveal_controls();
                                 w.set_media_title(media_name(&path));
                                 let mut history = history.borrow_mut();
@@ -390,6 +408,10 @@ fn run_desktop_gui(
                     {
                         selection.replace(Some(path));
                     }
+                }
+                if w.get_tracks_settings_visible() && Instant::now() >= next_tracks_check {
+                    tracks_ui::refresh(&w, &ctrl.borrow());
+                    next_tracks_check = Instant::now() + Duration::from_millis(350);
                 }
                 if w.get_has_media() {
                     timeline.refresh(&ctrl.borrow(), &w);
@@ -686,19 +708,57 @@ fn bind_settings(
         let models = Rc::clone(models);
         window.on_open_settings(move || {
             if let Some(window) = weak.upgrade() {
+                let (mirror_index, custom_mirror) = models.borrow().mirror_selection();
+                window.set_settings_model_mirror_index(mirror_index);
+                window.set_custom_model_mirror_url(custom_mirror.into());
                 update_model_rows(&window, &models.borrow(), &settings.borrow().current);
-                window.set_playlist_open(false);
-                window.set_settings_open(true);
-                window.invoke_reveal_controls();
+                let locale = settings.borrow().current.locale;
+                let summary = models.borrow().center_summary(locale);
+                let (cache_label, partial_label) = match locale {
+                    Locale::En => ("Cache", "Partial downloads"),
+                    Locale::ZhHans => ("模型缓存", "未完成下载"),
+                    Locale::ZhHant => ("模型快取", "未完成下載"),
+                };
+                let cuda_status = if summary.cuda_plugin_available {
+                    match locale {
+                        Locale::En => "CUDA translation backend installed",
+                        Locale::ZhHans => "已安装 CUDA 翻译后端",
+                        Locale::ZhHant => "已安裝 CUDA 翻譯後端",
+                    }
+                } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                    match locale {
+                        Locale::En => "Optional CUDA translation backend not installed",
+                        Locale::ZhHans => "可选 CUDA 翻译后端尚未安装",
+                        Locale::ZhHant => "可選 CUDA 翻譯後端尚未安裝",
+                    }
+                } else {
+                    match locale {
+                        Locale::En => "CUDA plugin unavailable on this platform",
+                        Locale::ZhHans => "此平台无 CUDA 插件包",
+                        Locale::ZhHant => "此平台沒有 CUDA 外掛套件",
+                    }
+                };
+                window.set_settings_message(
+                    format!(
+                        "{} · {} · {cuda_status} · {cache_label} {:.1} MiB · {partial_label} {:.1} MiB",
+                        summary.hardware,
+                        summary.recommendation,
+                        summary.cache_bytes as f64 / 1_048_576.0,
+                        summary.partial_download_bytes as f64 / 1_048_576.0
+                    )
+                    .into(),
+                );
+                window.set_dialog(ui::DesktopDialog::Settings);
             }
         });
     }
     {
         let weak = window.as_weak();
         window.on_dismiss_settings(move || {
-            if let Some(window) = weak.upgrade() {
-                window.set_settings_open(false);
-                window.invoke_reveal_controls();
+            if let Some(window) = weak.upgrade()
+                && window.get_settings_open()
+            {
+                window.set_dialog(ui::DesktopDialog::None);
             }
         });
     }
@@ -758,6 +818,13 @@ fn bind_settings(
         window.on_download_model(move |id| {
             if let Some(window) = weak.upgrade() {
                 let strings = UiStrings::for_locale(settings.borrow().current.locale);
+                if !models.borrow().mirror_configured(
+                    window.get_settings_model_mirror_index(),
+                    &window.get_custom_model_mirror_url(),
+                ) {
+                    window.set_settings_message(strings.settings_custom_mirror_prompt.into());
+                    return;
+                }
                 let message = match models.borrow_mut().start_download(&id) {
                     Ok(()) => format!("{} · {id}", strings.settings_downloading),
                     Err(error) => {
@@ -767,6 +834,95 @@ fn bind_settings(
                 };
                 window.set_settings_message(message.into());
                 update_model_rows(&window, &models.borrow(), &settings.borrow().current);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let models = Rc::clone(models);
+        window.on_install_cuda_plugin(move || {
+            if let Some(window) = weak.upgrade() {
+                let message = match models.borrow_mut().start_cuda_install() {
+                    Ok(()) => "正在下载并校验 CUDA 插件".to_owned(),
+                    Err(error) => error,
+                };
+                window.set_settings_message(message.into());
+            }
+        });
+    }
+    for pause in [true, false] {
+        let weak = window.as_weak();
+        let models = Rc::clone(models);
+        let settings = Rc::clone(settings);
+        let callback = move |id: SharedString| {
+            if let Some(window) = weak.upgrade() {
+                if pause {
+                    models.borrow_mut().pause();
+                } else {
+                    if !models.borrow().mirror_configured(
+                        window.get_settings_model_mirror_index(),
+                        &window.get_custom_model_mirror_url(),
+                    ) {
+                        let strings = UiStrings::for_locale(settings.borrow().current.locale);
+                        window.set_settings_message(strings.settings_custom_mirror_prompt.into());
+                        return;
+                    }
+                    models.borrow_mut().resume();
+                }
+                window.set_settings_message(
+                    if pause {
+                        "模型下载已暂停，已下载部分可续传"
+                    } else {
+                        "正在从已有进度继续下载"
+                    }
+                    .into(),
+                );
+                update_model_rows(&window, &models.borrow(), &settings.borrow().current);
+            }
+            let _ = id;
+        };
+        if pause {
+            window.on_pause_model(callback);
+        } else {
+            window.on_resume_model(callback);
+        }
+    }
+    {
+        let weak = window.as_weak();
+        let models = Rc::clone(models);
+        let settings = Rc::clone(settings);
+        window.on_change_model_mirror(move |index, url| {
+            if let Some(window) = weak.upgrade() {
+                if index == 3 && url.is_empty() {
+                    let strings = UiStrings::for_locale(settings.borrow().current.locale);
+                    window.set_settings_message(strings.settings_custom_mirror_prompt.into());
+                    return;
+                }
+                match models
+                    .borrow_mut()
+                    .set_mirror_selection(index, url.as_str())
+                {
+                    Ok(()) => window.set_settings_message("模型镜像源已更新".into()),
+                    Err(error) => window.set_settings_message(error.into()),
+                }
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let models = Rc::clone(models);
+        window.on_cleanup_model_cache(move || {
+            if let Some(window) = weak.upgrade() {
+                match models.borrow().clean_partials() {
+                    Ok(bytes) => window.set_settings_message(
+                        format!(
+                            "已清理临时下载文件，释放 {:.1} MiB",
+                            bytes as f64 / 1_048_576.0
+                        )
+                        .into(),
+                    ),
+                    Err(error) => window.set_settings_message(format!("清理失败：{error}").into()),
+                }
             }
         });
     }
@@ -867,8 +1023,8 @@ fn update_model_rows(window: &ui::EchoMainWindow, models: &ModelManager, setting
         .rows(settings)
         .into_iter()
         .partition(|entry| entry.asr);
-    let model = |entries: Vec<ModelEntry>| {
-        let rows: Vec<_> = entries
+    let model = |entries: Vec<ModelEntry>| -> Vec<_> {
+        entries
             .into_iter()
             .map(|entry| {
                 // 清单备注的首段为许可名称，后续中文介绍保留在命令行清单。
@@ -888,18 +1044,53 @@ fn update_model_rows(window: &ui::EchoMainWindow, models: &ModelManager, setting
                     selected: entry.selected,
                     downloading: entry.downloading,
                     available: entry.available,
+                    progress: (entry.received_bytes.min(entry.total_bytes) as f64
+                        / entry.total_bytes.max(1) as f64) as f32,
+                    download_speed: if entry.speed_bytes_per_second == 0 {
+                        SharedString::default()
+                    } else {
+                        format!(
+                            "{:.1} MiB/s",
+                            entry.speed_bytes_per_second as f64 / 1_048_576.0
+                        )
+                        .into()
+                    },
+                    paused: entry.paused,
                 }
             })
-            .collect();
-        ModelRc::new(VecModel::from(rows))
+            .collect()
     };
-    window.set_settings_asr_models(model(asr));
-    window.set_settings_llm_models(model(llm));
+    sync_model_rows(window.get_settings_asr_models(), model(asr), |rows| {
+        window.set_settings_asr_models(rows);
+    });
+    sync_model_rows(window.get_settings_llm_models(), model(llm), |rows| {
+        window.set_settings_llm_models(rows);
+    });
+}
+
+fn sync_model_rows(
+    current: ModelRc<ui::SettingsModelRow>,
+    rows: Vec<ui::SettingsModelRow>,
+    replace: impl FnOnce(ModelRc<ui::SettingsModelRow>),
+) {
+    if current.row_count() != rows.len() {
+        replace(ModelRc::new(VecModel::from(rows)));
+        return;
+    }
+    // 下载进度只更新所在行，保留抽屉中已有的列表项和键盘焦点。
+    for (index, row) in rows.into_iter().enumerate() {
+        if current.row_data(index).as_ref() != Some(&row) {
+            current.set_row_data(index, row);
+        }
+    }
 }
 
 fn apply_locale(window: &ui::EchoMainWindow, locale: Locale) {
     let s = UiStrings::for_locale(locale);
     playlist_ui::set_labels(window, &s);
+    glossary_ui::set_labels(window, &s);
+    tracks_ui::set_labels(window, &s);
+    window.set_no_media_label(s.no_media_title.as_str().into());
     window.set_skip_to_start_label(s.playlist_skip_to_start.as_str().into());
     playback_ui::apply_labels(window, &s);
     if !window.get_has_media() {
@@ -952,6 +1143,7 @@ fn apply_locale(window: &ui::EchoMainWindow, locale: Locale) {
     };
     window.set_settings_labels(ui::SettingsLabels {
         title: s.settings_title.into(),
+        glossary: s.glossary_title.into(),
         general: s.settings_general.into(),
         offline_ai: s.settings_offline_ai.into(),
         subtitle_languages: s.settings_subtitle_languages.into(),
@@ -966,6 +1158,13 @@ fn apply_locale(window: &ui::EchoMainWindow, locale: Locale) {
         translation: s.settings_translation.into(),
         download: s.settings_download.into(),
         downloading: s.settings_downloading.into(),
+        paused_download: s.settings_paused_download.into(),
+        pause_download: s.settings_pause_download.into(),
+        resume_download: s.settings_resume_download.into(),
+        custom_mirror: s.settings_custom_mirror.into(),
+        clean_downloads: s.settings_clean_downloads.into(),
+        cuda_plugin: s.settings_cuda_plugin.into(),
+        cuda_plugin_hint: s.settings_cuda_plugin_hint.into(),
         use_model: s.settings_use_model.into(),
         selected: s.settings_selected.into(),
         automatic: s.settings_automatic.into(),

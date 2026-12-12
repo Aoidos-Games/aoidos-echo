@@ -4,11 +4,14 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use echo_core::Locale;
 use echo_models::{
-    ModelMirror, ModelSpec, builtin_asr_presets, builtin_translation_presets, default_models_dir,
-    download_model, find_model,
+    DownloadControl, DownloadProgress, ModelMirror, ModelSpec, builtin_asr_presets,
+    builtin_translation_presets, default_models_dir, detect_hardware_profile,
+    download_model_with_progress, find_model, recommend_models,
 };
 
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
@@ -287,12 +290,35 @@ pub(crate) struct ModelEntry {
     pub downloading: bool,
     pub available: bool,
     pub asr: bool,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bytes_per_second: u64,
+    pub paused: bool,
 }
 
 /// 每次只启动一个可续传且完成后校验的后台下载。
 pub(crate) struct ModelManager {
     directory: Option<PathBuf>,
-    active: Option<(String, Receiver<Result<String, String>>)>,
+    active: Option<ActiveDownload>,
+    mirror: Arc<Mutex<ModelMirror>>,
+    mirror_index: i32,
+    custom_mirror: String,
+    cuda_active: Option<Receiver<Result<String, String>>>,
+}
+
+struct ActiveDownload {
+    id: String,
+    receiver: Receiver<Result<String, String>>,
+    control: DownloadControl,
+    progress: Arc<Mutex<TrackedProgress>>,
+    paused: bool,
+}
+
+struct TrackedProgress {
+    current: DownloadProgress,
+    sample_bytes: u64,
+    sample_time: Instant,
+    speed_bytes_per_second: u64,
 }
 
 impl ModelManager {
@@ -300,6 +326,10 @@ impl ModelManager {
         Self {
             directory: models_dir(),
             active: None,
+            mirror: Arc::new(Mutex::new(ModelMirror::HuggingFace)),
+            mirror_index: 0,
+            custom_mirror: String::new(),
+            cuda_active: None,
         }
     }
 
@@ -328,10 +358,37 @@ impl ModelManager {
                     size_bytes: spec.size_bytes,
                     installed: present,
                     selected,
-                    downloading: self.active.as_ref().is_some_and(|(id, _)| id == &spec.id),
+                    downloading: self
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.id == spec.id),
                     available: spec.has_download_metadata(),
                     asr,
-                    id: spec.id,
+                    id: spec.id.clone(),
+                    received_bytes: self
+                        .active
+                        .as_ref()
+                        .filter(|active| active.id == spec.id)
+                        .and_then(|active| active.progress.lock().ok().map(|p| p.current.received))
+                        .unwrap_or_default(),
+                    total_bytes: spec.size_bytes,
+                    speed_bytes_per_second: self
+                        .active
+                        .as_ref()
+                        .filter(|active| active.id == spec.id)
+                        .filter(|active| !active.paused)
+                        .and_then(|active| {
+                            active
+                                .progress
+                                .lock()
+                                .ok()
+                                .map(|p| p.speed_bytes_per_second)
+                        })
+                        .unwrap_or_default(),
+                    paused: self
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.id == spec.id && active.paused),
                 }
             })
             .collect()
@@ -350,28 +407,210 @@ impl ModelManager {
             .clone()
             .ok_or_else(|| "无法确定模型目录".to_owned())?;
         let id = spec.id.clone();
+        let task_mirror = Arc::clone(&self.mirror);
+        let control = DownloadControl::default();
+        let task_control = control.clone();
+        let progress = Arc::new(Mutex::new(TrackedProgress {
+            current: DownloadProgress {
+                received: 0,
+                total: spec.size_bytes,
+            },
+            sample_bytes: 0,
+            sample_time: Instant::now(),
+            speed_bytes_per_second: 0,
+        }));
+        let task_progress = Arc::clone(&progress);
         let (sender, receiver) = mpsc::channel();
         std::thread::Builder::new()
             .name("echo-model-download".into())
             .spawn(move || {
                 let local_path = spec.local_path(&directory);
-                let result = download_model(&spec, &ModelMirror::HuggingFace, &directory)
-                    .map(|_| spec.id)
-                    .map_err(|error| format!("{}: {error}", local_path.display()));
+                let result = loop {
+                    let mirror = match task_mirror.lock() {
+                        Ok(mirror) => mirror.clone(),
+                        Err(_) => break Err("模型镜像配置锁异常".into()),
+                    };
+                    let outcome = download_model_with_progress(
+                        &spec,
+                        &mirror,
+                        &directory,
+                        &task_control,
+                        |next| {
+                            if let Ok(mut state) = task_progress.lock() {
+                                let elapsed = state.sample_time.elapsed();
+                                if elapsed >= Duration::from_millis(400) {
+                                    state.speed_bytes_per_second = next
+                                        .received
+                                        .saturating_sub(state.sample_bytes)
+                                        .saturating_mul(1000)
+                                        / elapsed.as_millis().max(1) as u64;
+                                    state.sample_bytes = next.received;
+                                    state.sample_time = Instant::now();
+                                }
+                                state.current = next;
+                            }
+                        },
+                    );
+                    match outcome {
+                        Err(echo_models::DownloadError::Paused { .. }) => {
+                            while task_control.is_paused() {
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        }
+                        Ok(_) => break Ok(spec.id),
+                        Err(error) => break Err(format!("{}: {error}", local_path.display())),
+                    }
+                };
                 let _ = sender.send(result);
             })
             .map_err(|error| format!("无法启动模型下载：{error}"))?;
-        self.active = Some((id, receiver));
+        self.active = Some(ActiveDownload {
+            id,
+            receiver,
+            control,
+            progress,
+            paused: false,
+        });
+        Ok(())
+    }
+
+    pub fn set_mirror(&mut self, mirror: ModelMirror) {
+        if let Ok(mut current) = self.mirror.lock() {
+            *current = mirror;
+        }
+    }
+    pub fn set_mirror_selection(&mut self, index: i32, custom: &str) -> Result<(), String> {
+        let mirror = match index {
+            0 => ModelMirror::HuggingFace,
+            1 => ModelMirror::HfMirror,
+            2 => ModelMirror::ModelScope,
+            3 if custom.contains("{filename}") => {
+                ModelMirror::validate_custom_url_template(custom)?;
+                ModelMirror::CustomUrlTemplate(custom.to_owned())
+            }
+            3 => {
+                ModelMirror::validate_custom_base_url(custom)?;
+                ModelMirror::CustomBaseUrl(custom.to_owned())
+            }
+            _ => return Err("未知模型镜像源".into()),
+        };
+        self.set_mirror(mirror);
+        self.mirror_index = index;
+        if index == 3 {
+            self.custom_mirror = custom.to_owned();
+        }
+        Ok(())
+    }
+    pub fn mirror_selection(&self) -> (i32, String) {
+        (self.mirror_index, self.custom_mirror.clone())
+    }
+    pub fn mirror_configured(&self, index: i32, custom: &str) -> bool {
+        self.mirror_index == index && (index != 3 || self.custom_mirror == custom)
+    }
+
+    pub fn download_active(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|download| !download.paused)
+    }
+
+    pub fn pause(&mut self) {
+        if let Some(active) = self.active.as_mut() {
+            active.paused = true;
+            active.control.pause();
+            if let Ok(mut progress) = active.progress.lock() {
+                progress.sample_bytes = progress.current.received;
+                progress.sample_time = Instant::now();
+                progress.speed_bytes_per_second = 0;
+            }
+        }
+    }
+    pub fn resume(&mut self) {
+        if let Some(active) = self.active.as_mut() {
+            active.paused = false;
+            active.control.resume();
+            if let Ok(mut progress) = active.progress.lock() {
+                progress.sample_bytes = progress.current.received;
+                progress.sample_time = Instant::now();
+                progress.speed_bytes_per_second = 0;
+            }
+        }
+    }
+    pub fn hardware(&self) -> echo_models::HardwareProfile {
+        detect_hardware_profile()
+    }
+    pub fn center_summary(&self, locale: Locale) -> super::model_center::ModelCenterSummary {
+        let profile = self.hardware();
+        let recommendation = recommend_models(&profile);
+        super::model_center::ModelCenterSummary::from_profile(
+            profile,
+            &recommendation,
+            self.cache_bytes().unwrap_or_default(),
+            self.directory
+                .as_deref()
+                .and_then(|directory| echo_models::partial_download_bytes(directory).ok())
+                .unwrap_or_default(),
+            locale,
+        )
+    }
+    pub fn cache_bytes(&self) -> Result<u64, String> {
+        self.directory
+            .as_deref()
+            .map(echo_models::model_cache_bytes)
+            .transpose()
+            .map(|v| v.unwrap_or_default())
+            .map_err(|e| e.to_string())
+    }
+    pub fn clean_partials(&self) -> Result<u64, String> {
+        if self.active.is_some() {
+            return Err("模型下载进行中，暂时无法清理缓存".into());
+        }
+        self.directory
+            .as_deref()
+            .map(echo_models::clean_partial_downloads)
+            .transpose()
+            .map(|v| v.unwrap_or_default())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn start_cuda_install(&mut self) -> Result<(), String> {
+        if self.cuda_active.is_some() {
+            return Err("CUDA 插件安装已在进行".into());
+        }
+        let (sender, receiver) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("echo-cuda-plugin-install".into())
+            .spawn(move || {
+                let result =
+                    echo_models::install_cuda_plugin().map(|path| path.display().to_string());
+                let _ = sender.send(result);
+            })
+            .map_err(|error| format!("无法启动 CUDA 插件安装：{error}"))?;
+        self.cuda_active = Some(receiver);
         Ok(())
     }
 
     pub fn poll(&mut self) -> Option<Result<String, String>> {
-        let result = match self.active.as_ref()?.1.try_recv() {
+        if let Some(active) = self.active.as_ref() {
+            match active.receiver.try_recv() {
+                Ok(result) => {
+                    self.active = None;
+                    return Some(result);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.active = None;
+                    return Some(Err("模型下载线程异常退出".into()));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let receiver = self.cuda_active.as_ref()?;
+        let result = match receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("模型下载线程异常退出".into()),
+            Err(TryRecvError::Disconnected) => Err("CUDA 插件安装线程异常退出".into()),
         };
-        self.active = None;
+        self.cuda_active = None;
         Some(result)
     }
 
@@ -479,6 +718,10 @@ mod tests {
         let mut manager = ModelManager {
             directory: Some(directory.path().to_path_buf()),
             active: None,
+            mirror: Arc::new(Mutex::new(ModelMirror::HuggingFace)),
+            mirror_index: 0,
+            custom_mirror: String::new(),
+            cuda_active: None,
         };
         let spec = find_model("whisper-small-q5_1").ok_or_else(|| "缺少模型清单".to_owned())?;
         let path = spec.local_path(directory.path());
@@ -515,6 +758,10 @@ mod tests {
         let manager = ModelManager {
             directory: Some(directory.path().to_path_buf()),
             active: None,
+            mirror: Arc::new(Mutex::new(ModelMirror::HuggingFace)),
+            mirror_index: 0,
+            custom_mirror: String::new(),
+            cuda_active: None,
         };
         let mut settings = AppSettings::default();
         let spec = find_model("whisper-small-q5_1").ok_or_else(|| "缺少模型清单".to_owned())?;

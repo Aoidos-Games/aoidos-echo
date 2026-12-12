@@ -1,0 +1,280 @@
+name: Release packages
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-linux-packages
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-linux
+      - name: Fetch locked SDK runtime
+        run: |
+          cargo xtask fetch-sdk --target linux-x64 --package media
+          cargo xtask fetch-sdk --target linux-x64 --package asr-worker
+          cargo xtask fetch-sdk --target linux-x64 --package llm-worker
+      - name: Build release staging trees
+        run: cargo xtask package --target linux-x64
+      - name: Assemble AppImage and CLI archive
+        shell: bash
+        run: |
+          mkdir -p target/AppDir/usr/bin target/AppDir/usr/lib target/AppDir/usr/share/applications
+          cp -a target/release-package/aoidos-echo/. target/AppDir/usr/
+          cp -a .github/ci/appimage-licenses target/AppDir/usr/THIRD_PARTY_LICENSES/AppImage
+          (
+            cd target/AppDir/usr
+            find THIRD_PARTY_LICENSES/AppImage -type f -print0 | sort -z | xargs -0 sha256sum >> SHA256SUMS
+          )
+          cat > target/AppDir/AppRun <<'EOF'
+          #!/bin/sh
+          ROOT=${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}
+          exec "$ROOT/usr/aoidos-echo" "$@"
+          EOF
+          chmod +x target/AppDir/AppRun
+          cat > target/AppDir/aoidos-echo.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Aoidos Echo
+          Exec=AppRun
+          Icon=aoidos-echo
+          Categories=AudioVideo;Player;
+          EOF
+          convert crates/echo-app/ui/assets/echo-mark.svg -resize 256x256 target/AppDir/aoidos-echo.png
+          cp target/AppDir/aoidos-echo.png target/AppDir/.DirIcon
+          curl -fsSL https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage -o "$RUNNER_TEMP/appimagetool"
+          curl -fsSL https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 -o "$RUNNER_TEMP/runtime-x86_64"
+          (
+            cd "$RUNNER_TEMP"
+            sha256sum -c <<'EOF'
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime-x86_64
+          EOF
+          )
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$RUNNER_TEMP/appimagetool" \
+            --runtime-file "$RUNNER_TEMP/runtime-x86_64" target/AppDir Aoidos-Echo-linux-x86_64.AppImage
+          tar -C target/release-package -czf Aoidos-Echo-CLI-linux-x86_64.tar.gz aoidos-echo-cli
+          "$PWD/Aoidos-Echo-linux-x86_64.AppImage" --appimage-extract-and-run --version
+          mkdir -p "$RUNNER_TEMP/echo-cli-smoke"
+          tar -xzf Aoidos-Echo-CLI-linux-x86_64.tar.gz -C "$RUNNER_TEMP/echo-cli-smoke"
+          "$RUNNER_TEMP/echo-cli-smoke/aoidos-echo-cli/aoidos-echo-cli" models
+          python3 - <<'PY'
+          from pathlib import Path
+          for artifact in map(Path, ["Aoidos-Echo-linux-x86_64.AppImage", "Aoidos-Echo-CLI-linux-x86_64.tar.gz"]):
+              size = artifact.stat().st_size
+              print(f"{artifact}: {size / 1024 / 1024:.1f} MiB compressed")
+              if size > 150 * 1024 * 1024:
+                  raise SystemExit(f"{artifact} exceeds 150 MiB compressed artifact budget")
+              if size < 50 * 1024 * 1024:
+                  print(f"Notice: {artifact} is below the 50 MiB target; no padding is added")
+          PY
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-linux
+          path: |
+            Aoidos-Echo-linux-x86_64.AppImage
+            Aoidos-Echo-CLI-linux-x86_64.tar.gz
+
+  macos:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-macos-arm64
+      - name: Fetch locked SDK runtime
+        run: |
+          test "$(uname -m)" = arm64
+          cargo xtask fetch-sdk --target macos-arm64 --package media
+          cargo xtask fetch-sdk --target macos-arm64 --package asr-worker
+          cargo xtask fetch-sdk --target macos-arm64 --package llm-worker
+      - name: Build release staging trees
+        run: cargo xtask package --target macos-arm64
+      - name: Assemble DMG and CLI archive
+        run: |
+          mkdir -p "Aoidos Echo.app/Contents/MacOS" "Aoidos Echo.app/Contents/Resources"
+          cp -a target/release-package/aoidos-echo "Aoidos Echo.app/Contents/Resources/app"
+          cat > "Aoidos Echo.app/Contents/Info.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleExecutable</key><string>Aoidos Echo</string>
+          <key>CFBundleIdentifier</key><string>games.aoidos.echo</string>
+          <key>CFBundleName</key><string>Aoidos Echo</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>LSMinimumSystemVersion</key><string>__MIN_OS__</string>
+          <key>CFBundleVersion</key><string>__VERSION__</string>
+          </dict></plist>
+          EOF
+          release_version=${GITHUB_REF_NAME#v}
+          minimum_os=$(python3 - <<'PY'
+          import pathlib, re, subprocess
+          root = pathlib.Path("target/release-package/aoidos-echo")
+          versions = []
+          for path in root.rglob("*"):
+              if not path.is_file():
+                  continue
+              kind = subprocess.check_output(["file", "-b", str(path)], text=True)
+              if "Mach-O" not in kind:
+                  continue
+              text = subprocess.check_output(["xcrun", "vtool", "-show-build", str(path)], text=True)
+              found = re.findall(r"^\s*minos\s+(\d+(?:\.\d+){1,2})\s*$", text, re.M)
+              if not found:
+                  raise SystemExit(f"No macOS deployment version in {path}")
+              versions.extend(found)
+          if not versions:
+              raise SystemExit("No Mach-O minimum OS version metadata found")
+          def parts(value): return tuple(int(part) for part in value.split("."))
+          print(".".join(map(str, max(map(parts, versions)))))
+          PY
+          )
+          perl -pi -e "s/__VERSION__/$release_version/; s/__MIN_OS__/$minimum_os/" "Aoidos Echo.app/Contents/Info.plist"
+          cat > "Aoidos Echo.app/Contents/MacOS/Aoidos Echo" <<'EOF'
+          #!/bin/sh
+          ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../Resources/app" && pwd)
+          exec "$ROOT/aoidos-echo" "$@"
+          EOF
+          chmod +x "Aoidos Echo.app/Contents/MacOS/Aoidos Echo"
+          mkdir dmgroot
+          mv "Aoidos Echo.app" dmgroot/
+          ln -s /Applications dmgroot/Applications
+          hdiutil create -volname "Aoidos Echo" -srcfolder dmgroot -ov -format UDZO Aoidos-Echo-macos-arm64.dmg
+          ditto -c -k --sequesterRsrc --keepParent target/release-package/aoidos-echo-cli Aoidos-Echo-CLI-macos-arm64.zip
+          mount="$RUNNER_TEMP/echo-dmg-smoke"
+          mkdir -p "$mount"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" Aoidos-Echo-macos-arm64.dmg
+          trap 'hdiutil detach "$mount"' EXIT
+          "$mount/Aoidos Echo.app/Contents/MacOS/Aoidos Echo" --version
+          ditto -x -k Aoidos-Echo-CLI-macos-arm64.zip "$RUNNER_TEMP/echo-cli-smoke"
+          "$RUNNER_TEMP/echo-cli-smoke/aoidos-echo-cli/aoidos-echo-cli" models
+          for artifact in Aoidos-Echo-macos-arm64.dmg Aoidos-Echo-CLI-macos-arm64.zip; do
+            bytes=$(stat -f%z "$artifact")
+            echo "$artifact: $((bytes / 1024 / 1024)) MiB compressed"
+            if [ "$bytes" -gt $((150 * 1024 * 1024)) ]; then exit 1; fi
+            if [ "$bytes" -lt $((50 * 1024 * 1024)) ]; then echo "Notice: below 50 MiB target; no padding is added"; fi
+          done
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-macos-arm64
+          path: |
+            Aoidos-Echo-macos-arm64.dmg
+            Aoidos-Echo-CLI-macos-arm64.zip
+
+  windows:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-windows-x64
+      - name: Fetch locked SDK runtime
+        shell: pwsh
+        run: |
+          cargo xtask fetch-sdk --target win-x64 --package media
+          cargo xtask fetch-sdk --target win-x64 --package asr-worker
+          cargo xtask fetch-sdk --target win-x64 --package llm-worker
+      - name: Build release staging trees
+        run: cargo xtask package --target win-x64
+      - name: Assemble MSI and CLI archive
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          $env:PATH += ";$env:USERPROFILE\.dotnet\tools"
+          @'
+          <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+            <Package Name="Aoidos Echo" Manufacturer="Aoidos-Games" Version="__VERSION__" UpgradeCode="7BC5A1D8-0B39-4CA3-89B8-8CEEF8B10B4F" Scope="perMachine">
+              <MajorUpgrade DowngradeErrorMessage="A newer Aoidos Echo is already installed." />
+              <MediaTemplate EmbedCab="yes" />
+              <StandardDirectory Id="ProgramFiles64Folder"><Directory Id="INSTALLFOLDER" Name="Aoidos Echo" /></StandardDirectory>
+            </Package>
+            <Fragment><DirectoryRef Id="INSTALLFOLDER"><Files Include="target\release-package\aoidos-echo\**" /></DirectoryRef></Fragment>
+          </Wix>
+          '@ | Set-Content product.wxs
+          $releaseVersion = $env:GITHUB_REF_NAME -replace '^v',''
+          if ($releaseVersion -notmatch '^\d+\.\d+\.\d+$') { throw "Expected a numeric release tag" }
+          (Get-Content product.wxs -Raw).Replace('__VERSION__',$releaseVersion) | Set-Content product.wxs
+          wix build product.wxs -arch x64 -o Aoidos-Echo-windows-x64.msi
+          Compress-Archive -Path target/release-package/aoidos-echo-cli -DestinationPath Aoidos-Echo-CLI-windows-x64.zip
+          $msiInput = Join-Path $env:RUNNER_TEMP "echo-msi-input"
+          New-Item -ItemType Directory -Path $msiInput -Force | Out-Null
+          Copy-Item Aoidos-Echo-windows-x64.msi -Destination $msiInput
+          $msi = Join-Path $msiInput "Aoidos-Echo-windows-x64.msi"
+          $msiSmoke = Join-Path $env:RUNNER_TEMP "echo-msi-smoke"
+          $extract = Start-Process msiexec.exe -ArgumentList "/a `"$msi`" /qn TARGETDIR=`"$msiSmoke`"" -Wait -PassThru
+          if ($extract.ExitCode -ne 0) { throw "MSI administrative extraction failed: $($extract.ExitCode)" }
+          $app = Get-ChildItem -LiteralPath $msiSmoke -Recurse -Filter aoidos-echo.exe | Select-Object -First 1
+          if (!$app) { throw "MSI does not contain the desktop launcher" }
+          $started = Start-Process $app.FullName -ArgumentList "--version" -Wait -PassThru
+          if ($started.ExitCode -ne 0) { throw "MSI launcher failed: $($started.ExitCode)" }
+          $cliSmoke = Join-Path $env:RUNNER_TEMP "echo-cli-smoke"
+          Expand-Archive -LiteralPath Aoidos-Echo-CLI-windows-x64.zip -DestinationPath $cliSmoke
+          & (Join-Path $cliSmoke "aoidos-echo-cli\aoidos-echo-cli.exe") models
+          if ($LASTEXITCODE -ne 0) { throw "Portable CLI failed: $LASTEXITCODE" }
+          foreach ($artifact in @("Aoidos-Echo-windows-x64.msi","Aoidos-Echo-CLI-windows-x64.zip")) {
+            $bytes = (Get-Item $artifact).Length
+            Write-Host "$artifact`: $([math]::Round($bytes / 1MB, 1)) MiB compressed"
+            if ($bytes -gt 150MB) { throw "$artifact exceeds 150 MiB compressed artifact budget" }
+            if ($bytes -lt 50MB) { Write-Host "Notice: below 50 MiB target; no padding is added" }
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-windows-x64
+          path: |
+            Aoidos-Echo-windows-x64.msi
+            Aoidos-Echo-CLI-windows-x64.zip
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (
+            cd release-assets
+            find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          )
+          python3 - <<'PY' > "$RUNNER_TEMP/source-notes.md"
+          import os
+          import tomllib
+          from pathlib import Path
+
+          sdk_version = tomllib.loads(Path("sdk-lock.toml").read_text())["sdk_version"]
+          echo = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/tree/{os.environ['GITHUB_SHA']}"
+          sdk = f"https://github.com/Aoidos-Games/aoidos-sdk/tree/v{sdk_version}"
+          print("## Sources and licenses\n")
+          print(f"- [Aoidos Echo source and build files]({echo})")
+          print(f"- [Locked SDK source, dependency commits and build scripts]({sdk})")
+          print("- [AppImage runtime, dependency build recipe and patches](https://github.com/AppImage/type2-runtime/tree/20251108)")
+          print("\nEach package includes its licenses and SDK source version manifests.")
+          PY
+          gh release create "${GITHUB_REF_NAME}" release-assets/* --generate-notes --verify-tag \
+            --notes-file "$RUNNER_TEMP/source-notes.md"

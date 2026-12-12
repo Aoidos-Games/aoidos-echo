@@ -113,8 +113,19 @@ impl SidecarClient {
         binary_path: &Path,
         args: &[OsString],
     ) -> Result<Self, IpcError> {
+        Self::spawn_with_args_and_env(kind, binary_path, args, &[])
+    }
+
+    /// 启动 Worker 并仅向该子进程设置额外环境变量。
+    pub fn spawn_with_args_and_env(
+        kind: WorkerKind,
+        binary_path: &Path,
+        args: &[OsString],
+        envs: &[(OsString, OsString)],
+    ) -> Result<Self, IpcError> {
         let mut cmd = Command::new(binary_path);
         cmd.args(args)
+            .envs(envs.iter().cloned())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

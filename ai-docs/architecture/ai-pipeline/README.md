@@ -28,7 +28,7 @@ cargo run -p echo-app --features native-media -- movie.mkv
 
 `--srt` 直接翻译外部字幕。视频的 `--mono` 仅保存原文，外挂字幕的 `--mono` 保存译文。字幕原子发布为 `movie.srt`，已占用时依次采用 `movie.aoidos.srt`、`movie.aoidos.2.srt` 等文件名。CLI 的 `--glossary` 与桌面端的 `AOIDOS_GLOSSARY` 接受源词至目标词的 JSON 对象。
 
-有已锁定 CUDA 产物的平台可运行 `cargo xtask fetch-sdk --package ggml-cuda`，再设置 `AOIDOS_GGML_PLUGIN_DIR` 为插件包的 `lib/`。插件与 `aoidos-llm-worker` 的 GGML 版本配套。通过 `--gpu-layers` 或 `AOIDOS_LLM_GPU_LAYERS` 控制翻译 GPU 卸载，设为 0 时在 CPU 上推理。
+Linux x64 可在桌面设置中安装锁定的 CUDA 插件，也可运行 `cargo xtask fetch-sdk --package ggml-cuda` 后，将 `AOIDOS_GGML_PLUGIN_DIR` 指向插件包的 `lib/`。SDK v0.1.3 的显式插件目录由翻译 Worker 读取。插件与 `aoidos-llm-worker` 的 GGML 版本配套。通过 `--gpu-layers` 或 `AOIDOS_LLM_GPU_LAYERS` 控制翻译 GPU 卸载，设为 0 时在 CPU 上推理。
 
 ## 混合字幕调度器、SQLite 缓存与 `.srt` 自动落盘
 
@@ -52,7 +52,7 @@ cargo run -p echo-app --features native-media -- movie.mkv
 ## 翻译质量保障与自定义术语表
 
 - **滑动窗口批译与防漂移校验**：每批最多 4 句，附带前 3 句原文作为只读上下文。Worker 要求模型保留句间分隔符，再把译文封装成 JSON 字符串数组。宿主在行数漂移时逐句重试。
-- **自定义术语表（Glossary）**：支持为单部视频或整季剧集绑定轻量 JSON 术语表（人名、专有名词对照），自动注入翻译 Prompt。
+- **自定义术语表（Glossary）**：JSON 文件保存原词到译词的映射。LLM Worker 将映射作为翻译提示词的一部分，ASR 和已有字幕保持原样。桌面在打开视频时，依次采用 `AOIDOS_GLOSSARY`、同名 `<视频名>.glossary.json`、视频目录内的 `glossary.json`、用户配置目录内的 `glossary.json`。桌面术语表编辑器支持搜索和 JSON 导入导出，导入按原词合并。缓存键纳入实际用于本次翻译的术语表。
 - **外挂 `.srt` 离线翻译**：直接跳过 VAD 与 ASR，仅调用 `aoidos-llm-worker` 完成离线翻译并复用同一套缓存与导出流程。
 
 ## 硬件探测与显存自动分级策略
@@ -72,4 +72,4 @@ cargo run -p echo-app --features native-media -- movie.mkv
 - `aoidos-echo models download <id>` 与 `aoidos-echo-cli models download <id>` 共用 `echo-models` 下载器。默认源为 Hugging Face。通过 `--mirror` 选择 `hf-mirror`、`modelscope`、兼容 Hugging Face 路径的基础 URL，或带 `{filename}` 的 HTTP(S) URL 模板。模板可用 `{repo_path}` 复用清单仓库路径，也可直接写入镜像的不同仓库路径。镜像需要提供相同的文件内容。
 - 下载器需要系统 `curl` 7.63.0 或更新版本。再次执行下载命令时，按摘要查找本地 `.part` 文件，以 HTTP `Range` 从已写入的位置续传，也可切换到拥有同一权重的其他镜像。对忽略或拒绝 `Range` 的镜像发起一次完整请求。[curl 7.63.0 变更记录](https://curl.se/ch/7.63.0.html)
 - 发布前验证锁定的字节数和 SHA-256，通过 `aoidos-platform::file_publication` 无覆盖发布。已有权重必须通过同样的校验才会复用。下载器清理摘要错误的暂存文件。
-- 本地缓存空间管理由后续模型中心任务实现。
+- 桌面设置可查看探测到的显存或统一内存和推荐模型，选择下载源，查看传输进度和速率，暂停后继续传输，并清理闲置的下载暂存文件。模型摘要与断点文件命名和无头下载器共用。

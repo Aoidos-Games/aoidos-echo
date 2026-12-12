@@ -203,10 +203,11 @@ impl WorkerFactory {
         if !register(&cancel) {
             return Err(InferenceError::new("ASR Sidecar 启动已取消"));
         }
-        check_inference_hello(&mut client, "ASR")?;
+        let backend = check_inference_hello(&mut client, "ASR")?;
         Ok(AsrSession {
             client,
             cancel,
+            backend,
             last_reply: Instant::now(),
         })
     }
@@ -235,16 +236,26 @@ impl WorkerFactory {
             args.push(OsString::from("--gpu-layers"));
             args.push(OsString::from(layers.to_string()));
         }
-        let mut client = SidecarClient::spawn_with_args(WorkerKind::Llm, &binary, &args)
-            .map_err(|err| InferenceError::new(format!("启动 LLM Sidecar 失败：{err}")))?;
+        let plugin_env = echo_models::cuda_plugin_dir()
+            .map(|directory| {
+                vec![(
+                    OsString::from("AOIDOS_GGML_PLUGIN_DIR"),
+                    directory.into_os_string(),
+                )]
+            })
+            .unwrap_or_default();
+        let mut client =
+            SidecarClient::spawn_with_args_and_env(WorkerKind::Llm, &binary, &args, &plugin_env)
+                .map_err(|err| InferenceError::new(format!("启动 LLM Sidecar 失败：{err}")))?;
         let cancel = client.cancellation_handle();
         if !register(&cancel) {
             return Err(InferenceError::new("LLM Sidecar 启动已取消"));
         }
-        check_inference_hello(&mut client, "LLM")?;
+        let backend = check_inference_hello(&mut client, "LLM")?;
         Ok(LlmSession {
             client,
             cancel,
+            backend,
             last_reply: Instant::now(),
         })
     }
@@ -324,7 +335,10 @@ fn require_model(path: &Path, role: &str) -> Result<(), InferenceError> {
     }
 }
 
-fn check_inference_hello(client: &mut SidecarClient, role: &str) -> Result<(), InferenceError> {
+fn check_inference_hello(
+    client: &mut SidecarClient,
+    role: &str,
+) -> Result<Option<String>, InferenceError> {
     let response = client
         .hello()
         .map_err(|err| InferenceError::new(format!("{role} Sidecar 握手失败：{err}")))?;
@@ -342,7 +356,12 @@ fn check_inference_hello(client: &mut SidecarClient, role: &str) -> Result<(), I
             "{role} Sidecar 未声明 inference=true：{response}"
         )));
     }
-    check_heartbeat(client, role)
+    check_heartbeat(client, role)?;
+    Ok(value
+        .get("backend")
+        .and_then(serde_json::Value::as_str)
+        .filter(|label| !label.is_empty())
+        .map(str::to_owned))
 }
 
 fn check_heartbeat(client: &mut SidecarClient, role: &str) -> Result<(), InferenceError> {
@@ -384,10 +403,17 @@ fn decode_asr_response(
 pub struct AsrSession {
     client: SidecarClient,
     cancel: SidecarCancellation,
+    backend: Option<String>,
     last_reply: Instant,
 }
 
 impl AsrSession {
+    /// 返回当前 Sidecar 在 IPC 握手中报告的后端名称。
+    #[must_use]
+    pub fn backend(&self) -> Option<&str> {
+        self.backend.as_deref()
+    }
+
     /// 发起一次识别，返回相对输入块起点的时间戳。
     pub fn transcribe_chunk(&mut self, samples: &[f32]) -> Result<Vec<AsrSegment>, InferenceError> {
         if self.last_reply.elapsed() >= HEARTBEAT_INTERVAL {
@@ -468,10 +494,17 @@ struct TranslationResponse {
 pub struct LlmSession {
     client: SidecarClient,
     cancel: SidecarCancellation,
+    backend: Option<String>,
     last_reply: Instant,
 }
 
 impl LlmSession {
+    /// 返回当前 Sidecar 在 IPC 握手中报告的后端名称。
+    #[must_use]
+    pub fn backend(&self) -> Option<&str> {
+        self.backend.as_deref()
+    }
+
     /// 批量翻译并保证响应行数与请求逐行对应；调用方可在漂移时逐句重试。
     pub fn translate_lines(
         &mut self,

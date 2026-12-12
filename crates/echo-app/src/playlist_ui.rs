@@ -19,16 +19,17 @@ pub(crate) fn bind(
         window.on_open_playlist(move || {
             if let Some(window) = weak.upgrade() {
                 prune_missing(&window, &playlist, &selection);
-                window.set_settings_open(false);
-                window.set_playlist_open(true);
+                window.set_dialog(ui::DesktopDialog::Playlist);
             }
         });
     }
     {
         let weak = window.as_weak();
         window.on_dismiss_playlist(move || {
-            if let Some(window) = weak.upgrade() {
-                window.set_playlist_open(false);
+            if let Some(window) = weak.upgrade()
+                && window.get_playlist_open()
+            {
+                window.set_dialog(ui::DesktopDialog::None);
             }
         });
     }

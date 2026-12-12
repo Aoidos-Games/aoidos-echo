@@ -1,6 +1,6 @@
 use super::*;
 
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader};
 use std::net::TcpListener;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -95,6 +95,36 @@ fn serve(
         Ok(())
     });
     Ok((mirror, server))
+}
+
+#[test]
+fn pauses_during_transfer_and_resume_uses_http_range_from_saved_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new("pause-range")?;
+    let (mirror, server) = serve(&[(None, INTERRUPTED), (Some("bytes=3-"), RESUMED)])?;
+    let control = DownloadControl::default();
+    let pause_after_first_chunk = control.clone();
+    let paused = download_model_with_progress(
+        &fixture.spec,
+        &mirror,
+        &fixture.dir,
+        &control,
+        move |progress| {
+            if progress.received >= 3 {
+                pause_after_first_chunk.pause();
+            }
+        },
+    );
+    assert!(matches!(paused, Err(DownloadError::Paused { received: 3 })));
+    assert_eq!(fs::read(fixture.part())?, b"abc", "暂停时保留已下载字节");
+
+    control.resume();
+    let path = download_model(&fixture.spec, &mirror, &fixture.dir)?;
+    assert_eq!(fs::read(path)?, b"abcdef");
+    server
+        .join()
+        .map_err(|_| io::Error::other("HTTP 测试服务异常"))??;
+    Ok(())
 }
 
 #[test]

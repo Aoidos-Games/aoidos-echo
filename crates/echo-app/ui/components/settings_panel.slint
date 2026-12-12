@@ -1,4 +1,4 @@
-// 共享设置面板：固定侧栏、通用选项、离线模型与字幕语言。
+// 共享设置面板：固定侧栏、通用选项、离线 AI 与轨道。
 
 import { ComboBox, Palette } from "std-widgets.slint";
 import { EchoTheme } from "../tokens.slint";
@@ -16,12 +16,16 @@ export struct SettingsModelRow {
     selected: bool,
     downloading: bool,
     available: bool,
+    progress: float,
+    download-speed: string,
+    paused: bool,
 }
 
 export struct SettingsLabels {
     title: string,
     general: string,
     offline-ai: string,
+    glossary: string,
     auto-hide: string,
     language: string,
     close: string,
@@ -32,6 +36,13 @@ export struct SettingsLabels {
     target-language: string,
     download: string,
     downloading: string,
+    paused-download: string,
+    pause-download: string,
+    resume-download: string,
+    custom-mirror: string,
+    clean-downloads: string,
+    cuda-plugin: string,
+    cuda-plugin-hint: string,
     use-model: string,
     selected: string,
     automatic: string,
@@ -46,9 +57,10 @@ component ModelChoice inherits Rectangle {
     in property <SettingsLabels> labels;
     callback download(string);
     callback select(string);
+    callback pause(string);
+    callback resume(string);
 
-    property <length> row-height: EchoTheme.control-size + EchoTheme.space-lg + EchoTheme.space-xxs;
-    height: root.row-height;
+    height: EchoTheme.control-size + EchoTheme.space-lg + EchoTheme.space-xxs;
     border-radius: EchoTheme.radius-sm;
     background: root.model.selected ? #162b2a : EchoTheme.surface-card;
     border-width: EchoTheme.border-width;
@@ -80,18 +92,41 @@ component ModelChoice inherits Rectangle {
                 font-size: EchoTheme.font-caption;
                 overflow: elide;
             }
+
+            if root.model.downloading : Rectangle {
+                width: root.width - EchoTheme.settings-model-action-width - 3 * EchoTheme.space-md;
+                height: 3px;
+                border-radius: 2px;
+                background: EchoTheme.surface-pill;
+                Rectangle {
+                    width: parent.width * root.model.progress;
+                    height: parent.height;
+                    border-radius: 2px;
+                    background: EchoTheme.accent-primary;
+                }
+            }
         }
 
         Rectangle { horizontal-stretch: 1; }
 
         EchoVerticalCenter {
             width: EchoTheme.settings-model-action-width;
-            if root.model.downloading : Text {
-                text: root.labels.downloading;
-                color: EchoTheme.accent-primary;
-                font-size: EchoTheme.font-caption;
-                vertical-alignment: center;
-                horizontal-alignment: center;
+            if root.model.downloading : VerticalLayout {
+                spacing: EchoTheme.space-xxs;
+                Text {
+                    text: (root.model.paused ? root.labels.paused-download
+                        : root.model.download-speed == "" ? root.labels.downloading : root.model.download-speed)
+                        + " · " + floor(100.0 * root.model.progress) + "%";
+                    color: EchoTheme.accent-primary;
+                    font-size: EchoTheme.font-caption;
+                    horizontal-alignment: center;
+                }
+                EchoTextButton {
+                    width: EchoTheme.settings-model-action-width;
+                    height: EchoTheme.compact-control-size;
+                    label: root.model.paused ? root.labels.resume-download : root.labels.pause-download;
+                    clicked => { if root.model.paused { root.resume(root.model.id); } else { root.pause(root.model.id); } }
+                }
             }
 
             // 缺失但仍是当前选择的模型仍保留下载入口，允许用户恢复它。
@@ -130,17 +165,12 @@ component ModelChoice inherits Rectangle {
     }
 }
 
-component LanguageChoice inherits Rectangle {
+component SettingsRow inherits Rectangle {
     in property <string> label;
-    in property <[string]> choices;
-    in property <int> selected-index;
-    callback select(int);
 
     height: EchoTheme.primary-control-height + EchoTheme.space-md;
     border-radius: EchoTheme.radius-sm;
     background: EchoTheme.surface-card;
-
-    changed selected-index => { picker.current-index = root.selected-index; }
 
     HorizontalLayout {
         padding-left: EchoTheme.space-md;
@@ -153,25 +183,67 @@ component LanguageChoice inherits Rectangle {
             font-size: EchoTheme.font-body;
             vertical-alignment: center;
         }
-        Rectangle { horizontal-stretch: 1; }
-        EchoVerticalCenter {
-            width: 2 * EchoTheme.settings-language-choice-width;
+        @children
+    }
+}
 
-            picker := ComboBox {
-                height: EchoTheme.control-size;
-                model: root.choices;
-                current-index: root.selected-index;
-                enabled: root.choices.length > 0;
-                accessible-label: root.label;
-                selected => {
-                    if self.current-index != root.selected-index {
-                        root.select(self.current-index);
-                    }
+component SettingsChoice inherits SettingsRow {
+    in property <[string]> choices;
+    in property <int> selected-index;
+    callback select(int);
+
+    changed selected-index => { picker.current-index = root.selected-index; }
+
+    Rectangle { horizontal-stretch: 1; }
+    EchoVerticalCenter {
+        width: 2 * EchoTheme.settings-language-choice-width;
+        picker := ComboBox {
+            height: EchoTheme.control-size;
+            model: root.choices;
+            current-index: root.selected-index;
+            enabled: root.choices.length > 0;
+            accessible-label: root.label;
+            selected => {
+                if self.current-index != root.selected-index {
+                    root.select(self.current-index);
                 }
             }
         }
     }
 }
+
+component TrackStatus inherits SettingsRow {
+    in property <string> value;
+
+    Text {
+        horizontal-stretch: 1;
+        text: root.value;
+        color: EchoTheme.text-secondary;
+        font-size: EchoTheme.font-body;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+        Tooltip { text: @markdown("\{root.value}"); }
+    }
+}
+
+export struct TracksLabels {
+    title: string,
+    audio: string,
+    subtitles: string,
+    decoder: string,
+    ai: string,
+    automatic: string,
+    live: string,
+    srt: string,
+    ass: string,
+    off: string,
+    no-audio: string,
+    software: string,
+    inactive: string,
+}
+
+export enum SettingsPage { general, offline-ai, tracks }
 
 export component EchoSettingsPanel inherits FocusScope {
     in property <SettingsLabels> labels;
@@ -186,18 +258,36 @@ export component EchoSettingsPanel inherits FocusScope {
     in property <string> status-badge;
     in property <bool> inference-degraded: false;
     in property <string> message;
+    in property <int> mirror-index: 0;
+    in property <string> custom-mirror-url;
+    in property <bool> cuda-plugin-supported: false;
     in property <length> window-radius: 0px;
+    in property <bool> has-media;
+    in property <string> no-media-label;
+    in property <TracksLabels> tracks-labels;
+    in property <[string]> subtitle-tracks;
+    in property <int> selected-subtitle-track;
+    in property <string> recognition-audio;
+    in property <string> decoder-backend;
+    in property <string> ai-backends;
+    in-out property <SettingsPage> page: SettingsPage.general;
 
     callback dismiss();
+    callback open-glossary();
     callback select-locale(int);
     callback select-source-language(int);
     callback select-target-language(int);
+    callback select-subtitle-track(int);
     callback toggle-auto-hide();
     callback download-model(string);
     callback select-model(string);
+    callback pause-model(string);
+    callback resume-model(string);
+    callback change-model-mirror(int, string);
+    callback cleanup-model-cache();
+    callback install-cuda-plugin();
     callback reset-model(bool);
 
-    property <int> page-index: 0;
     property <int> ai-tab: 0;
     property <length> ai-tab-width: EchoTheme.settings-model-action-width + EchoTheme.space-sm;
     property <length> panel-width: min(EchoTheme.settings-max-width, root.width - 2 * EchoTheme.space-lg);
@@ -288,15 +378,22 @@ export component EchoSettingsPanel inherits FocusScope {
                         width: 100%;
                         label: root.labels.general;
                         hint: root.labels.general;
-                        selected: root.page-index == 0;
-                        clicked => { root.page-index = 0; }
+                        selected: root.page == SettingsPage.general;
+                        clicked => { root.page = SettingsPage.general; }
                     }
                     EchoTextButton {
                         width: 100%;
                         label: root.labels.offline-ai;
                         hint: root.labels.offline-ai;
-                        selected: root.page-index == 1;
-                        clicked => { root.page-index = 1; }
+                        selected: root.page == SettingsPage.offline-ai;
+                        clicked => { root.page = SettingsPage.offline-ai; }
+                    }
+                    EchoTextButton {
+                        width: 100%;
+                        label: root.tracks-labels.title;
+                        hint: root.tracks-labels.title;
+                        selected: root.page == SettingsPage.tracks;
+                        clicked => { root.page = SettingsPage.tracks; }
                     }
                     Rectangle { vertical-stretch: 1; }
                 }
@@ -308,7 +405,7 @@ export component EchoSettingsPanel inherits FocusScope {
                     horizontal-stretch: 1;
                     background: transparent;
 
-                    if root.page-index == 0 : VerticalLayout {
+                    if root.page == SettingsPage.general : VerticalLayout {
                         width: 100%;
                         height: 100%;
                         spacing: EchoTheme.space-lg;
@@ -322,61 +419,37 @@ export component EchoSettingsPanel inherits FocusScope {
                             vertical-alignment: center;
                         }
 
-                        Rectangle {
+                        SettingsRow {
                             width: 100%;
-                            height: EchoTheme.primary-control-height + EchoTheme.space-md;
-                            border-radius: EchoTheme.radius-sm;
-                            background: EchoTheme.surface-card;
-                            HorizontalLayout {
-                                padding-left: EchoTheme.space-md;
-                                padding-right: EchoTheme.space-md;
-                                Text {
-                                    text: root.labels.language;
-                                    color: EchoTheme.text-body;
-                                    font-size: EchoTheme.font-body;
-                                    vertical-alignment: center;
-                                }
-                                Rectangle { horizontal-stretch: 1; }
-                                EchoVerticalCenter {
-                                    width: 3 * EchoTheme.settings-language-choice-width + 2 * EchoTheme.space-xxs;
-                                    HorizontalLayout {
+                            label: root.labels.language;
+                            Rectangle { horizontal-stretch: 1; }
+                            EchoVerticalCenter {
+                                width: 3 * EchoTheme.settings-language-choice-width + 2 * EchoTheme.space-xxs;
+                                HorizontalLayout {
+                                    height: EchoTheme.compact-control-size;
+                                    spacing: EchoTheme.space-xxs;
+                                    for index in [0, 1, 2] : EchoTextButton {
+                                        width: EchoTheme.settings-language-choice-width;
                                         height: EchoTheme.compact-control-size;
-                                        spacing: EchoTheme.space-xxs;
-                                        for index in [0, 1, 2] : EchoTextButton {
-                                            width: EchoTheme.settings-language-choice-width;
-                                            height: EchoTheme.compact-control-size;
-                                            label: index == 0 ? "English" : index == 1 ? "简体中文" : "繁體中文";
-                                            hint: index == 0 ? "English" : index == 1 ? "简体中文" : "繁體中文";
-                                            selected: root.locale-index == index;
-                                            clicked => { root.select-locale(index); }
-                                        }
+                                        label: index == 0 ? "English" : index == 1 ? "简体中文" : "繁體中文";
+                                        hint: index == 0 ? "English" : index == 1 ? "简体中文" : "繁體中文";
+                                        selected: root.locale-index == index;
+                                        clicked => { root.select-locale(index); }
                                     }
                                 }
                             }
                         }
 
-                        Rectangle {
+                        SettingsRow {
                             width: 100%;
-                            height: EchoTheme.primary-control-height + EchoTheme.space-md;
-                            border-radius: EchoTheme.radius-sm;
-                            background: EchoTheme.surface-card;
-                            HorizontalLayout {
-                                padding-left: EchoTheme.space-md;
-                                padding-right: EchoTheme.space-md;
-                                Text {
-                                    text: root.labels.auto-hide;
-                                    color: EchoTheme.text-body;
-                                    font-size: EchoTheme.font-body;
-                                    vertical-alignment: center;
-                                }
-                                Rectangle { horizontal-stretch: 1; }
-                                EchoVerticalCenter {
-                                    width: EchoTheme.control-size + EchoTheme.space-xs;
-                                    EchoToggleSwitch {
-                                        checked: root.auto-hide;
-                                        label: root.labels.auto-hide + ": " + (root.auto-hide ? root.labels.enabled : root.labels.disabled);
-                                        toggled => { root.toggle-auto-hide(); }
-                                    }
+                            label: root.labels.auto-hide;
+                            Rectangle { horizontal-stretch: 1; }
+                            EchoVerticalCenter {
+                                width: EchoTheme.control-size + EchoTheme.space-xs;
+                                EchoToggleSwitch {
+                                    checked: root.auto-hide;
+                                    label: root.labels.auto-hide + ": " + (root.auto-hide ? root.labels.enabled : root.labels.disabled);
+                                    toggled => { root.toggle-auto-hide(); }
                                 }
                             }
                         }
@@ -393,18 +466,26 @@ export component EchoSettingsPanel inherits FocusScope {
                         Rectangle { vertical-stretch: 1; }
                     }
 
-                    if root.page-index == 1 : VerticalLayout {
+                    if root.page == SettingsPage.offline-ai : VerticalLayout {
                         width: 100%;
                         height: 100%;
                         spacing: EchoTheme.space-sm;
 
-                        Text {
-                            text: root.labels.offline-ai;
-                            color: EchoTheme.text-primary;
-                            font-size: EchoTheme.font-body + EchoTheme.space-sm;
-                            font-weight: 700;
+                        HorizontalLayout {
                             height: EchoTheme.control-size;
-                            vertical-alignment: center;
+
+                            Text {
+                                text: root.labels.offline-ai;
+                                color: EchoTheme.text-primary;
+                                font-size: EchoTheme.font-body + EchoTheme.space-sm;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            EchoTextButton {
+                                label: root.labels.glossary;
+                                clicked => { root.open-glossary(); }
+                            }
                         }
 
                         Rectangle {
@@ -482,79 +563,161 @@ export component EchoSettingsPanel inherits FocusScope {
                             }
                         }
 
-                        if root.ai-tab != 2 : HorizontalLayout {
+                        if root.ai-tab != 2 : VerticalLayout {
                             vertical-stretch: 1;
                             spacing: EchoTheme.space-xs;
-                            Rectangle {
-                                width: parent.width - EchoTheme.space-xs;
-                                vertical-stretch: 1;
-                                background: transparent;
-                                asr-list := Flickable {
-                                    width: 100%;
-                                    height: 100%;
-                                    visible: root.ai-tab == 0;
-                                    VerticalLayout {
-                                        width: parent.width;
-                                        spacing: EchoTheme.space-xs;
-                                        for model in root.asr-models : ModelChoice {
-                                            model: model;
-                                            labels: root.labels;
-                                            download(id) => { root.download-model(id); }
-                                            select(id) => { root.select-model(id); }
-                                        }
-                                    }
+                            HorizontalLayout {
+                                height: EchoTheme.control-size;
+                                spacing: EchoTheme.space-xs;
+                                ComboBox {
+                                    width: 170px;
+                                    model: ["Hugging Face", "HF Mirror", "ModelScope", root.labels.custom-mirror];
+                                    current-index: root.mirror-index;
+                                    selected => { root.change-model-mirror(self.current-index, root.custom-mirror-url); }
                                 }
-                                llm-list := Flickable {
-                                    width: 100%;
-                                    height: 100%;
-                                    visible: root.ai-tab == 1;
-                                    VerticalLayout {
-                                        width: parent.width;
-                                        spacing: EchoTheme.space-xs;
-                                        for model in root.llm-models : ModelChoice {
-                                            model: model;
-                                            labels: root.labels;
-                                            download(id) => { root.download-model(id); }
-                                            select(id) => { root.select-model(id); }
-                                        }
+                                Rectangle { horizontal-stretch: 1; }
+                                EchoTextButton {
+                                    width: EchoTheme.settings-model-action-width + EchoTheme.space-lg;
+                                    label: root.labels.clean-downloads;
+                                    hint: root.labels.clean-downloads;
+                                    clicked => { root.cleanup-model-cache(); }
+                                }
+                                if root.cuda-plugin-supported : EchoTextButton {
+                                    width: EchoTheme.settings-model-action-width + EchoTheme.space-lg;
+                                    label: root.labels.cuda-plugin;
+                                    hint: root.labels.cuda-plugin-hint;
+                                    clicked => { root.install-cuda-plugin(); }
+                                }
+                            }
+                            if root.mirror-index == 3 : HorizontalLayout {
+                                height: EchoTheme.compact-control-size;
+                                spacing: EchoTheme.space-xs;
+
+                                Text {
+                                    text: root.labels.custom-mirror;
+                                    color: EchoTheme.text-secondary;
+                                    font-size: EchoTheme.font-caption;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: EchoTheme.radius-sm;
+                                    border-width: EchoTheme.border-width;
+                                    border-color: url-input.has-focus ? EchoTheme.accent-primary : EchoTheme.border-soft;
+                                    background: EchoTheme.surface-card;
+                                    url-input := TextInput {
+                                        x: EchoTheme.space-xs;
+                                        width: parent.width - 2 * EchoTheme.space-xs;
+                                        height: 100%;
+                                        text: root.custom-mirror-url;
+                                        color: EchoTheme.text-primary;
+                                        font-size: EchoTheme.font-caption;
+                                        single-line: true;
+                                        accessible-label: root.labels.custom-mirror;
+                                        accepted => { root.change-model-mirror(3, self.text); }
                                     }
                                 }
                             }
-
-                            Rectangle {
-                                width: EchoTheme.space-xxs / 2;
+                            model-viewport := Rectangle {
+                                property <int> tab: root.ai-tab;
+                                property <[SettingsModelRow]> rows: self.tab == 0 ? root.asr-models : root.llm-models;
+                                property <length> row-height: EchoTheme.control-size + EchoTheme.space-lg + EchoTheme.space-xxs;
+                                property <length> pitch: self.row-height + EchoTheme.space-xs;
                                 vertical-stretch: 1;
-                                visible: root.ai-tab == 0
-                                    ? asr-list.content-height > asr-list.height
-                                    : llm-list.content-height > llm-list.height;
-                                border-radius: EchoTheme.space-xxs / 4;
-                                background: EchoTheme.surface-pill;
-                                Rectangle {
-                                    x: 0px;
-                                    y: root.ai-tab == 0
-                                        ? (parent.height - self.height) * (-asr-list.content-y / max(1px, asr-list.content-height - asr-list.height))
-                                        : (parent.height - self.height) * (-llm-list.content-y / max(1px, llm-list.content-height - llm-list.height));
-                                    width: parent.width;
-                                    height: max(EchoTheme.space-xxl, parent.height * parent.height / max(parent.height, root.ai-tab == 0 ? asr-list.content-height : llm-list.content-height));
+                                changed tab => { model-list.content-y = 0px; }
+
+                                model-list := Flickable {
+                                    width: 100%;
+                                    height: 100%;
+                                    content-width: self.width;
+                                    content-height: max(self.height, model-viewport.rows.length * model-viewport.pitch - EchoTheme.space-xs);
+                                    for model[index] in model-viewport.rows : ModelChoice {
+                                        x: 0px;
+                                        y: index * model-viewport.pitch;
+                                        width: model-list.width - (model-list.content-height > model-list.height ? EchoTheme.space-xs : 0px);
+                                        model: model;
+                                        labels: root.labels;
+                                        download(id) => { root.download-model(id); }
+                                        select(id) => { root.select-model(id); }
+                                        pause(id) => { root.pause-model(id); }
+                                        resume(id) => { root.resume-model(id); }
+                                    }
+                                }
+
+                                if model-list.content-height > model-list.height : Rectangle {
+                                    x: parent.width - EchoTheme.space-xxs / 2;
+                                    width: EchoTheme.space-xxs / 2;
+                                    height: parent.height;
                                     border-radius: EchoTheme.space-xxs / 4;
-                                    background: #91a6b67a;
+                                    background: EchoTheme.surface-pill;
+
+                                    Rectangle {
+                                        y: (parent.height - self.height) * (-model-list.content-y / (model-list.content-height - model-list.height));
+                                        width: parent.width;
+                                        height: min(parent.height, max(EchoTheme.space-xxl, parent.height * parent.height / model-list.content-height));
+                                        border-radius: EchoTheme.space-xxs / 4;
+                                        background: EchoTheme.text-secondary;
+                                    }
                                 }
                             }
                         }
 
-                        if root.ai-tab == 2 : LanguageChoice {
+                        if root.ai-tab == 2 : SettingsChoice {
                             label: root.labels.source-language;
                             choices: root.source-languages;
                             selected-index: root.source-language-index;
                             select(index) => { root.select-source-language(index); }
                         }
-                        if root.ai-tab == 2 : LanguageChoice {
+                        if root.ai-tab == 2 : SettingsChoice {
                             label: root.labels.target-language;
                             choices: root.target-languages;
                             selected-index: root.target-language-index;
                             select(index) => { root.select-target-language(index); }
                         }
                         if root.ai-tab == 2 : Rectangle { vertical-stretch: 1; }
+                    }
+
+                    if root.page == SettingsPage.tracks : VerticalLayout {
+                        width: 100%;
+                        height: 100%;
+                        spacing: EchoTheme.space-sm;
+
+                        Text {
+                            height: EchoTheme.control-size;
+                            text: root.tracks-labels.title;
+                            color: EchoTheme.text-primary;
+                            font-size: EchoTheme.font-body + EchoTheme.space-sm;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+
+                        if !root.has-media : Text {
+                            text: root.no-media-label;
+                            color: EchoTheme.text-secondary;
+                            font-size: EchoTheme.font-body;
+                            wrap: word-wrap;
+                        }
+
+                        if root.has-media : TrackStatus {
+                            label: root.tracks-labels.audio;
+                            value: root.recognition-audio;
+                        }
+                        if root.has-media : SettingsChoice {
+                            label: root.tracks-labels.subtitles;
+                            choices: root.subtitle-tracks;
+                            selected-index: root.selected-subtitle-track;
+                            select(index) => { root.select-subtitle-track(index); }
+                        }
+                        if root.has-media : TrackStatus {
+                            label: root.tracks-labels.decoder;
+                            value: root.decoder-backend;
+                        }
+                        if root.has-media : TrackStatus {
+                            label: root.tracks-labels.ai;
+                            value: root.ai-backends;
+                        }
+
+                        Rectangle { vertical-stretch: 1; }
                     }
                 }
             }
