@@ -73,6 +73,8 @@ fn serve(
                     Err(err) => return Err(err),
                 }
             };
+            // Windows 接受的连接可能继承监听器的非阻塞模式。
+            socket.set_nonblocking(false)?;
             socket.set_read_timeout(Some(Duration::from_secs(5)))?;
             socket.set_write_timeout(Some(Duration::from_secs(5)))?;
             let mut range = None;
