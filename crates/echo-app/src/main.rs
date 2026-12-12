@@ -16,11 +16,14 @@ use slint::{ComponentHandle as _, ModelRc, Timer, TimerMode, VecModel};
 
 mod desktop_render;
 mod playback_ui;
+mod playlist;
+mod playlist_ui;
 mod recent_history;
 mod settings;
 mod window_chrome;
 
 use desktop_render::DesktopRenderer;
+use playlist::Playlist;
 use recent_history::RecentHistory;
 use settings::{
     AppSettings, ModelEntry, ModelManager, SUBTITLE_LANGUAGES, SettingsState, TRADITIONAL_CHINESE,
@@ -111,13 +114,15 @@ fn run_desktop_gui(
     let models = Rc::new(RefCell::new(ModelManager::new()));
     window.set_auto_hide_controls(settings.borrow().current.auto_hide);
     let selection = Rc::new(RefCell::new(initial_video));
+    let playlist = Rc::new(RefCell::new(Playlist::load()));
     let history = Rc::new(RefCell::new(RecentHistory::load()));
 
     apply_locale(&window, settings.borrow().current.locale);
     update_subtitle_language_settings(&window, &settings.borrow().current);
     update_recent_media(&window, &history.borrow());
     let osd = Rc::new(Timer::default());
-    bind_media_selection(&window, &selection, &history, &osd);
+    bind_media_selection(&window, &selection, &history, &playlist, &osd);
+    playlist_ui::bind(&window, &playlist, &selection);
     let wait_for_gpu = DesktopRenderer::automatic_gpu_requested();
 
     bind_settings(&window, &settings, &models);
@@ -126,24 +131,26 @@ fn run_desktop_gui(
     {
         let controller = Rc::clone(&controller);
         let selection = Rc::clone(&selection);
+        let playlist = Rc::clone(&playlist);
         let settings = Rc::clone(&settings);
         let playback_tick = Rc::clone(&playback_tick);
         let weak = window.as_weak();
-        window.on_back_to_welcome(move || {
-            if let Some(window) = weak.upgrade()
-                && window.get_has_media()
-            {
+        window.on_close_media(move |exit_fullscreen| {
+            if let Some(window) = weak.upgrade() {
                 selection.borrow_mut().take();
                 let mut controller = controller.borrow_mut();
                 controller.close_video();
                 playback_tick.rebase_for(Instant::now(), &controller);
+                let mut playlist = playlist.borrow_mut();
+                playlist.clear_selection();
+                playlist_ui::refresh_rows(&window, &playlist);
                 window.set_has_media(false);
                 window.set_is_playing(false);
                 window.set_inference_degraded(false);
                 window.set_open_error("".into());
                 playback_ui::clear_media(&window);
                 apply_locale(&window, settings.borrow().current.locale);
-                if window.window().is_fullscreen() {
+                if exit_fullscreen && window.window().is_fullscreen() {
                     window.window().set_fullscreen(false);
                 }
                 window.invoke_reveal_controls();
@@ -172,6 +179,7 @@ fn run_desktop_gui(
         let renderer = renderer.clone();
         let playback_tick = Rc::clone(&playback_tick);
         let settings = Rc::clone(&settings);
+        let playlist = Rc::clone(&playlist);
         let seek = Rc::new(move |target_ms: i64| {
             {
                 let mut controller = ctrl.borrow_mut();
@@ -183,9 +191,16 @@ fn run_desktop_gui(
             if let Some(w) = weak.upgrade()
                 && let Err(error) = sync_ui_frame(&ctrl, &renderer, &w, 0)
             {
+                let mut playlist = playlist.borrow_mut();
+                playlist.clear_selection();
+                playlist_ui::refresh_rows(&w, &playlist);
                 show_playback_error(&ctrl, &w, settings.borrow().current.locale, &error);
             }
             playback_tick.rebase_for(Instant::now(), &ctrl.borrow());
+        });
+        window.on_restart_media({
+            let seek = Rc::clone(&seek);
+            move || seek(0)
         });
         let target_controller = Rc::clone(&controller);
         window.on_seek_relative({
@@ -224,6 +239,7 @@ fn run_desktop_gui(
         let mut first_frame = None;
         let mut shown_status = None;
         let mut timeline = playback_ui::Timeline::default();
+        let mut next_playlist_check = Instant::now();
         frame_timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
             if let Some(w) = weak.upgrade() {
                 if wait_for_gpu
@@ -250,9 +266,23 @@ fn run_desktop_gui(
                     w.set_settings_message(message.into());
                     update_model_rows(&w, &models.borrow(), &settings.borrow().current);
                 }
-                if let Some(path) = selection.borrow_mut().take() {
+                if w.get_playlist_open() && Instant::now() >= next_playlist_check {
+                    playlist_ui::prune_missing(&w, &playlist, &selection);
+                    next_playlist_check = Instant::now() + Duration::from_secs(1);
+                }
+                if first_frame.is_some() && ctrl.borrow().current_video().is_none() {
+                    first_frame = None;
+                }
+                let requested = selection.borrow_mut().take();
+                if let Some(path) = requested {
                     match std::path::absolute(path) {
                         Ok(path) if path.is_file() => {
+                            let path = {
+                                let mut playlist = playlist.borrow_mut();
+                                let path = playlist.select_path(path);
+                                playlist_ui::refresh_rows(&w, &playlist);
+                                path
+                            };
                             let settings = settings.borrow();
                             let (asr, llm) = settings.current.model_paths();
                             {
@@ -270,6 +300,7 @@ fn run_desktop_gui(
                             playback_tick.rebase_for(Instant::now(), &ctrl.borrow());
                         }
                         _ => {
+                            playlist_ui::prune_missing(&w, &playlist, &selection);
                             let message = UiStrings::for_locale(settings.borrow().current.locale)
                                 .file_unavailable;
                             w.set_open_error(message.into());
@@ -318,6 +349,9 @@ fn run_desktop_gui(
                             if first_frame.is_some() && !ctrl.borrow().needs_playback_preview() =>
                         {
                             first_frame = None;
+                            let mut playlist = playlist.borrow_mut();
+                            playlist.clear_selection();
+                            playlist_ui::refresh_rows(&w, &playlist);
                             show_playback_error(
                                 &ctrl,
                                 &w,
@@ -327,6 +361,9 @@ fn run_desktop_gui(
                         }
                         Err(error) => {
                             first_frame = None;
+                            let mut playlist = playlist.borrow_mut();
+                            playlist.clear_selection();
+                            playlist_ui::refresh_rows(&w, &playlist);
                             show_playback_error(
                                 &ctrl,
                                 &w,
@@ -343,6 +380,16 @@ fn run_desktop_gui(
                     let mut controller = ctrl.borrow_mut();
                     controller.poll_live_subtitles();
                     playback_ui::sync_subtitles(&controller, &w);
+                }
+                if !w.get_playback_timeline_dragging() && ctrl.borrow_mut().take_playback_finished()
+                {
+                    playlist_ui::prune_missing(&w, &playlist, &selection);
+                    let playlist = playlist.borrow();
+                    if playlist.current().is_some()
+                        && let Some(path) = playlist_ui::neighbor_path(&playlist, true)
+                    {
+                        selection.replace(Some(path));
+                    }
                 }
                 if w.get_has_media() {
                     timeline.refresh(&ctrl.borrow(), &w);
@@ -424,11 +471,20 @@ fn bind_media_selection(
     window: &ui::EchoMainWindow,
     selection: &Rc<RefCell<Option<PathBuf>>>,
     history: &Rc<RefCell<RecentHistory>>,
+    playlist: &Rc<RefCell<Playlist>>,
     osd: &Rc<Timer>,
 ) {
     let from_drop = Rc::clone(selection);
+    let drop_playlist = Rc::clone(playlist);
+    let weak = window.as_weak();
     window_chrome::bind(window, Rc::clone(osd), move |path| {
-        from_drop.replace(Some(path));
+        if let Some(window) = weak.upgrade()
+            && window.get_playlist_open()
+        {
+            playlist_ui::append_files(&window, &drop_playlist, &from_drop, [path]);
+        } else {
+            from_drop.replace(Some(path));
+        }
     });
 
     let from_recent = Rc::clone(selection);
@@ -441,33 +497,62 @@ fn bind_media_selection(
         }
     });
 
-    let from_dialog = Rc::clone(selection);
     let dialog_open = Rc::new(Cell::new(false));
-    let weak = window.as_weak();
-    window.on_open_media(move || {
-        let Some(window) = weak.upgrade() else { return };
-        if dialog_open.replace(true) {
-            return;
-        }
-        let mut dialog = rfd::AsyncFileDialog::new().set_title(window.get_open_label().as_str());
-        if let Some(parented) = window
-            .window()
-            .with_winit_window(|native| dialog.clone().set_parent(native))
-        {
-            dialog = parented;
-        }
-        let pending = Rc::clone(&dialog_open);
-        let selection = Rc::clone(&from_dialog);
-        if let Err(error) = slint::spawn_local(async move {
-            if let Some(file) = dialog.pick_file().await {
-                selection.replace(Some(file.path().to_path_buf()));
+    let pick_files = |add_to_playlist: bool| {
+        let weak = window.as_weak();
+        let dialog_open = Rc::clone(&dialog_open);
+        let selection = Rc::clone(selection);
+        let playlist = Rc::clone(playlist);
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            if dialog_open.replace(true) {
+                return;
             }
-            pending.set(false);
-        }) {
-            dialog_open.set(false);
-            eprintln!("无法启动文件选择器：{error}");
+            let locale = match window.get_locale_index() {
+                1 => Locale::ZhHans,
+                2 => Locale::ZhHant,
+                _ => Locale::En,
+            };
+            let title = if add_to_playlist {
+                UiStrings::for_locale(locale).playlist_add.into()
+            } else {
+                window.get_open_label()
+            };
+            let mut dialog = rfd::AsyncFileDialog::new().set_title(title.as_str());
+            if let Some(parented) = window
+                .window()
+                .with_winit_window(|native| dialog.clone().set_parent(native))
+            {
+                dialog = parented;
+            }
+            let pending = Rc::clone(&dialog_open);
+            let selection = Rc::clone(&selection);
+            let playlist = Rc::clone(&playlist);
+            let weak = window.as_weak();
+            if let Err(error) = slint::spawn_local(async move {
+                if add_to_playlist {
+                    if let Some(files) = dialog.pick_files().await
+                        && let Some(window) = weak.upgrade()
+                    {
+                        playlist_ui::append_files(
+                            &window,
+                            &playlist,
+                            &selection,
+                            files.into_iter().map(|file| file.path().to_path_buf()),
+                        );
+                    }
+                } else if let Some(file) = dialog.pick_file().await {
+                    selection.replace(Some(file.path().to_path_buf()));
+                }
+                pending.set(false);
+            }) {
+                dialog_open.set(false);
+                eprintln!("无法启动文件选择器：{error}");
+            }
         }
-    });
+    };
+    window.on_open_media(pick_files(false));
+    window.on_add_playlist_files(pick_files(true));
 }
 
 fn media_name(path: &Path) -> slint::SharedString {
@@ -602,6 +687,7 @@ fn bind_settings(
         window.on_open_settings(move || {
             if let Some(window) = weak.upgrade() {
                 update_model_rows(&window, &models.borrow(), &settings.borrow().current);
+                window.set_playlist_open(false);
                 window.set_settings_open(true);
                 window.invoke_reveal_controls();
             }
@@ -813,6 +899,8 @@ fn update_model_rows(window: &ui::EchoMainWindow, models: &ModelManager, setting
 
 fn apply_locale(window: &ui::EchoMainWindow, locale: Locale) {
     let s = UiStrings::for_locale(locale);
+    playlist_ui::set_labels(window, &s);
+    window.set_skip_to_start_label(s.playlist_skip_to_start.as_str().into());
     playback_ui::apply_labels(window, &s);
     if !window.get_has_media() {
         window.set_media_title(s.no_media_title.into());

@@ -164,6 +164,7 @@ pub(crate) fn clear_media(window: &EchoMainWindow) {
     window.set_duration_seconds(0.0);
     window.set_position_seconds(0.0);
     window.set_current_time_label("00:00:00".into());
+    window.set_duration_label("".into());
     window.set_timeline_ranges(ModelRc::default());
     window.set_primary_subtitle_lines(ModelRc::default());
     window.set_secondary_subtitle_lines(ModelRc::default());
@@ -175,7 +176,9 @@ pub(crate) fn clear_media(window: &EchoMainWindow) {
 }
 
 pub(crate) fn sync_position(controller: &PlayerController, window: &EchoMainWindow) {
-    window.set_duration_seconds(controller.duration_ms().unwrap_or_default() as f32 / 1000.0);
+    let duration = controller.duration_ms();
+    window.set_duration_seconds(duration.unwrap_or_default() as f32 / 1000.0);
+    window.set_duration_label(duration.map(format_hms).unwrap_or_default().into());
     window.set_position_seconds(controller.pts_ms() as f32 / 1000.0);
     window.set_current_time_label(format_hms(controller.pts_ms()).into());
 }

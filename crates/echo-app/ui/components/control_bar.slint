@@ -53,6 +53,9 @@ component TimelineLegendItem inherits HorizontalLayout {
 }
 
 export component EchoControlBar inherits Rectangle {
+    in property <string> skip-to-start-label;
+    in property <string> next-video-label;
+    in property <bool> has-next-video;
     in property <bool> active: true;
     in property <bool> is-playing: false;
     in property <bool> is-muted: false;
@@ -66,6 +69,7 @@ export component EchoControlBar inherits Rectangle {
     in property <string> change-rate-label: "Change playback speed";
     in property <string> rate-label: "1.00x";
     in property <string> current-time-label: "00:00:00";
+    in property <string> duration-label;
     in property <float> duration-seconds: 0;
     in property <float> position-seconds: 0;
     in property <[TimelineRange]> timeline-ranges: [];
@@ -95,6 +99,9 @@ export component EchoControlBar inherits Rectangle {
         ? clamp(timeline.mouse-x / timeline.width, 0, 1)
         : (root.duration-seconds > 0 ? clamp(root.position-seconds / root.duration-seconds, 0, 1) : 0);
     property <float> shown-seconds: root.duration-seconds * root.shown-fraction;
+    callback restart-media();
+    callback previous-video();
+    callback next-video();
     callback toggle-play();
     callback seek-relative(int);
     callback seek-to(float);
@@ -210,7 +217,8 @@ export component EchoControlBar inherits Rectangle {
                 accessible-role: slider;
                 accessible-enabled: self.enabled;
                 accessible-label: root.labels.seek;
-                accessible-value: root.current-time-label;
+                accessible-value: root.duration-label == ""
+                    ? root.current-time-label : root.current-time-label + " / " + root.duration-label;
                 accessible-action-increment => { if self.enabled { root.seek-relative(5000); } }
                 accessible-action-decrement => { if self.enabled { root.seek-relative(-5000); } }
                 pointer-event(event) => {
@@ -249,25 +257,50 @@ export component EchoControlBar inherits Rectangle {
             height: 48px;
             background: transparent;
 
-            Text {
-                x: 0;
-                y: 0;
-                width: 76px;
+            HorizontalLayout {
+                x: 0px;
+                y: 0px;
+                width: transport.x - EchoTheme.space-md;
                 height: parent.height;
-                text: root.current-time-label;
-                color: EchoTheme.text-body;
-                font-size: EchoTheme.font-body;
-                font-weight: 600;
-                vertical-alignment: center;
+                alignment: start;
+                spacing: EchoTheme.space-xs;
+
+                Text {
+                    text: root.current-time-label;
+                    color: EchoTheme.text-body;
+                    font-size: EchoTheme.font-body;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                if root.duration-label != "" : Text {
+                    text: "/ " + root.duration-label;
+                    color: EchoTheme.text-secondary;
+                    font-size: EchoTheme.font-body;
+                    vertical-alignment: center;
+                }
             }
 
-            HorizontalLayout {
-                x: (parent.width - 136px) / 2;
+            transport := HorizontalLayout {
+                x: (parent.width - self.width) / 2;
                 y: 3px;
-                width: 136px;
-                height: 42px;
-                spacing: EchoTheme.space-sm;
+                width: 2 * EchoTheme.compact-control-size + 2 * EchoTheme.control-size
+                    + EchoTheme.play-button-width + 4 * EchoTheme.space-xs;
+                height: EchoTheme.primary-control-height;
+                spacing: EchoTheme.space-xs;
+
                 EchoIconButton {
+                    width: EchoTheme.compact-control-size;
+                    height: EchoTheme.primary-control-height;
+                    icon-name: "skip-to-start";
+                    keyboard-enabled: true;
+                    hint: root.skip-to-start-label;
+                    enabled: root.active;
+                    clicked => { root.restart-media(); }
+                    double-clicked => { root.previous-video(); }
+                }
+                EchoIconButton {
+                    height: EchoTheme.primary-control-height;
                     icon-name: "rewind"; hint: root.seek-back-label; enabled: root.active;
                     clicked => { if root.active { root.seek-relative(-5000); } }
                 }
@@ -278,8 +311,18 @@ export component EchoControlBar inherits Rectangle {
                     clicked => { if root.active { root.toggle-play(); } }
                 }
                 EchoIconButton {
+                    height: EchoTheme.primary-control-height;
                     icon-name: "forward"; hint: root.seek-forward-label; enabled: root.active;
                     clicked => { if root.active { root.seek-relative(5000); } }
+                }
+                EchoIconButton {
+                    width: EchoTheme.compact-control-size;
+                    height: EchoTheme.primary-control-height;
+                    icon-name: "skip-to-end";
+                    keyboard-enabled: true;
+                    hint: root.next-video-label;
+                    enabled: root.active && root.has-next-video;
+                    clicked => { root.next-video(); }
                 }
             }
 

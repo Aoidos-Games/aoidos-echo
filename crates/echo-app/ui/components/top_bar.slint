@@ -8,6 +8,7 @@ export component EchoTopBar inherits Rectangle {
     in property <string> media-title: "Aoidos Echo";
     in property <bool> has-media: false;
     in property <string> back-label: "Back to welcome";
+    in property <string> playlist-label: "Playlist";
     in property <string> settings-label: "Settings";
     in property <string> minimize-label: "Minimize window";
     in property <string> maximize-label: "Maximize or restore window";
@@ -21,6 +22,7 @@ export component EchoTopBar inherits Rectangle {
     in property <[string]> window-buttons-right: [];
 
     callback back-to-welcome();
+    callback open-playlist();
     callback open-settings();
     callback minimize-window();
     callback toggle-maximize-window();
@@ -131,6 +133,14 @@ export component EchoTopBar inherits Rectangle {
                 HorizontalLayout {
                     spacing: EchoTheme.space-xs + EchoTheme.space-xxs / 2;
                     alignment: end;
+                    EchoIconButton {
+                        height: EchoTheme.compact-control-size;
+                        icon-name: "playlist";
+                        keyboard-enabled: true;
+                        hint: root.playlist-label;
+                        enabled: root.active;
+                        clicked => { root.open-playlist(); }
+                    }
                     if !root.native-titlebar-controls : EchoIconButton {
                         height: EchoTheme.compact-control-size;
                         icon-name: "settings";

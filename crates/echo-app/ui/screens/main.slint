@@ -5,6 +5,8 @@ import { EchoPlatformWindow } from "@echo-platform";
 export { EchoTheme } from "../tokens.slint";
 import { EchoRoundedClip } from "../atoms/rounded_clip.slint";
 import { EchoIcon } from "../atoms/icon.slint";
+import { EchoPlaylistPanel, PlaylistRow, PlaylistLabels } from "../components/playlist_panel.slint";
+export { PlaylistRow, PlaylistLabels } from "../components/playlist_panel.slint";
 import { EchoTopBar } from "../components/top_bar.slint";
 import { EchoSubtitleOverlay } from "../components/subtitle_overlay.slint";
 import { EchoControlBar } from "../components/control_bar.slint";
@@ -66,6 +68,7 @@ export component EchoMainWindow inherits EchoPlatformWindow {
     in-out property <string> current-time-label: "00:00:00";
     in property <[string]> primary-subtitle-lines: [];
     in property <[string]> secondary-subtitle-lines: [];
+    in property <string> duration-label;
     in property <float> duration-seconds: 0;
     in property <float> position-seconds: 0;
     in property <[TimelineRange]> timeline-ranges: [];
@@ -82,6 +85,12 @@ export component EchoMainWindow inherits EchoPlatformWindow {
     in property <string> osd-text: "";
     in property <bool> osd-visible: false;
     in property <PlaybackLabels> playback-labels;
+    in-out property <bool> playlist-open: false;
+    in property <[PlaylistRow]> playlist-rows;
+    in property <PlaylistLabels> playlist-labels;
+    in property <string> skip-to-start-label;
+    in property <bool> playlist-has-previous;
+    in property <bool> playlist-has-next;
     in-out property <bool> settings-open: false;
     in-out property <bool> auto-hide-controls: true;
     in property <SettingsLabels> settings-labels;
@@ -93,7 +102,8 @@ export component EchoMainWindow inherits EchoPlatformWindow {
     in property <int> target-language-index;
     in property <string> settings-message;
     out property <bool> controls-visible: !root.has-media || !root.is-playing
-        || !root.auto-hide-controls || root.pointer-active || root.settings-open || root.keep-playback-controls;
+        || !root.auto-hide-controls || root.pointer-active || root.settings-open || root.playlist-open || root.keep-playback-controls;
+    out property <bool> playback-timeline-dragging: playback-controls.timeline-dragging;
     out property <bool> keep-playback-controls: playback-controls.popup-open || playback-controls.timeline-dragging;
     in-out property <bool> pointer-active: true;
     in-out property <bool> composited-window: false;
@@ -121,6 +131,13 @@ export component EchoMainWindow inherits EchoPlatformWindow {
     callback select-locale(int);
     callback select-source-language(int);
     callback select-target-language(int);
+    callback open-playlist();
+    callback dismiss-playlist();
+    callback add-playlist-files();
+    callback play-playlist-index(int);
+    callback remove-playlist-index(int);
+    callback move-playlist-index(int, int);
+    callback play-playlist-neighbor(bool);
     callback open-settings();
     callback dismiss-settings();
     callback reveal-controls();
@@ -128,7 +145,8 @@ export component EchoMainWindow inherits EchoPlatformWindow {
     callback download-model(string);
     callback select-model(string);
     callback reset-model(bool);
-    callback back-to-welcome();
+    callback close-media(bool);
+    callback restart-media();
     callback open-media();
     callback open-recent(int);
     callback toggle-fullscreen();
@@ -140,6 +158,10 @@ export component EchoMainWindow inherits EchoPlatformWindow {
 
     changed keep-playback-controls => { root.reveal-controls(); }
     changed settings-open => { if root.settings-open { playback-controls.dismiss-playback-popup(); } }
+    changed playlist-open => {
+        if root.playlist-open { playback-controls.dismiss-playback-popup(); }
+        root.reveal-controls();
+    }
     changed has-media => { if !root.has-media { playback-controls.dismiss-playback-popup(); } }
     changed controls-visible => { if !root.controls-visible { playback-controls.dismiss-playback-popup(); } }
 
@@ -168,6 +190,7 @@ export component EchoMainWindow inherits EchoPlatformWindow {
         if !root.has-media : WelcomePanel {
             width: parent.width;
             height: parent.height;
+            active: !root.playlist-open && !root.settings-open;
             drop-active: root.drop-active;
             motion-enabled: root.welcome-motion-enabled && !root.minimized;
             drop-supported: root.drop-supported;
@@ -188,13 +211,14 @@ export component EchoMainWindow inherits EchoPlatformWindow {
             width: 100%;
             window-radius: root.window-radius;
             opacity: root.controls-visible ? 1 : 0;
-            active: root.controls-visible && !root.settings-open;
+            active: root.controls-visible && !root.settings-open && !root.playlist-open;
             animate opacity { duration: EchoTheme.motion-normal; }
             has-media: root.has-media;
             back-label: root.back-label;
             media-title: root.has-media ? root.media-title : "";
             brand-mark: root.icon;
             settings-label: root.settings-labels.title;
+            playlist-label: root.playlist-labels.title;
             minimize-label: root.minimize-label;
             maximize-label: root.maximize-label;
             close-label: root.close-label;
@@ -202,7 +226,8 @@ export component EchoMainWindow inherits EchoPlatformWindow {
             native-left-inset: root.native-left-inset > 0px ? root.native-left-inset : root.safe-area-insets.left;
             window-buttons-left: root.window-buttons-left;
             window-buttons-right: root.window-buttons-right;
-            back-to-welcome => { root.back-to-welcome(); }
+            back-to-welcome => { root.close-media(true); }
+            open-playlist => { root.open-playlist(); }
             open-settings => { root.open-settings(); }
             minimize-window => { root.minimize-window(); }
             toggle-maximize-window => { root.toggle-maximize-window(); }
@@ -237,6 +262,7 @@ export component EchoMainWindow inherits EchoPlatformWindow {
             ass-bottom: root.ass-bottom;
             video-aspect: root.video-aspect;
             copy-label: root.playback-labels.copy;
+            active: !root.playlist-open && !root.settings-open;
             copy-subtitle(text) => {
                 clipboard.text = text;
                 clipboard.select-all();
@@ -249,7 +275,13 @@ export component EchoMainWindow inherits EchoPlatformWindow {
         playback-controls := EchoControlBar {
             visible: root.has-media;
             opacity: root.controls-visible ? 1 : 0;
-            active: root.has-media && root.controls-visible && !root.settings-open;
+            active: root.has-media && root.controls-visible && !root.settings-open && !root.playlist-open;
+            skip-to-start-label: root.skip-to-start-label;
+            next-video-label: root.playlist-labels.next;
+            has-next-video: root.playlist-has-next;
+            restart-media => { root.restart-media(); }
+            previous-video => { root.play-playlist-neighbor(false); }
+            next-video => { root.play-playlist-neighbor(true); }
             animate opacity { duration: EchoTheme.motion-normal; }
             y: parent.height - EchoTheme.controlbar-height;
             width: 100%;
@@ -266,6 +298,7 @@ export component EchoMainWindow inherits EchoPlatformWindow {
             change-rate-label: root.change-rate-label;
             current-time-label: root.current-time-label;
             duration-seconds: root.duration-seconds;
+            duration-label: root.duration-label;
             position-seconds: root.position-seconds;
             timeline-ranges: root.timeline-ranges;
             volume: root.volume;
@@ -305,6 +338,7 @@ export component EchoMainWindow inherits EchoPlatformWindow {
             width: 1px;
             height: 1px;
             read-only: true;
+            enabled: !root.playlist-open && !root.settings-open;
         }
 
         Rectangle {
@@ -337,6 +371,23 @@ export component EchoMainWindow inherits EchoPlatformWindow {
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
+        }
+
+        EchoPlaylistPanel {
+            width: 100%;
+            height: 100%;
+            open: root.playlist-open;
+            rows: root.playlist-rows;
+            labels: root.playlist-labels;
+            can-previous: root.playlist-has-previous;
+            can-next: root.playlist-has-next;
+            dismiss => { root.dismiss-playlist(); }
+            add-files => { root.add-playlist-files(); }
+            play-index(index) => { root.play-playlist-index(index); }
+            remove-index(index) => { root.remove-playlist-index(index); }
+            move-index(from, to) => { root.move-playlist-index(from, to); }
+            previous => { root.play-playlist-neighbor(false); }
+            next => { root.play-playlist-neighbor(true); }
         }
 
         if root.settings-open : EchoSettingsPanel {

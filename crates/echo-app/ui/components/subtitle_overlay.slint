@@ -3,6 +3,7 @@
 import { EchoTheme } from "../tokens.slint";
 
 export component EchoSubtitleOverlay inherits Rectangle {
+    in property <bool> active: true;
     in property <[string]> primary-subtitle-lines: [];
     in property <[string]> secondary-subtitle-lines: [];
     in property <bool> controls-visible: true;
@@ -80,7 +81,9 @@ export component EchoSubtitleOverlay inherits Rectangle {
                 primary-hit := TouchArea {
                     width: parent.width; height: parent.height;
                     accessible-role: button; accessible-label: root.copy-label;
-                    accessible-action-default => { root.copy-subtitle(line); }
+                    enabled: root.active;
+                    accessible-enabled: root.active;
+                    accessible-action-default => { if root.active { root.copy-subtitle(line); } }
                     changed has-hover => { if self.has-hover { root.subtitle-hovered(); } }
                     clicked => { root.copy-subtitle(line); }
                 }
@@ -105,7 +108,9 @@ export component EchoSubtitleOverlay inherits Rectangle {
                 secondary-hit := TouchArea {
                     width: parent.width; height: parent.height;
                     accessible-role: button; accessible-label: root.copy-label;
-                    accessible-action-default => { root.copy-subtitle(line); }
+                    enabled: root.active;
+                    accessible-enabled: root.active;
+                    accessible-action-default => { if root.active { root.copy-subtitle(line); } }
                     changed has-hover => { if self.has-hover { root.subtitle-hovered(); } }
                     clicked => { root.copy-subtitle(line); }
                 }

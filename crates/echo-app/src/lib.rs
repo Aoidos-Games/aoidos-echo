@@ -23,6 +23,7 @@ mod live_inference;
 use live_inference::{CacheFlushHandle, LiveInference};
 
 const VIDEO_SYNC_TOLERANCE_MS: i64 = 20;
+const DEFAULT_LAST_FRAME_DURATION_MS: i64 = 40;
 
 /// 声明式 Slint 主窗口源码（供桌面端 Slint 编译与校验引用）。
 pub const MAIN_SLINT_UI: &str = include_str!("../ui/screens/main.slint");
@@ -64,6 +65,13 @@ enum SoftwareAudioFill {
     Full,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaybackCompletion {
+    Running,
+    Pending,
+    Delivered,
+}
+
 /// 桌面播放器状态与子系统组合根。
 pub struct PlayerController {
     clock: AudioMasterClock,
@@ -82,6 +90,10 @@ pub struct PlayerController {
     background_decode: bool,
     opening_video: Option<PathBuf>,
     preview_pending: bool,
+    late_video_frame: Option<VideoFrame>,
+    last_video_pts_ms: Option<i64>,
+    video_frame_duration_ms: i64,
+    playback_completion: PlaybackCompletion,
     playback_error: Option<String>,
     inference_status: Option<String>,
     subtitle_offset_ms: i64,
@@ -122,6 +134,10 @@ impl PlayerController {
             background_decode: false,
             opening_video: None,
             preview_pending: false,
+            late_video_frame: None,
+            last_video_pts_ms: None,
+            video_frame_duration_ms: DEFAULT_LAST_FRAME_DURATION_MS,
+            playback_completion: PlaybackCompletion::Running,
             playback_error: None,
             inference_status: None,
             subtitle_offset_ms: 0,
@@ -165,6 +181,15 @@ impl PlayerController {
     #[must_use]
     pub fn needs_playback_preview(&self) -> bool {
         self.opening_video.is_some() || self.preview_pending
+    }
+
+    /// 仅在媒体自然播放结束后返回一次；暂停和定位预览不发布结束事件。
+    pub fn take_playback_finished(&mut self) -> bool {
+        if self.playback_completion != PlaybackCompletion::Pending {
+            return false;
+        }
+        self.playback_completion = PlaybackCompletion::Delivered;
+        true
     }
 
     pub fn open_video(&mut self, path: PathBuf) {
@@ -315,6 +340,8 @@ impl PlayerController {
         self.pipeline = None;
         self.opening_video = None;
         self.preview_pending = false;
+        self.reset_video_tail();
+        self.playback_completion = PlaybackCompletion::Running;
         self.ass_vertical_bounds = None;
         self.retire_live_inference();
         #[cfg(feature = "device-output")]
@@ -523,14 +550,17 @@ impl PlayerController {
             self.finish_open(&pipe, &path);
         }
         // 打开或 Seek 后先呈现新位置的首帧，避免等待解码时推进时钟。
-        if self.clock.state() == PlaybackState::Playing && delta_ms > 0 && !self.preview_pending {
+        let advancing =
+            self.clock.state() == PlaybackState::Playing && delta_ms > 0 && !self.preview_pending;
+        let audio_drained = if advancing {
             self.advance_audio(&mut pipe, delta_ms)
-                .map_err(|error| self.fail_playback(error))?;
-        }
+                .map_err(|error| self.fail_playback(error))?
+        } else {
+            false
+        };
 
         // 按音频主时钟丢弃过期帧并合成命中的帧，终止性解码错误直接释放管线。
         let mut result = Ok(None);
-        let mut late_preview_fallback = None;
         let mut pump_retries = 0_u8;
         loop {
             let Some(front) = pipe.peek_video_frame() else {
@@ -547,22 +577,21 @@ impl PlayerController {
             };
             match evaluate_frame_sync(front.pts, &self.clock, VIDEO_SYNC_TOLERANCE_MS) {
                 FrameSyncDecision::DropLate => {
-                    let dropped = pipe.pop_video_frame();
-                    if self.preview_pending {
-                        late_preview_fallback = dropped;
-                    }
+                    self.late_video_frame = self.pop_playback_frame(&mut pipe);
                 }
                 FrameSyncDecision::PresentNow => {
-                    if let Some(frame) = pipe.pop_video_frame() {
+                    if let Some(frame) = self.pop_playback_frame(&mut pipe) {
+                        self.late_video_frame = None;
                         self.preview_pending = false;
                         result = self.compose_frame(&frame, &[], &mut compose).map(Some);
                     }
                     break;
                 }
                 FrameSyncDecision::WaitMs(_) => {
+                    self.late_video_frame = None;
                     // 预览可提前呈现下一帧，过早的关键帧仍走 DropLate。
                     if (delta_ms == 0 || self.preview_pending)
-                        && let Some(frame) = pipe.pop_video_frame()
+                        && let Some(frame) = self.pop_playback_frame(&mut pipe)
                     {
                         self.preview_pending = false;
                         result = self.compose_frame(&frame, &[], &mut compose).map(Some);
@@ -573,23 +602,70 @@ impl PlayerController {
         }
 
         if pipe.video_finished() {
-            if self.preview_pending
+            // 解码线程可能晚一轮才发布 EOF，届时补画被同步逻辑略过的末帧。
+            if (advancing || self.preview_pending)
                 && result.as_ref().is_ok_and(Option::is_none)
-                && let Some(frame) = late_preview_fallback
+                && let Some(frame) = self.late_video_frame.take()
             {
                 result = self.compose_frame(&frame, &[], &mut compose).map(Some);
             }
             self.preview_pending = false;
+            if audio_drained && result.is_ok() {
+                self.finish_at_video_tail(pipe.info().duration);
+            }
         }
         self.pipeline = Some(pipe);
         result
+    }
+
+    fn reset_video_tail(&mut self) {
+        self.late_video_frame = None;
+        self.last_video_pts_ms = None;
+        self.video_frame_duration_ms = DEFAULT_LAST_FRAME_DURATION_MS;
+    }
+
+    fn pop_playback_frame(&mut self, pipe: &mut PlaybackPipeline) -> Option<VideoFrame> {
+        let frame = pipe.pop_video_frame()?;
+        let pts_ms = frame.pts.as_millis();
+        let previous = self.last_video_pts_ms.unwrap_or(pts_ms);
+        self.last_video_pts_ms = Some(previous.max(pts_ms));
+        if pts_ms > previous {
+            self.video_frame_duration_ms = pts_ms.saturating_sub(previous);
+        }
+        Some(frame)
+    }
+
+    fn finish_at_video_tail(&mut self, duration: Option<Duration>) {
+        // 容器时长可能包含未选中的长音轨或字幕。末帧按最近观测的帧周期保留。
+        let clock_pts = self.clock.pts_ms();
+        let last_video_pts = self.last_video_pts_ms.unwrap_or(clock_pts);
+        let estimated_end = if self.last_video_pts_ms.is_some() {
+            last_video_pts.saturating_add(self.video_frame_duration_ms)
+        } else {
+            clock_pts
+        };
+        let declared_end = duration
+            .and_then(|value| i64::try_from(value.as_millis()).ok())
+            .filter(|&end| end > last_video_pts && end <= estimated_end);
+        if clock_pts < declared_end.unwrap_or(estimated_end) {
+            return;
+        }
+        if let Some(end) = declared_end {
+            self.clock.advance_to(end);
+        }
+        self.playback_completion = PlaybackCompletion::Pending;
+        self.clock.pause();
+        #[cfg(feature = "device-output")]
+        if let Some(output) = &self.device_audio {
+            output.set_playing(false);
+        }
     }
 
     fn advance_audio(
         &mut self,
         pipe: &mut PlaybackPipeline,
         delta_ms: i64,
-    ) -> Result<(), MediaError> {
+    ) -> Result<bool, MediaError> {
         #[cfg(feature = "device-output")]
         if let Some(output) = &mut self.device_audio {
             let failed = output.has_failed();
@@ -618,12 +694,13 @@ impl PlayerController {
             self.clock
                 .advance_to(self.clock.pts_ms().max(device_pts_ms));
             if !failed {
-                return Ok(());
+                return Ok(software_tail);
             }
             self.device_audio = None;
             self.audio.reset_for_seek(self.clock.pts_ms());
             self.audio_seek_floor = Pts::from_millis(self.clock.pts_ms());
             self.audio_frames_queued = 0;
+            self.reset_video_tail();
             seek_playback_pipeline(pipe, self.audio_seek_floor)?;
             self.preview_pending = self.background_decode;
             eprintln!("音频设备流已失效，切换到软件时钟");
@@ -641,21 +718,20 @@ impl PlayerController {
             }
             let _ = pipe.pop_audio_chunk();
         }
-        self.advance_software_audio_clock(delta_ms, pipe.audio_finished());
-        Ok(())
+        Ok(self.advance_software_audio_clock(delta_ms, pipe.audio_finished()))
     }
 
-    fn advance_software_audio_clock(&mut self, delta_ms: i64, audio_finished: bool) {
+    fn advance_software_audio_clock(&mut self, delta_ms: i64, audio_finished: bool) -> bool {
         let start_pts_ms = self.clock.pts_ms();
         let fill = self.render_software_audio(delta_ms);
-        if (audio_finished && fill != SoftwareAudioFill::Full)
-            || (!self.background_decode && fill == SoftwareAudioFill::Empty)
-        {
+        let drained = audio_finished && fill != SoftwareAudioFill::Full;
+        if drained || (!self.background_decode && fill == SoftwareAudioFill::Empty) {
             self.advance_software_clock(start_pts_ms, delta_ms);
             self.audio.reset_for_seek(self.clock.pts_ms());
             self.audio_seek_floor = Pts::from_millis(self.clock.pts_ms());
             self.audio_frames_queued = 0;
         }
+        drained
     }
 
     fn render_software_audio(&mut self, delta_ms: i64) -> SoftwareAudioFill {
@@ -761,6 +837,12 @@ impl PlayerController {
         if self.playback_error.is_some() {
             return;
         }
+        if self.playback_completion != PlaybackCompletion::Running {
+            self.seek_ms(0);
+            if self.playback_error.is_some() {
+                return;
+            }
+        }
         match self.clock.state() {
             PlaybackState::Playing => self.clock.pause(),
             PlaybackState::Paused | PlaybackState::Stopped => self.clock.play(),
@@ -777,6 +859,8 @@ impl PlayerController {
             return self.clock.generation();
         }
         let clamped = target_ms.max(0);
+        self.playback_completion = PlaybackCompletion::Running;
+        self.reset_video_tail();
         let gen_id = self.clock.seek(clamped);
         self.ass_vertical_bounds = None;
         self.audio_seek_floor = Pts::from_millis(clamped);
@@ -1104,6 +1188,94 @@ mod tests {
 
             assert_eq!(player.pts_ms(), expected_pts_ms);
         }
+    }
+
+    #[test]
+    fn completion_drains_selected_audio_and_ignores_an_unrelated_long_container_tail()
+    -> Result<(), String> {
+        struct AudioTailDecoder {
+            info: MediaInfo,
+            video: std::collections::VecDeque<VideoFrame>,
+            audio: Option<AudioPcmChunk>,
+        }
+
+        impl MediaDecoder for AudioTailDecoder {
+            fn info(&self) -> &MediaInfo {
+                &self.info
+            }
+
+            fn role(&self) -> DemuxRole {
+                DemuxRole::Playback
+            }
+
+            fn next_video_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
+                Ok(self.video.pop_front())
+            }
+
+            fn next_audio_chunk(&mut self) -> Result<Option<AudioPcmChunk>, MediaError> {
+                Ok(self.audio.take())
+            }
+
+            fn seek(&mut self, _: Pts) -> Result<(), MediaError> {
+                Ok(())
+            }
+        }
+
+        for (duration, last_pts) in [
+            (None, 80),
+            (Some(Duration::from_secs(240)), 80),
+            (Some(Duration::from_secs(2)), 1_000),
+        ] {
+            let mut player = PlayerController::new();
+            player.pipeline = Some(PlaybackPipeline::from_decoders(
+                Box::new(AudioTailDecoder {
+                    info: MediaInfo {
+                        duration,
+                        ..MediaInfo::default()
+                    },
+                    video: [0, last_pts]
+                        .map(|pts| echo_render::generate_demo_video_frame(2, 2, pts))
+                        .into(),
+                    audio: Some(AudioPcmChunk {
+                        pts: Pts::from_millis(0),
+                        sample_rate: 48_000,
+                        channels: 2,
+                        samples: vec![0.5; 9_600],
+                    }),
+                }),
+                None,
+                DualDemuxConfig::default(),
+            ));
+            player.clock.play();
+
+            assert!(player.step_playback(0, 2, 2)?.is_some());
+            let _ = player.step_playback(50, 2, 2)?;
+            assert_eq!(player.pts_ms(), 50);
+            assert!(
+                !player.take_playback_finished(),
+                "已出队但尚未播放完的 PCM 仍需保留"
+            );
+
+            let late_by = VIDEO_SYNC_TOLERANCE_MS + 1;
+            let since_first_tick = last_pts + late_by - player.pts_ms();
+            let last_frame = player
+                .step_playback(since_first_tick, 2, 2)?
+                .ok_or("未呈现末帧")?;
+            assert_eq!(last_frame.pts.as_millis(), last_pts);
+            assert!(!player.take_playback_finished(), "末帧仍应停留一个帧周期");
+
+            let _ = player.step_playback(last_pts - late_by - 1, 2, 2)?;
+            assert_eq!(player.pts_ms(), 2 * last_pts - 1);
+            assert!(!player.take_playback_finished(), "低帧率末帧不能提前结束");
+
+            let _ = player.step_playback(1, 2, 2)?;
+            assert!(
+                player.take_playback_finished(),
+                "音视频已结束，声明时长不应拖延连播"
+            );
+            assert_eq!(player.state(), PlaybackState::Paused);
+        }
+        Ok(())
     }
 
     #[test]
