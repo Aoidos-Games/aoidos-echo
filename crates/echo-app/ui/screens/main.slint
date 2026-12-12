@@ -5,6 +5,8 @@ import { EchoPlatformWindow } from "@echo-platform";
 export { EchoTheme } from "../tokens.slint";
 import { EchoRoundedClip } from "../atoms/rounded_clip.slint";
 import { EchoIcon } from "../atoms/icon.slint";
+import { EchoGlossaryPanel, GlossaryRow, GlossaryLabels } from "../components/glossary_panel.slint";
+export { GlossaryRow, GlossaryLabels } from "../components/glossary_panel.slint";
 import { EchoPlaylistPanel, PlaylistRow, PlaylistLabels } from "../components/playlist_panel.slint";
 export { PlaylistRow, PlaylistLabels } from "../components/playlist_panel.slint";
 import { EchoTopBar } from "../components/top_bar.slint";
@@ -12,10 +14,12 @@ import { EchoSubtitleOverlay } from "../components/subtitle_overlay.slint";
 import { EchoControlBar } from "../components/control_bar.slint";
 import { TimelineRange, PlaybackLabels } from "../components/control_bar.slint";
 import { WelcomePanel, RecentMediaRow } from "../components/welcome.slint";
-import { EchoSettingsPanel, SettingsLabels, SettingsModelRow } from "../components/settings_panel.slint";
-export { SettingsLabels, SettingsModelRow } from "../components/settings_panel.slint";
+import { EchoSettingsPanel, SettingsLabels, SettingsModelRow, SettingsPage, TracksLabels } from "../components/settings_panel.slint";
+export { SettingsLabels, SettingsModelRow, TracksLabels } from "../components/settings_panel.slint";
 export { RecentMediaRow } from "../components/welcome.slint";
 export { TimelineRange, PlaybackLabels } from "../components/control_bar.slint";
+
+export enum DesktopDialog { none, settings, playlist, glossary }
 
 export component EchoMainWindow inherits EchoPlatformWindow {
     title: "Aoidos Echo";
@@ -85,13 +89,37 @@ export component EchoMainWindow inherits EchoPlatformWindow {
     in property <string> osd-text: "";
     in property <bool> osd-visible: false;
     in property <PlaybackLabels> playback-labels;
-    in-out property <bool> playlist-open: false;
+    out property <bool> glossary-open: root.dialog == DesktopDialog.glossary;
+    in property <[GlossaryRow]> glossary-rows;
+    in property <GlossaryLabels> glossary-labels;
+    in property <string> glossary-selected-source;
+    in-out property <string> glossary-search-text;
+    in-out property <string> glossary-source-text;
+    in-out property <string> glossary-translation-text;
+    in property <bool> glossary-busy;
+    in property <bool> glossary-media-scope;
+    in property <int> glossary-scope;
+    in property <string> glossary-message;
+    in property <bool> glossary-message-is-error;
+    in-out property <DesktopDialog> dialog: DesktopDialog.none;
+    out property <bool> dialog-open: root.dialog != DesktopDialog.none;
+    out property <bool> tracks-settings-visible: root.settings-open
+        && root.settings-page == SettingsPage.tracks && root.has-media;
+    in property <string> no-media-label;
+    in property <TracksLabels> tracks-labels;
+    in property <[string]> subtitle-tracks;
+    in property <int> selected-subtitle-track;
+    in property <string> recognition-audio;
+    in property <string> decoder-backend;
+    in property <string> ai-backends;
+    out property <bool> playlist-open: root.dialog == DesktopDialog.playlist;
     in property <[PlaylistRow]> playlist-rows;
     in property <PlaylistLabels> playlist-labels;
     in property <string> skip-to-start-label;
     in property <bool> playlist-has-previous;
     in property <bool> playlist-has-next;
-    in-out property <bool> settings-open: false;
+    out property <bool> settings-open: root.dialog == DesktopDialog.settings;
+    property <SettingsPage> settings-page: SettingsPage.general;
     in-out property <bool> auto-hide-controls: true;
     in property <SettingsLabels> settings-labels;
     in property <[SettingsModelRow]> settings-asr-models;
@@ -101,8 +129,11 @@ export component EchoMainWindow inherits EchoPlatformWindow {
     in property <int> source-language-index;
     in property <int> target-language-index;
     in property <string> settings-message;
+    in property <bool> cuda-plugin-supported;
+    in-out property <int> settings-model-mirror-index: 0;
+    in-out property <string> custom-model-mirror-url;
     out property <bool> controls-visible: !root.has-media || !root.is-playing
-        || !root.auto-hide-controls || root.pointer-active || root.settings-open || root.playlist-open || root.keep-playback-controls;
+        || !root.auto-hide-controls || root.pointer-active || root.dialog-open || root.keep-playback-controls;
     out property <bool> playback-timeline-dragging: playback-controls.timeline-dragging;
     out property <bool> keep-playback-controls: playback-controls.popup-open || playback-controls.timeline-dragging;
     in-out property <bool> pointer-active: true;
@@ -131,6 +162,18 @@ export component EchoMainWindow inherits EchoPlatformWindow {
     callback select-locale(int);
     callback select-source-language(int);
     callback select-target-language(int);
+    callback open-glossary();
+    callback dismiss-glossary();
+    callback new-glossary-entry();
+    callback search-glossary(string);
+    callback select-glossary-scope(int);
+    callback select-glossary-source(string);
+    callback save-glossary-entry(string, string, string);
+    callback remove-glossary-entry(string);
+    callback import-glossary();
+    callback export-glossary();
+    callback refresh-tracks();
+    callback select-subtitle-track(int);
     callback open-playlist();
     callback dismiss-playlist();
     callback add-playlist-files();
@@ -144,6 +187,11 @@ export component EchoMainWindow inherits EchoPlatformWindow {
     callback toggle-auto-hide();
     callback download-model(string);
     callback select-model(string);
+    callback pause-model(string);
+    callback resume-model(string);
+    callback change-model-mirror(int, string);
+    callback cleanup-model-cache();
+    callback install-cuda-plugin();
     callback reset-model(bool);
     callback close-media(bool);
     callback restart-media();
@@ -157,10 +205,13 @@ export component EchoMainWindow inherits EchoPlatformWindow {
     dismiss-playback-popup => { playback-controls.dismiss-playback-popup(); }
 
     changed keep-playback-controls => { root.reveal-controls(); }
-    changed settings-open => { if root.settings-open { playback-controls.dismiss-playback-popup(); } }
-    changed playlist-open => {
-        if root.playlist-open { playback-controls.dismiss-playback-popup(); }
+    changed dialog => {
+        if root.settings-open { root.settings-page = SettingsPage.general; }
+        if root.dialog-open { playback-controls.dismiss-playback-popup(); }
         root.reveal-controls();
+    }
+    changed tracks-settings-visible => {
+        if root.tracks-settings-visible { root.refresh-tracks(); }
     }
     changed has-media => { if !root.has-media { playback-controls.dismiss-playback-popup(); } }
     changed controls-visible => { if !root.controls-visible { playback-controls.dismiss-playback-popup(); } }
@@ -190,7 +241,7 @@ export component EchoMainWindow inherits EchoPlatformWindow {
         if !root.has-media : WelcomePanel {
             width: parent.width;
             height: parent.height;
-            active: !root.playlist-open && !root.settings-open;
+            active: !root.dialog-open;
             drop-active: root.drop-active;
             motion-enabled: root.welcome-motion-enabled && !root.minimized;
             drop-supported: root.drop-supported;
@@ -211,7 +262,7 @@ export component EchoMainWindow inherits EchoPlatformWindow {
             width: 100%;
             window-radius: root.window-radius;
             opacity: root.controls-visible ? 1 : 0;
-            active: root.controls-visible && !root.settings-open && !root.playlist-open;
+            active: root.controls-visible && !root.dialog-open;
             animate opacity { duration: EchoTheme.motion-normal; }
             has-media: root.has-media;
             back-label: root.back-label;
@@ -262,7 +313,7 @@ export component EchoMainWindow inherits EchoPlatformWindow {
             ass-bottom: root.ass-bottom;
             video-aspect: root.video-aspect;
             copy-label: root.playback-labels.copy;
-            active: !root.playlist-open && !root.settings-open;
+            active: !root.dialog-open;
             copy-subtitle(text) => {
                 clipboard.text = text;
                 clipboard.select-all();
@@ -275,7 +326,7 @@ export component EchoMainWindow inherits EchoPlatformWindow {
         playback-controls := EchoControlBar {
             visible: root.has-media;
             opacity: root.controls-visible ? 1 : 0;
-            active: root.has-media && root.controls-visible && !root.settings-open && !root.playlist-open;
+            active: root.has-media && root.controls-visible && !root.dialog-open;
             skip-to-start-label: root.skip-to-start-label;
             next-video-label: root.playlist-labels.next;
             has-next-video: root.playlist-has-next;
@@ -338,7 +389,7 @@ export component EchoMainWindow inherits EchoPlatformWindow {
             width: 1px;
             height: 1px;
             read-only: true;
-            enabled: !root.playlist-open && !root.settings-open;
+            enabled: !root.dialog-open;
         }
 
         Rectangle {
@@ -394,6 +445,16 @@ export component EchoMainWindow inherits EchoPlatformWindow {
             width: 100%;
             height: 100%;
             labels: root.settings-labels;
+            page <=> root.settings-page;
+            has-media: root.has-media;
+            no-media-label: root.no-media-label;
+            tracks-labels: root.tracks-labels;
+            subtitle-tracks: root.subtitle-tracks;
+            selected-subtitle-track: root.selected-subtitle-track;
+            recognition-audio: root.recognition-audio;
+            decoder-backend: root.decoder-backend;
+            ai-backends: root.ai-backends;
+            select-subtitle-track(index) => { root.select-subtitle-track(index); }
             source-languages: root.source-languages;
             target-languages: root.target-languages;
             source-language-index: root.source-language-index;
@@ -404,16 +465,55 @@ export component EchoMainWindow inherits EchoPlatformWindow {
             locale-index: root.locale-index;
             window-radius: root.window-radius;
             message: root.settings-message;
+            mirror-index: root.settings-model-mirror-index;
+            custom-mirror-url: root.custom-model-mirror-url;
+            cuda-plugin-supported: root.cuda-plugin-supported;
             status-badge: root.status-badge;
             inference-degraded: root.inference-degraded;
             dismiss => { root.dismiss-settings(); }
+            open-glossary => { root.open-glossary(); }
             select-locale(index) => { root.select-locale(index); }
             select-source-language(index) => { root.select-source-language(index); }
             select-target-language(index) => { root.select-target-language(index); }
             toggle-auto-hide => { root.toggle-auto-hide(); }
             download-model(id) => { root.download-model(id); }
             select-model(id) => { root.select-model(id); }
+            pause-model(id) => { root.pause-model(id); }
+            resume-model(id) => { root.resume-model(id); }
+            change-model-mirror(index, url) => {
+                root.settings-model-mirror-index = index;
+                if (index == 3) { root.custom-model-mirror-url = url; }
+                root.change-model-mirror(index, url);
+            }
+            cleanup-model-cache => { root.cleanup-model-cache(); }
+            install-cuda-plugin => { root.install-cuda-plugin(); }
             reset-model(asr) => { root.reset-model(asr); }
+        }
+
+        EchoGlossaryPanel {
+            width: 100%;
+            height: 100%;
+            open: root.glossary-open;
+            rows: root.glossary-rows;
+            labels: root.glossary-labels;
+            selected-source: root.glossary-selected-source;
+            search-text <=> root.glossary-search-text;
+            source-text <=> root.glossary-source-text;
+            translation-text <=> root.glossary-translation-text;
+            busy: root.glossary-busy;
+            media-scope: root.glossary-media-scope;
+            scope: root.glossary-scope;
+            message: root.glossary-message;
+            message-is-error: root.glossary-message-is-error;
+            dismiss => { root.dismiss-glossary(); }
+            new-entry => { root.new-glossary-entry(); }
+            search(query) => { root.search-glossary(query); }
+            select-scope(scope) => { root.select-glossary-scope(scope); }
+            select-source(source) => { root.select-glossary-source(source); }
+            save-entry(original, source, translation) => { root.save-glossary-entry(original, source, translation); }
+            remove-entry(source) => { root.remove-glossary-entry(source); }
+            import-file => { root.import-glossary(); }
+            export-file => { root.export-glossary(); }
         }
     }
 }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use aoidos_media::{
     DemuxRole, FfmpegDecoder, HwAccelBackend, HwAccelPolicy, MediaDecoder, PixelFormat,
 };
-use echo_app::PlayerController;
+use echo_app::{PlayerController, SubtitleTrack};
 use echo_core::PlaybackState;
 use echo_render::ComposedRgbaFrame;
 
@@ -262,5 +262,60 @@ fn native_background_playback_finishes_once_and_can_replay()
     assert_eq!(player.state(), PlaybackState::Playing);
     assert_preview(H264, &wait_for_preview(&mut player)?, 0);
     assert!(!player.take_playback_finished(), "重播预览不会发出结束事件");
+    Ok(())
+}
+
+#[test]
+fn native_subtitle_tracks_switch_while_paused_without_seeking()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let video = directory.path().join(H264.name);
+    std::fs::copy(fixture(H264.name), &video)?;
+    std::fs::write(
+        video.with_extension("srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\nExternal text\n",
+    )?;
+    std::fs::write(
+        video.with_extension("ass"),
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 96\nPlayResY: 64\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.50,Default,,0,0,0,,ASS\n",
+    )?;
+
+    let mut player = PlayerController::new();
+    player.enable_background_decode();
+    player.open_video(video);
+    let combined = wait_for_preview(&mut player)?;
+    assert_eq!(
+        player.subtitle_tracks(),
+        [
+            SubtitleTrack::Automatic,
+            SubtitleTrack::Live,
+            SubtitleTrack::ExternalSrt,
+            SubtitleTrack::ExternalAss,
+            SubtitleTrack::Off,
+        ],
+    );
+    assert_eq!(player.active_subtitles().len(), 1);
+    assert!(player.ass_vertical_bounds().is_some());
+
+    player.toggle_play_pause();
+    player.select_subtitle_track(SubtitleTrack::ExternalSrt);
+    let plain = wait_for_preview(&mut player)?;
+    assert_eq!(plain.pts, combined.pts);
+    assert_ne!(plain.rgba, combined.rgba);
+    assert_eq!(player.ass_vertical_bounds(), None);
+    assert_eq!(player.active_subtitles().len(), 1);
+
+    player.select_subtitle_track(SubtitleTrack::ExternalAss);
+    let ass_only = wait_for_preview(&mut player)?;
+    assert_eq!(ass_only.rgba, combined.rgba);
+    assert!(player.active_subtitles().is_empty());
+
+    player.select_subtitle_track(SubtitleTrack::Off);
+    let off = wait_for_preview(&mut player)?;
+    assert_eq!(off.rgba, plain.rgba);
+    assert!(player.active_subtitles().is_empty());
+    assert_eq!(player.state(), PlaybackState::Paused);
+    assert_eq!(player.pts_ms(), 0);
+    assert!(!player.take_playback_finished());
     Ok(())
 }

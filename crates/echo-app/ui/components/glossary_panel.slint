@@ -1,0 +1,421 @@
+// 术语表抽屉维护编辑焦点与草稿输入，校验和文件操作由窗口控制层处理。
+
+import { EchoTheme } from "../tokens.slint";
+import { EchoTextButton } from "../atoms/text_button.slint";
+import { EchoVerticalCenter } from "../atoms/vertical_center.slint";
+
+export struct GlossaryRow {
+    source: string,
+    translation: string,
+}
+
+export struct GlossaryLabels {
+    title: string,
+    new-entry: string,
+    source: string,
+    translation: string,
+    search: string,
+    global: string,
+    series: string,
+    video: string,
+    empty: string,
+    save: string,
+    remove: string,
+    import-label: string,
+    export-label: string,
+    close: string,
+    usage: string,
+}
+
+component GlossaryField inherits VerticalLayout {
+    in property <string> label;
+    in property <bool> editable;
+    in-out property <string> text <=> editor.text;
+    callback accepted();
+    callback edited(string);
+
+    height: EchoTheme.control-size + EchoTheme.font-caption + 2 * EchoTheme.space-xxs;
+    spacing: EchoTheme.space-xxs;
+
+    public function focus-editor() {
+        editor.focus();
+    }
+
+    Text {
+        height: EchoTheme.font-caption + EchoTheme.space-xxs;
+        text: root.label;
+        color: EchoTheme.text-secondary;
+        font-size: EchoTheme.font-caption;
+        vertical-alignment: center;
+    }
+
+    Rectangle {
+        height: EchoTheme.control-size;
+        border-radius: EchoTheme.radius-sm;
+        border-width: EchoTheme.border-width;
+        border-color: editor.has-focus ? EchoTheme.accent-primary : EchoTheme.border-soft;
+        background: EchoTheme.surface-card;
+
+        editor := TextInput {
+            x: EchoTheme.space-md;
+            width: parent.width - 2 * EchoTheme.space-md;
+            height: 100%;
+            enabled: root.editable;
+            single-line: true;
+            color: EchoTheme.text-primary;
+            font-size: EchoTheme.font-body;
+            vertical-alignment: center;
+            selection-background-color: EchoTheme.accent-primary;
+            selection-foreground-color: EchoTheme.accent-dark;
+            accessible-label: root.label;
+            accepted => { root.accepted(); }
+            edited => { root.edited(self.text); }
+        }
+    }
+}
+
+component GlossaryItem inherits FocusScope {
+    in property <GlossaryRow> entry;
+    in property <bool> selected;
+    callback edit();
+
+    accessible-role: button;
+    accessible-label: root.entry.source + " · " + root.entry.translation;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.edit(); } }
+
+    key-pressed(event) => {
+        if !event.repeat && (event.text == Key.Space || event.text == Key.Return) {
+            root.edit();
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: EchoTheme.radius-sm;
+        border-width: EchoTheme.border-width;
+        border-color: root.has-focus || root.selected ? EchoTheme.accent-primary : EchoTheme.border-soft;
+        background: root.selected ? #17302e
+            : pointer.has-hover ? EchoTheme.surface-card-raised : EchoTheme.surface-card;
+
+        HorizontalLayout {
+            padding-left: EchoTheme.space-md;
+            padding-right: EchoTheme.space-md;
+            spacing: EchoTheme.space-md;
+
+            Text {
+                width: (parent.width - 3 * EchoTheme.space-md) / 2;
+                text: root.entry.source;
+                color: root.selected ? EchoTheme.accent-ready : EchoTheme.text-primary;
+                font-size: EchoTheme.font-body;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                width: (parent.width - 3 * EchoTheme.space-md) / 2;
+                text: root.entry.translation;
+                color: EchoTheme.text-secondary;
+                font-size: EchoTheme.font-body;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        pointer := TouchArea {
+            enabled: root.enabled;
+            clicked => { root.edit(); }
+        }
+
+        Tooltip { text: @markdown("\{root.entry.source} → \{root.entry.translation}"); }
+    }
+}
+
+export component EchoGlossaryPanel inherits FocusScope {
+    in property <bool> open;
+    in property <[GlossaryRow]> rows;
+    in property <GlossaryLabels> labels;
+    in property <string> selected-source;
+    in property <bool> busy;
+    in property <bool> media-scope;
+    in property <int> scope;
+    in property <string> message;
+    in property <bool> message-is-error;
+    in-out property <string> search-text;
+    in-out property <string> source-text;
+    in-out property <string> translation-text;
+    callback dismiss();
+    callback search(string);
+    callback select-scope(int);
+    callback new-entry();
+    callback select-source(string);
+    callback save-entry(string, string, string);
+    callback remove-entry(string);
+    callback import-file();
+    callback export-file();
+
+    property <bool> editable: root.open && !root.busy;
+    property <bool> can-save: root.editable && root.source-text != "" && root.translation-text != "";
+    property <length> row-height: EchoTheme.compact-control-size + EchoTheme.space-sm;
+    property <length> row-pitch: root.row-height + EchoTheme.space-xs;
+    property <length> content-width: sheet.width - 2 * EchoTheme.space-lg;
+    property <string> notice: root.message == "" ? root.labels.usage : root.message;
+
+    enabled: root.editable;
+    visible: root.open || sheet.x < root.width;
+    accessible-role: groupbox;
+    accessible-label: root.labels.title;
+
+    changed editable => {
+        if root.editable {
+            root.focus();
+        }
+    }
+
+    changed rows => {
+        list.content-y = clamp(list.content-y, min(0px, list.height - list.content-height), 0px);
+    }
+
+    key-pressed(event) => {
+        if root.editable && !event.repeat && event.text == Key.Escape {
+            root.dismiss();
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #090c1266;
+        opacity: root.open ? 1 : 0;
+        animate opacity { duration: EchoTheme.motion-normal; }
+
+        TouchArea {
+            enabled: root.open;
+            clicked => { if root.editable { root.dismiss(); } }
+        }
+    }
+
+    sheet := Rectangle {
+        x: root.open ? parent.width - self.width - EchoTheme.space-md : parent.width;
+        y: EchoTheme.space-md;
+        width: min(EchoTheme.notice-width + 2 * EchoTheme.space-lg, parent.width - 2 * EchoTheme.space-md);
+        height: max(0px, parent.height - 2 * EchoTheme.space-md);
+        animate x { duration: EchoTheme.motion-normal; }
+        background: EchoTheme.surface-controls;
+        border-color: EchoTheme.border-soft;
+        border-width: EchoTheme.border-width;
+        border-radius: EchoTheme.radius-lg;
+        clip: true;
+
+        TouchArea { enabled: root.open; }
+
+        VerticalLayout {
+            width: 100%;
+            height: 100%;
+            padding: EchoTheme.space-lg;
+            spacing: EchoTheme.space-md;
+
+            HorizontalLayout {
+                height: EchoTheme.control-size;
+                spacing: EchoTheme.space-sm;
+
+                Text {
+                    text: root.labels.title;
+                    color: EchoTheme.text-primary;
+                    font-size: EchoTheme.font-subtitle-secondary;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                EchoVerticalCenter {
+                    EchoTextButton {
+                        width: EchoTheme.compact-control-size;
+                        height: EchoTheme.compact-control-size;
+                        label-size: EchoTheme.font-subtitle-secondary;
+                        label: "×";
+                        hint: root.labels.close;
+                        enabled: root.editable;
+                        clicked => { root.dismiss(); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: EchoTheme.control-size;
+                spacing: EchoTheme.space-sm;
+
+                EchoTextButton {
+                    width: (root.content-width - 2 * EchoTheme.space-sm) / 3;
+                    label: root.labels.new-entry;
+                    enabled: root.editable;
+                    clicked => {
+                        root.new-entry();
+                        source-field.focus-editor();
+                    }
+                }
+
+                EchoTextButton {
+                    width: (root.content-width - 2 * EchoTheme.space-sm) / 3;
+                    label: root.labels.import-label;
+                    enabled: root.editable;
+                    clicked => { root.import-file(); }
+                }
+
+                EchoTextButton {
+                    width: (root.content-width - 2 * EchoTheme.space-sm) / 3;
+                    label: root.labels.export-label;
+                    enabled: root.editable;
+                    clicked => { root.export-file(); }
+                }
+            }
+
+            if root.media-scope : HorizontalLayout {
+                height: EchoTheme.compact-control-size;
+                spacing: EchoTheme.space-sm;
+
+                for scope-label[index] in [root.labels.global, root.labels.series, root.labels.video] : EchoTextButton {
+                    width: (root.content-width - 2 * EchoTheme.space-sm) / 3;
+                    label: scope-label;
+                    enabled: root.editable;
+                    primary: index == root.scope;
+                    clicked => { root.select-scope(index); }
+                }
+            }
+
+            GlossaryField {
+                label: root.labels.search;
+                editable: root.editable;
+                text <=> root.search-text;
+                edited(query) => { root.search(query); }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+
+                list := Flickable {
+                    width: 100%;
+                    height: 100%;
+                    visible: root.rows.length > 0;
+                    interactive: root.editable;
+                    content-width: self.width;
+                    content-height: max(self.height, root.rows.length * root.row-pitch - EchoTheme.space-xs);
+
+                    for entry[index] in root.rows : GlossaryItem {
+                        x: 0px;
+                        y: index * root.row-pitch;
+                        width: list.width - (list.content-height > list.height ? EchoTheme.space-sm : 0px);
+                        height: root.row-height;
+                        entry: entry;
+                        enabled: root.editable;
+                        selected: entry.source == root.selected-source;
+                        edit => {
+                            root.select-source(entry.source);
+                            source-field.focus-editor();
+                        }
+                    }
+                }
+
+                if list.visible && list.content-height > list.height : Rectangle {
+                    x: parent.width - 2 * EchoTheme.border-width;
+                    width: 2 * EchoTheme.border-width;
+                    height: parent.height;
+                    border-radius: EchoTheme.border-width;
+                    background: EchoTheme.surface-pill;
+
+                    Rectangle {
+                        y: (parent.height - self.height) * (-list.content-y / (list.content-height - list.height));
+                        width: parent.width;
+                        height: min(parent.height, max(EchoTheme.space-xxl, list.height * list.height / list.content-height));
+                        border-radius: EchoTheme.border-width;
+                        background: EchoTheme.text-secondary;
+                    }
+                }
+
+                if root.rows.length == 0 : Text {
+                    width: 100%;
+                    height: 100%;
+                    text: root.labels.empty;
+                    color: EchoTheme.text-secondary;
+                    font-size: EchoTheme.font-body;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    overflow: elide;
+                }
+            }
+
+            Rectangle {
+                height: EchoTheme.border-width;
+                background: EchoTheme.border-soft;
+            }
+
+            HorizontalLayout {
+                height: EchoTheme.control-size + EchoTheme.font-caption + 2 * EchoTheme.space-xxs;
+                spacing: EchoTheme.space-sm;
+
+                source-field := GlossaryField {
+                    width: (root.content-width - EchoTheme.space-sm) / 2;
+                    label: root.labels.source;
+                    editable: root.editable;
+                    text <=> root.source-text;
+                    accepted => { translation-field.focus-editor(); }
+                }
+
+                translation-field := GlossaryField {
+                    width: (root.content-width - EchoTheme.space-sm) / 2;
+                    label: root.labels.translation;
+                    editable: root.editable;
+                    text <=> root.translation-text;
+                    accepted => {
+                        if root.can-save {
+                            root.save-entry(root.selected-source, root.source-text, root.translation-text);
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: EchoTheme.control-size;
+                spacing: EchoTheme.space-sm;
+
+                EchoTextButton {
+                    width: (root.content-width - EchoTheme.space-sm) / 2;
+                    label: root.labels.remove;
+                    enabled: root.editable && root.selected-source != "";
+                    opacity: self.enabled ? 1 : 0.48;
+                    clicked => { root.remove-entry(root.selected-source); }
+                }
+
+                EchoTextButton {
+                    width: (root.content-width - EchoTheme.space-sm) / 2;
+                    label: root.labels.save;
+                    enabled: root.can-save;
+                    primary: self.enabled;
+                    opacity: self.enabled ? 1 : 0.48;
+                    clicked => { root.save-entry(root.selected-source, root.source-text, root.translation-text); }
+                }
+            }
+
+            Text {
+                height: 2 * (EchoTheme.font-caption + EchoTheme.space-xxs);
+                text: root.notice;
+                color: root.message != "" && root.message-is-error
+                    ? EchoTheme.accent-warning : EchoTheme.text-secondary;
+                font-size: EchoTheme.font-caption;
+                wrap: word-wrap;
+                overflow: elide;
+                accessible-label: root.notice;
+
+                Tooltip { text: @markdown("\{root.notice}"); }
+            }
+        }
+    }
+}

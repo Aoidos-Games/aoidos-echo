@@ -22,6 +22,6 @@
 | `cargo ub-check` | 使用 Miri 检查 L1–L4 全部纯 Rust crate（`echo-core`、`echo-ipc`、`echo-media`、`echo-audio`、`echo-render`、`echo-models`、`echo-inference`、`echo-cli`）。 | 已实现 |
 | `cargo dependency-audit` | 运行 `cargo-deny` 审计公告、GPLv3 兼容许可证与依赖来源。 | 已实现 |
 | `cargo hooks <install\|check>` | 编译并启用本地原生 Rust Git hooks（`echo-git-hook`）。 | 已实现 |
-| `cargo xtask package` | 组装目标平台的 DMG / MSI / AppImage 安装包（附带 `THIRD_PARTY_LICENSES/`）。 | 规划（任务 010） |
+| `cargo xtask package [--target <t>] [--out-dir <dir>]` | 在本机按锁定 SDK 构建桌面发行目录和独立 CLI 发行目录，汇集运行库、Sidecar、许可证与校验清单。原生安装包由[发布工作流](ci.md)组装。 | 已实现 |
 
 项目本地缓存约定遵循 Aoidos-Games 统一设计：可将 `CARGO_HOME` 与 `RUSTUP_HOME` 指向 `.toolchain/cargo/` 与 `.toolchain/rustup/`，确保本机与 CI 环境隔离可复现。

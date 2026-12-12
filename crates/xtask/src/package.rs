@@ -1,0 +1,620 @@
+//! 构建并准备可发布的 GUI 与独立 CLI staging 目录。
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use aoidos_media::SdkTarget;
+use aoidos_xtask::paths::Project;
+use aoidos_xtask::tools::{Staging, install_lock, sha256_file};
+use aoidos_xtask::{Result, command};
+
+// Worker SDK 包内已携带它们实际加载的 ggml CPU/GPU 后端；不重复打包独立 ggml SDK。
+const SDK_PACKAGES: [&str; 3] = ["media", "asr-worker", "llm-worker"];
+const PACKAGE_MARKER: &str = ".aoidos-echo-package-root";
+
+pub(crate) fn run(project: &Project, args: &[String]) -> Result {
+    let host = host_target()
+        .ok_or("release packaging supports only x86_64 Windows/Linux and arm64 macOS hosts")?;
+    let mut target = host;
+    let mut out_dir = project.root().join("target/release-package");
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--target" => {
+                target = SdkTarget::parse(args.get(index + 1).ok_or("--target 缺少值")?)?;
+                index += 2;
+            }
+            "--out-dir" => {
+                out_dir = PathBuf::from(args.get(index + 1).ok_or("--out-dir 缺少路径")?);
+                if out_dir.is_relative() {
+                    out_dir = project.root().join(out_dir);
+                }
+                index += 2;
+            }
+            other => return Err(format!("未知 package 参数：{other}").into()),
+        }
+    }
+    if target != host {
+        return Err(format!(
+            "cargo xtask package 必须在目标平台原生 runner 上运行（host={} target={}）",
+            host.as_str(),
+            target.as_str()
+        )
+        .into());
+    }
+    let _package_lock = install_lock(project, "release-package")?;
+
+    let sdk_root = project.root().join(".toolchain/sdk").join(target.as_str());
+    let media_lib = sdk_root.join(format!("aoidos-sdk-media-{}/lib", target.as_str()));
+    let profile = project.root().join("target/release");
+    let mut build_gui = project.cargo();
+    build_gui.args([
+        "build",
+        "--locked",
+        "--release",
+        "-p",
+        "echo-app",
+        "--features",
+        "native-media",
+    ]);
+    build_gui
+        .env("AOIDOS_SDK_DIR", &sdk_root)
+        .env("AOIDOS_SDK_MEDIA_LIB_DIR", &media_lib);
+    command::run(&mut build_gui)?;
+    let mut build_cli = project.cargo();
+    build_cli.args([
+        "build",
+        "--locked",
+        "--release",
+        "-p",
+        "echo-cli-bin",
+        "--features",
+        "native-media",
+    ]);
+    build_cli
+        .env("AOIDOS_SDK_DIR", &sdk_root)
+        .env("AOIDOS_SDK_MEDIA_LIB_DIR", &media_lib);
+    command::run(&mut build_cli)?;
+    for package in SDK_PACKAGES {
+        let source = sdk_root.join(format!("aoidos-sdk-{package}-{}", target.as_str()));
+        if !source.is_dir() {
+            return Err(format!(
+                "缺少已校验 SDK package {}；先运行 cargo xtask fetch-sdk --target {}",
+                source.display(),
+                target.as_str()
+            )
+            .into());
+        }
+    }
+
+    if out_dir.exists() && !is_owned_package_directory(&out_dir) {
+        return Err(format!(
+            "refusing to replace unowned package output directory {}",
+            out_dir.display()
+        )
+        .into());
+    }
+    let parent = out_dir
+        .parent()
+        .ok_or("package output must have a parent directory")?;
+    let staging = Staging::create(parent, "release-package")?;
+    let stage = staging.path();
+    let gui = stage.join("aoidos-echo");
+    let cli = stage.join("aoidos-echo-cli");
+    fs::create_dir_all(gui.join("bin"))?;
+    fs::create_dir_all(cli.join("bin"))?;
+    let app_bin = executable(&profile, "aoidos-echo", target);
+    let cli_bin = executable(&profile, "aoidos-echo-cli", target);
+    copy_file(
+        &app_bin,
+        &gui.join("bin")
+            .join(executable_name("aoidos-echo-real", target)),
+    )?;
+    copy_file(
+        &cli_bin,
+        &cli.join("bin")
+            .join(executable_name("aoidos-echo-cli-real", target)),
+    )?;
+
+    // GUI 与独立 CLI 都包含动态媒体库和两个 Sidecar，以便 CLI 也能执行离线推理。
+    let gui_sdk = gui.join("sdk");
+    let cli_sdk = cli.join("sdk");
+    fs::create_dir_all(&gui_sdk)?;
+    fs::create_dir_all(&cli_sdk)?;
+    copy_sdk_package(&sdk_root, target, "media", &gui_sdk)?;
+    copy_sdk_package(&sdk_root, target, "media", &cli_sdk)?;
+    for package in ["asr-worker", "llm-worker"] {
+        copy_sdk_package(&sdk_root, target, package, &gui_sdk)?;
+        copy_sdk_package(&sdk_root, target, package, &cli_sdk)?;
+    }
+    if target == SdkTarget::WinX64 {
+        let gui_media = gui_sdk.join(format!("aoidos-sdk-media-{}/bin", target.as_str()));
+        let cli_media = cli_sdk.join(format!("aoidos-sdk-media-{}/bin", target.as_str()));
+        copy_tree(&gui_media, &gui.join("bin"))?;
+        copy_tree(&cli_media, &cli.join("bin"))?;
+    }
+    copy_licenses(project.root(), &sdk_root, target, &gui)?;
+    copy_licenses(project.root(), &sdk_root, target, &cli)?;
+    if target == SdkTarget::WinX64 {
+        for package in [&gui, &cli] {
+            fs::write(
+                package.join("WINDOWS_RUNTIME.md"),
+                "# Windows runtime requirement\n\nThe x64 desktop and CLI packages require the Microsoft Visual C++ 2015–2022 Redistributable (x64) for MSVC runtime DLLs. Install it from Microsoft's official page: https://aka.ms/vs/17/release/vc_redist.x64.exe\n",
+            )?;
+        }
+    }
+    copy_cargo_licenses(project.root(), &gui)?;
+    copy_cargo_licenses(project.root(), &cli)?;
+    write_launcher(&gui, "aoidos-echo", target)?;
+    write_launcher(&cli, "aoidos-echo-cli", target)?;
+    smoke_version(&gui, "aoidos-echo", target)?;
+    smoke_version(&cli, "aoidos-echo-cli", target)?;
+    smoke_workers(&gui, target)?;
+    smoke_workers(&cli, target)?;
+    write_checksums(&gui, target)?;
+    write_checksums(&cli, target)?;
+    let gui_bytes = tree_bytes(&gui)?;
+    let cli_bytes = tree_bytes(&cli)?;
+    println!(
+        "Uncompressed staging size: GUI {:.1} MiB, CLI {:.1} MiB (release workflow checks compressed artifacts)",
+        gui_bytes as f64 / (1024.0 * 1024.0),
+        cli_bytes as f64 / (1024.0 * 1024.0)
+    );
+    fs::write(
+        stage.join(PACKAGE_MARKER),
+        "generated by cargo xtask package\n",
+    )?;
+    if out_dir.exists() {
+        fs::remove_dir_all(&out_dir)?;
+    }
+    fs::rename(stage, &out_dir)?;
+    println!(
+        "Prepared {} and {}",
+        out_dir.join("aoidos-echo").display(),
+        out_dir.join("aoidos-echo-cli").display()
+    );
+    Ok(())
+}
+
+fn executable_name(name: &str, target: SdkTarget) -> String {
+    if target == SdkTarget::WinX64 {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn is_owned_package_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
+        && fs::read_to_string(path.join(PACKAGE_MARKER))
+            .is_ok_and(|marker| marker == "generated by cargo xtask package\n")
+}
+
+fn smoke_version(package: &Path, name: &str, target: SdkTarget) -> Result {
+    let program = if target == SdkTarget::WinX64 {
+        package.join(executable_name(name, target))
+    } else {
+        package.join(name)
+    };
+    let output = Command::new(&program).arg("--version").output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} --version smoke check failed: {}",
+            program.display(),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn smoke_workers(package: &Path, target: SdkTarget) -> Result {
+    for (package_name, worker_name) in [
+        ("asr-worker", "aoidos-asr-worker"),
+        ("llm-worker", "aoidos-llm-worker"),
+    ] {
+        let worker = package
+            .join("sdk")
+            .join(format!("aoidos-sdk-{package_name}-{}", target.as_str()))
+            .join("bin")
+            .join(executable_name(worker_name, target));
+        let output = Command::new(&worker).arg("--self-test").output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "{} --self-test failed: {}",
+                worker.display(),
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn host_target() -> Option<SdkTarget> {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        Some(SdkTarget::WinX64)
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some(SdkTarget::MacosArm64)
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Some(SdkTarget::LinuxX64)
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        None
+    }
+}
+
+fn executable(dir: &Path, name: &str, target: SdkTarget) -> PathBuf {
+    dir.join(if target == SdkTarget::WinX64 {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    })
+}
+
+fn copy_file(source: &Path, dest: &Path) -> Result {
+    fs::copy(source, dest)
+        .map_err(|e| format!("copy {} -> {}: {e}", source.display(), dest.display()).into())
+        .map(|_| ())
+}
+
+fn copy_sdk_package(
+    sdk_root: &Path,
+    target: SdkTarget,
+    package: &str,
+    destination: &Path,
+) -> Result {
+    let source = sdk_root.join(format!("aoidos-sdk-{package}-{}", target.as_str()));
+    let dest = destination.join(format!("aoidos-sdk-{package}-{}", target.as_str()));
+    fs::create_dir_all(&dest)?;
+    let runtime_parts: &[&str] = if package == "media" && target == SdkTarget::WinX64 {
+        &["bin"]
+    } else if package == "media" {
+        &["lib"]
+    } else {
+        &["bin", "lib", "models"]
+    };
+    for part in runtime_parts {
+        let path = source.join(part);
+        if path.is_dir() {
+            copy_tree(&path, &dest.join(part))?;
+        }
+    }
+    let manifest = source.join("manifests");
+    if manifest.is_dir() {
+        copy_tree(&manifest, &dest.join("manifests"))?;
+    }
+    copy_file(&source.join("LICENSE"), &dest.join("LICENSE"))?;
+    copy_tree(
+        &source.join("THIRD_PARTY_LICENSES"),
+        &dest.join("THIRD_PARTY_LICENSES"),
+    )?;
+    Ok(())
+}
+
+fn copy_tree(source: &Path, destination: &Path) -> Result {
+    fs::create_dir_all(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            fs::create_dir_all(&target)?;
+            copy_tree(&entry.path(), &target)?;
+        } else if entry.file_type()?.is_file() {
+            copy_file(&entry.path(), &target)?;
+        } else if entry.file_type()?.is_symlink() {
+            let link = fs::read_link(entry.path())?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&link, &target)?;
+            #[cfg(windows)]
+            {
+                let resolved = entry.path().parent().unwrap_or(source).join(&link);
+                copy_file(&resolved, &target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_licenses(root: &Path, sdk_root: &Path, target: SdkTarget, destination: &Path) -> Result {
+    let licenses = destination.join("THIRD_PARTY_LICENSES");
+    fs::create_dir_all(&licenses)?;
+    copy_file(&root.join("LICENSE"), &destination.join("LICENSE"))?;
+    copy_file(
+        &root.join("LICENSE"),
+        &licenses.join("aoidos-echo-GPL-3.0-only.txt"),
+    )?;
+    for package in SDK_PACKAGES {
+        let source = sdk_root.join(format!("aoidos-sdk-{package}-{}", target.as_str()));
+        for candidate in [source.join("LICENSE"), source.join("THIRD_PARTY_LICENSES")] {
+            if candidate.is_dir() {
+                let dest = licenses.join(format!("aoidos-sdk-{package}"));
+                fs::create_dir_all(&dest)?;
+                copy_tree(&candidate, &dest)?;
+            } else if candidate.is_file() {
+                copy_file(
+                    &candidate,
+                    &licenses.join(format!("aoidos-sdk-{package}-LICENSE.txt")),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_cargo_licenses(root: &Path, destination: &Path) -> Result {
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".cargo")))
+        .ok_or("cannot locate Cargo home for dependency license collection")?;
+    let sources = cargo_home.join("registry/src");
+    if !sources.is_dir() {
+        return Err(format!(
+            "Cargo registry source cache is missing: {}",
+            sources.display()
+        )
+        .into());
+    }
+    let lock: toml::Value = toml::from_str(&fs::read_to_string(root.join("Cargo.lock"))?)?;
+    let packages = lock
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .ok_or("Cargo.lock has no package list")?;
+    let license_root = destination.join("THIRD_PARTY_LICENSES/rust");
+    fs::create_dir_all(&license_root)?;
+    let mut copied = 0_u32;
+    let mut git_repositories = BTreeSet::new();
+    for package in packages {
+        if let Some(source) = package.get("source").and_then(toml::Value::as_str)
+            && let Some(source) = source.strip_prefix("git+")
+        {
+            let (repo, commit) = source
+                .split_once('#')
+                .ok_or("git dependency has no locked commit")?;
+            let repo = repo.split('?').next().unwrap_or(repo);
+            let repo = repo
+                .rsplit('/')
+                .next()
+                .unwrap_or(repo)
+                .trim_end_matches(".git");
+            git_repositories.insert((repo.to_owned(), commit.to_owned()));
+        }
+        let Some(name) = package.get("name").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        let Some(version) = package.get("version").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        let directory = format!("{name}-{version}");
+        for registry in fs::read_dir(&sources)? {
+            let source = registry?.path().join(&directory);
+            if source.is_dir() {
+                let mut licenses = Vec::new();
+                collect_license_files(&source, &mut licenses)?;
+                licenses.sort();
+                for license in licenses {
+                    let metadata = fs::metadata(&license)?;
+                    if metadata.len() == 0 || metadata.len() > 1_000_000 {
+                        continue;
+                    }
+                    let dest = license_root
+                        .join(&directory)
+                        .join(license.strip_prefix(&source)?);
+                    fs::create_dir_all(dest.parent().ok_or("invalid license destination")?)?;
+                    copy_file(&license, &dest)?;
+                    copied += 1;
+                }
+                break;
+            }
+        }
+    }
+    for (repo, commit) in git_repositories {
+        let checkout_root = cargo_home.join("git/checkouts");
+        let mut found = None;
+        for checkout in fs::read_dir(&checkout_root)? {
+            let checkout = checkout?.path();
+            if !checkout
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(&format!("{repo}-")))
+            {
+                continue;
+            }
+            for revision in fs::read_dir(&checkout)? {
+                let revision = revision?;
+                let candidate = revision.path().join("LICENSE");
+                if commit.starts_with(revision.file_name().to_string_lossy().as_ref())
+                    && candidate.is_file()
+                {
+                    found = Some(candidate);
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let license = found.ok_or_else(|| {
+            format!("missing checked-out git dependency license: {repo}@{commit}")
+        })?;
+        copy_file(
+            &license,
+            &license_root.join(format!("git-{repo}-{commit}-LICENSE")),
+        )?;
+        copied += 1;
+    }
+    if copied == 0 {
+        return Err("no Cargo dependency license texts were found in the registry cache".into());
+    }
+    Ok(())
+}
+
+fn collect_license_files(directory: &Path, files: &mut Vec<PathBuf>) -> Result {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            if entry.file_name() != "target" {
+                collect_license_files(&path, files)?;
+            }
+        } else if entry.file_type()?.is_file() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name == "license"
+                || name.starts_with("license.")
+                || name.starts_with("license-")
+                || name == "copying"
+                || name.starts_with("copying.")
+                || name == "notice"
+                || name.starts_with("notice.")
+            {
+                files.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn tree_bytes(directory: &Path) -> Result<u64> {
+    let mut total = 0_u64;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if metadata.file_type().is_dir() {
+            total = total.saturating_add(tree_bytes(&entry.path())?);
+        } else {
+            total = total.saturating_add(metadata.len());
+        }
+    }
+    Ok(total)
+}
+
+fn write_launcher(directory: &Path, name: &str, target: SdkTarget) -> Result {
+    if target == SdkTarget::WinX64 {
+        let wrapper_source = directory.join("aoidos_launcher.rs");
+        let target_name = if name == "aoidos-echo" {
+            "aoidos-echo-real.exe"
+        } else {
+            "aoidos-echo-cli-real.exe"
+        };
+        let subsystem = if name == "aoidos-echo" {
+            "#![windows_subsystem = \"windows\"]\n"
+        } else {
+            ""
+        };
+        let source = format!(
+            r#"{subsystem}use std::env;
+use std::process::{{self, Command}};
+
+fn launch() -> Result<i32, Box<dyn std::error::Error>> {{
+    let executable = env::current_exe()?;
+    let root = executable.parent().ok_or("找不到启动器目录")?;
+    let sdk = root.join("sdk");
+    let media = sdk.join("aoidos-sdk-media-{target}").join("bin");
+    let binary = root.join("bin").join("{target_name}");
+    let inherited = env::var_os("PATH").unwrap_or_default();
+    let paths = std::iter::once(media.clone()).chain(env::split_paths(&inherited));
+    let status = Command::new(binary)
+        .args(env::args_os().skip(1))
+        .env("AOIDOS_SDK_DIR", sdk)
+        .env("AOIDOS_SDK_MEDIA_LIB_DIR", media)
+        .env("PATH", env::join_paths(paths)?)
+        .status()?;
+    Ok(status.code().unwrap_or(1))
+}}
+
+fn main() {{
+    match launch() {{
+        Ok(code) => process::exit(code),
+        Err(error) => {{
+            eprintln!("启动程序失败：{{error}}");
+            process::exit(1);
+        }}
+    }}
+}}
+"#,
+            target = target.as_str()
+        );
+        fs::write(&wrapper_source, source)?;
+        let launcher = directory.join(executable_name(name, target));
+        let status = Command::new("rustc")
+            .args(["--edition=2024", "-C", "opt-level=2", "-o"])
+            .arg(&launcher)
+            .arg(&wrapper_source)
+            .status()?;
+        let _ = fs::remove_file(&wrapper_source);
+        if !status.success() {
+            return Err(format!(
+                "could not compile native Windows launcher {}",
+                launcher.display()
+            )
+            .into());
+        }
+        return Ok(());
+    }
+    let launcher = directory.join(name);
+    let media = format!("$ROOT/sdk/aoidos-sdk-media-{}/lib", target.as_str());
+    let binary_name = if name == "aoidos-echo" {
+        "aoidos-echo-real"
+    } else {
+        "aoidos-echo-cli-real"
+    };
+    let body = format!(
+        "#!/bin/sh\nROOT=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\nexport AOIDOS_SDK_DIR=\"$ROOT/sdk\"\nexport AOIDOS_SDK_MEDIA_LIB_DIR=\"{media}\"\nexport LD_LIBRARY_PATH=\"{media}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\nexport DYLD_LIBRARY_PATH=\"{media}${{DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}}\"\nexec \"$ROOT/bin/{binary_name}\" \"$@\"\n"
+    );
+    fs::write(&launcher, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+fn write_checksums(root: &Path, target: SdkTarget) -> Result {
+    let mut files = Vec::new();
+    collect_files(root, root, &mut files)?;
+    files.sort();
+    let mut lines = String::new();
+    for path in files {
+        let hash = sha256_file(&path)?;
+        let relative = path
+            .strip_prefix(root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        lines.push_str(&format!("{hash}  {relative}\n"));
+    }
+    fs::write(root.join("SHA256SUMS"), lines)?;
+    fs::write(
+        root.join("PACKAGE_TARGET"),
+        format!("{}\n", target.as_str()),
+    )?;
+    Ok(())
+}
+
+fn collect_files(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            collect_files(root, &path, files)?;
+        } else if path
+            .file_name()
+            .is_some_and(|n| n != "SHA256SUMS" && n != "PACKAGE_TARGET")
+        {
+            files.push(path);
+        }
+    }
+    let _ = root;
+    Ok(())
+}

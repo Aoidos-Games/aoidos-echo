@@ -7,7 +7,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use aoidos_media::{AudioPcmChunk, HwAccelBackend, MediaError, Pts, RgbaBitmapSlice, VideoFrame};
+use aoidos_media::{
+    AudioPcmChunk, AudioStreamInfo, HwAccelBackend, MediaError, Pts, RgbaBitmapSlice, VideoFrame,
+};
 #[cfg(feature = "device-output")]
 use echo_audio::DeviceAudioOutput;
 use echo_audio::{AudioEngine, AudioOutputSpec};
@@ -72,6 +74,17 @@ enum PlaybackCompletion {
     Delivered,
 }
 
+/// 当前会话可显示的字幕来源。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubtitleTrack {
+    #[default]
+    Automatic,
+    Live,
+    ExternalSrt,
+    ExternalAss,
+    Off,
+}
+
 /// 桌面播放器状态与子系统组合根。
 pub struct PlayerController {
     clock: AudioMasterClock,
@@ -99,9 +112,14 @@ pub struct PlayerController {
     subtitle_offset_ms: i64,
     asr_model_override: Option<PathBuf>,
     llm_model_override: Option<PathBuf>,
+    glossary_path: Option<PathBuf>,
     subtitle_languages: Option<(&'static str, &'static str)>,
     subtitles: SubtitleIndex,
     file_subtitles: Vec<SubtitleSegment>,
+    subtitle_track: SubtitleTrack,
+    ass_loaded: bool,
+    overlay_frame: Option<VideoFrame>,
+    refresh_overlay: bool,
     live_inference: Option<LiveInference>,
     retired_cache_writers: Vec<CacheFlushHandle>,
     current_video: Option<PathBuf>,
@@ -143,9 +161,14 @@ impl PlayerController {
             subtitle_offset_ms: 0,
             asr_model_override: None,
             llm_model_override: None,
+            glossary_path: None,
             subtitle_languages: None,
             subtitles: SubtitleIndex::new(),
             file_subtitles: Vec::new(),
+            subtitle_track: SubtitleTrack::Automatic,
+            ass_loaded: false,
+            overlay_frame: None,
+            refresh_overlay: false,
             live_inference: None,
             retired_cache_writers: Vec::new(),
             current_video: None,
@@ -172,6 +195,11 @@ impl PlayerController {
         self.llm_model_override = llm;
     }
 
+    /// 为后续媒体会话设置桌面术语表。显式环境配置优先。
+    pub fn set_glossary_path(&mut self, path: Option<PathBuf>) {
+        self.glossary_path = path;
+    }
+
     /// 为下次打开的媒体设置原声识别语言与翻译目标语言。
     pub fn set_subtitle_languages(&mut self, source: &'static str, target: &'static str) {
         self.subtitle_languages = Some((source, target));
@@ -180,7 +208,7 @@ impl PlayerController {
     /// 即使暂停，也需要接收打开结果或呈现 Seek 后的首帧。
     #[must_use]
     pub fn needs_playback_preview(&self) -> bool {
-        self.opening_video.is_some() || self.preview_pending
+        self.opening_video.is_some() || self.preview_pending || self.refresh_overlay
     }
 
     /// 仅在媒体自然播放结束后返回一次；暂停和定位预览不发布结束事件。
@@ -197,6 +225,7 @@ impl PlayerController {
         self.release_playback();
         self.playback_error = None;
         self.inference_status = None;
+        self.subtitle_track = SubtitleTrack::Automatic;
         let srt_candidate = path.with_extension("srt");
         let gen_id = self.clock.seek(0);
         self.audio_seek_floor = Pts::from_millis(0);
@@ -279,29 +308,120 @@ impl PlayerController {
         }
 
         self.audio.reset_for_seek(self.clock.pts_ms());
-        if self.file_subtitles.is_empty() && pipe.fallback_reason().is_none() {
-            match LiveInference::discover(
-                path.to_path_buf(),
-                self.clock.generation(),
-                self.clock.pts_ms(),
-                self.asr_model_override.clone(),
-                self.llm_model_override.clone(),
-                self.subtitle_languages,
-            ) {
-                Ok(inference) => self.live_inference = Some(inference),
-                Err(error) => {
-                    self.live_inference = None;
-                    self.inference_status = Some(format!("实时字幕不可用：{error}"));
-                }
-            }
+        if self.wants_live_subtitles()
+            && pipe.fallback_reason().is_none()
+            && !pipe.info().audio_streams.is_empty()
+        {
+            self.start_live_subtitles(path);
         }
 
-        // 若同目录存在同名外挂 .ass / .ssa，自动载入特效字幕渲染引擎
-        if let Ok(ass_bytes) = std::fs::read(path.with_extension("ass"))
-            .or_else(|_| std::fs::read(path.with_extension("ssa")))
+        // 若同目录存在同名外挂 .ass / .ssa，自动载入特效字幕渲染引擎。
+        if self.overlay.is_native()
+            && let Ok(ass_bytes) = std::fs::read(path.with_extension("ass"))
+                .or_else(|_| std::fs::read(path.with_extension("ssa")))
         {
-            let _ = self.overlay.load_ass(&ass_bytes);
+            self.ass_loaded = self.overlay.load_ass(&ass_bytes).is_ok();
         }
+    }
+
+    fn start_live_subtitles(&mut self, path: &Path) {
+        match LiveInference::discover(
+            path.to_path_buf(),
+            self.clock.generation(),
+            inference_seek_target(self.clock.pts_ms(), self.subtitle_offset_ms),
+            self.asr_model_override.clone(),
+            self.llm_model_override.clone(),
+            self.subtitle_languages,
+            self.glossary_path.as_deref(),
+        ) {
+            Ok(inference) => self.live_inference = Some(inference),
+            Err(error) => self.inference_status = Some(format!("实时字幕不可用：{error}")),
+        }
+    }
+
+    fn wants_live_subtitles(&self) -> bool {
+        self.subtitle_track == SubtitleTrack::Live
+            || (self.subtitle_track == SubtitleTrack::Automatic && self.file_subtitles.is_empty())
+    }
+
+    fn wants_ass(&self) -> bool {
+        self.ass_loaded
+            && matches!(
+                self.subtitle_track,
+                SubtitleTrack::Automatic | SubtitleTrack::ExternalAss
+            )
+    }
+
+    /// 返回当前解复用器提供的默认识别音轨信息。
+    #[must_use]
+    pub fn recognition_audio(&self) -> Option<&AudioStreamInfo> {
+        self.pipeline
+            .as_ref()
+            .filter(|pipe| pipe.fallback_reason().is_none())?
+            .info()
+            .audio_streams
+            .first()
+    }
+
+    /// 返回当前媒体可切换的字幕来源。
+    #[must_use]
+    pub fn subtitle_tracks(&self) -> Vec<SubtitleTrack> {
+        let Some(pipe) = &self.pipeline else {
+            return Vec::new();
+        };
+        if pipe.is_opening() {
+            return Vec::new();
+        }
+        let mut tracks = vec![SubtitleTrack::Automatic];
+        if pipe.fallback_reason().is_none() && self.recognition_audio().is_some() {
+            tracks.push(SubtitleTrack::Live);
+        }
+        if !self.file_subtitles.is_empty() {
+            tracks.push(SubtitleTrack::ExternalSrt);
+        }
+        if self.ass_loaded {
+            tracks.push(SubtitleTrack::ExternalAss);
+        }
+        tracks.push(SubtitleTrack::Off);
+        tracks
+    }
+
+    #[must_use]
+    pub const fn subtitle_track(&self) -> SubtitleTrack {
+        self.subtitle_track
+    }
+
+    /// 切换字幕来源并保留当前帧、播放状态和音频时钟。
+    pub fn select_subtitle_track(&mut self, track: SubtitleTrack) {
+        if self.subtitle_track == track || !self.subtitle_tracks().contains(&track) {
+            return;
+        }
+        let had_live = self.wants_live_subtitles();
+        let had_ass = self.wants_ass();
+        self.subtitle_track = track;
+        if had_live != self.wants_live_subtitles() {
+            self.retire_live_inference();
+            self.inference_status = None;
+            self.reset_subtitles(self.clock.generation());
+            if self.wants_live_subtitles()
+                && let Some(path) = self.current_video.clone()
+            {
+                self.start_live_subtitles(&path);
+            }
+        } else if !had_live {
+            self.reset_subtitles(self.clock.generation());
+        }
+        if had_ass != self.wants_ass() {
+            self.refresh_overlay = self.overlay_frame.is_some();
+        }
+    }
+
+    /// 返回两个 Sidecar 在握手中报告的后端名称。
+    #[must_use]
+    pub fn inference_backends(&self) -> [Option<String>; 2] {
+        self.live_inference
+            .as_ref()
+            .map_or([None, None], LiveInference::backends)
     }
 
     /// 返回当前媒体的终止性播放错误。
@@ -343,6 +463,9 @@ impl PlayerController {
         self.reset_video_tail();
         self.playback_completion = PlaybackCompletion::Running;
         self.ass_vertical_bounds = None;
+        self.ass_loaded = false;
+        self.overlay_frame = None;
+        self.refresh_overlay = false;
         self.retire_live_inference();
         #[cfg(feature = "device-output")]
         {
@@ -549,6 +672,13 @@ impl PlayerController {
         if let Some(path) = self.opening_video.take() {
             self.finish_open(&pipe, &path);
         }
+        if std::mem::take(&mut self.refresh_overlay)
+            && let Some(frame) = self.overlay_frame.take()
+        {
+            let result = self.present_playback_frame(frame, &mut compose);
+            self.pipeline = Some(pipe);
+            return result.map(Some);
+        }
         // 打开或 Seek 后先呈现新位置的首帧，避免等待解码时推进时钟。
         let advancing =
             self.clock.state() == PlaybackState::Playing && delta_ms > 0 && !self.preview_pending;
@@ -583,7 +713,7 @@ impl PlayerController {
                     if let Some(frame) = self.pop_playback_frame(&mut pipe) {
                         self.late_video_frame = None;
                         self.preview_pending = false;
-                        result = self.compose_frame(&frame, &[], &mut compose).map(Some);
+                        result = self.present_playback_frame(frame, &mut compose).map(Some);
                     }
                     break;
                 }
@@ -594,7 +724,7 @@ impl PlayerController {
                         && let Some(frame) = self.pop_playback_frame(&mut pipe)
                     {
                         self.preview_pending = false;
-                        result = self.compose_frame(&frame, &[], &mut compose).map(Some);
+                        result = self.present_playback_frame(frame, &mut compose).map(Some);
                     }
                     break;
                 }
@@ -607,7 +737,7 @@ impl PlayerController {
                 && result.as_ref().is_ok_and(Option::is_none)
                 && let Some(frame) = self.late_video_frame.take()
             {
-                result = self.compose_frame(&frame, &[], &mut compose).map(Some);
+                result = self.present_playback_frame(frame, &mut compose).map(Some);
             }
             self.preview_pending = false;
             if audio_drained && result.is_ok() {
@@ -863,6 +993,8 @@ impl PlayerController {
         self.reset_video_tail();
         let gen_id = self.clock.seek(clamped);
         self.ass_vertical_bounds = None;
+        self.overlay_frame = None;
+        self.refresh_overlay = false;
         self.audio_seek_floor = Pts::from_millis(clamped);
         self.audio_frames_queued = 0;
         self.reset_subtitles(gen_id);
@@ -888,9 +1020,14 @@ impl PlayerController {
     fn reset_subtitles(&mut self, generation: u64) {
         self.subtitles = SubtitleIndex::new();
         self.subtitles.set_min_generation(generation);
-        for mut segment in self.file_subtitles.iter().cloned() {
-            segment.generation = generation;
-            self.subtitles.insert(segment);
+        if matches!(
+            self.subtitle_track,
+            SubtitleTrack::Automatic | SubtitleTrack::ExternalSrt
+        ) {
+            for mut segment in self.file_subtitles.iter().cloned() {
+                segment.generation = generation;
+                self.subtitles.insert(segment);
+            }
         }
     }
 
@@ -951,6 +1088,22 @@ impl PlayerController {
         }
     }
 
+    fn present_playback_frame<T>(
+        &mut self,
+        frame: VideoFrame,
+        compose: &mut impl FnMut(
+            &mut FrameComposer,
+            &VideoFrame,
+            &[RgbaBitmapSlice],
+        ) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let result = self.compose_frame(&frame, &[], compose);
+        if self.ass_loaded && result.is_ok() {
+            self.overlay_frame = Some(frame);
+        }
+        result
+    }
+
     fn compose_frame<T>(
         &mut self,
         frame: &VideoFrame,
@@ -962,7 +1115,9 @@ impl PlayerController {
         ) -> Result<T, String>,
     ) -> Result<T, String> {
         let mut combined = ass_slices.to_vec();
-        if let Ok(extra) = self.overlay.render_at(frame.pts.as_millis()) {
+        if self.wants_ass()
+            && let Ok(extra) = self.overlay.render_at(frame.pts.as_millis())
+        {
             combined.extend(extra);
         }
         let result = compose(&mut self.composer, frame, &combined);

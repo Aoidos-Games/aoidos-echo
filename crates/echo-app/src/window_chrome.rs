@@ -194,7 +194,7 @@ pub(crate) fn bind(window: &EchoMainWindow, osd: Rc<Timer>, on_drop: impl Fn(Pat
                             == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
                 {
                     if let Some(window) = open_window.upgrade() {
-                        if window.get_settings_open() {
+                        if window.get_settings_open() || window.get_glossary_open() {
                             return EventResult::Propagate;
                         }
                         if window.get_playlist_open() {
@@ -218,8 +218,7 @@ pub(crate) fn bind(window: &EchoMainWindow, osd: Rc<Timer>, on_drop: impl Fn(Pat
                 {
                     if let Some(window) = open_window.upgrade()
                         && window.get_has_media()
-                        && !window.get_settings_open()
-                        && !window.get_playlist_open()
+                        && !window.get_dialog_open()
                         && playback_shortcut(&window, &osd, &event.logical_key, event.repeat)
                     {
                         return EventResult::PreventDefault;
@@ -236,6 +235,7 @@ pub(crate) fn bind(window: &EchoMainWindow, osd: Rc<Timer>, on_drop: impl Fn(Pat
                 {
                     if let Some(window) = open_window.upgrade()
                         && !window.get_settings_open()
+                        && !window.get_glossary_open()
                     {
                         window.invoke_open_settings();
                         return EventResult::PreventDefault;
@@ -365,8 +365,7 @@ fn reveal_controls(
     timer.stop();
     if !window.get_auto_hide_controls()
         || !window.get_is_playing()
-        || window.get_settings_open()
-        || window.get_playlist_open()
+        || window.get_dialog_open()
         || window.get_keep_playback_controls()
         || pointer_over_controls.get()
     {
@@ -379,8 +378,7 @@ fn reveal_controls(
             && let Some(window) = weak.upgrade()
             && window.get_auto_hide_controls()
             && window.get_is_playing()
-            && !window.get_settings_open()
-            && !window.get_playlist_open()
+            && !window.get_dialog_open()
             && !window.get_keep_playback_controls()
         {
             window.set_pointer_active(false);
