@@ -15,6 +15,8 @@ use echo_inference::{
 use echo_ipc::SidecarCancellation;
 use echo_media::{AsrAudioBatch, BackgroundAsrPrefetch};
 
+const MIN_CPUS_FOR_OVERLAPPING_INFERENCE: usize = 8;
+
 type Reply<T> = (u64, Result<T, InferenceError>);
 
 struct Request<I> {
@@ -172,17 +174,24 @@ pub(crate) struct LiveInference {
     source_language: String,
     target_language: String,
     glossary: BTreeMap<String, String>,
+    parallel_workers: bool,
     generation: u64,
     seek_ms: i64,
 }
 
 impl LiveInference {
-    pub(crate) fn discover(path: PathBuf, generation: u64) -> Option<Self> {
+    pub(crate) fn discover(path: PathBuf, generation: u64, seek_ms: i64) -> Option<Self> {
         let factory = WorkerFactory::discover().ok()?;
         if !factory.config().asr.model.is_file() {
             return None;
         }
-        let prefetch = BackgroundAsrPrefetch::start(path, generation)
+        // 媒体探测期间可能已 Seek，让预读线程观察到首次异步定位的代际变化。
+        let initial_generation = if seek_ms > 0 {
+            generation.saturating_sub(1)
+        } else {
+            generation
+        };
+        let prefetch = BackgroundAsrPrefetch::start(path, initial_generation)
             .map_err(|err| eprintln!("启动 AI 音频预读失败：{err}"))
             .ok()?;
         let source_language = factory.config().asr.source_language.as_str().to_owned();
@@ -222,10 +231,14 @@ impl LiveInference {
                         .ok()
                 })
                 .unwrap_or_default(),
+            // Worker 的默认 CPU 线程上限为 8。可用核心较少时，桌面串行提交推理，
+            // 给播放和界面留出调度机会。无头入口继续独立控制其批处理流。
+            parallel_workers: thread::available_parallelism()
+                .is_ok_and(|cpus| cpus.get() >= MIN_CPUS_FOR_OVERLAPPING_INFERENCE),
             generation,
             seek_ms: 0,
         };
-        live.seek(generation, 0);
+        live.seek(generation, seek_ms);
         Some(live)
     }
 
@@ -268,25 +281,14 @@ impl LiveInference {
                 self.translations.truncate(64);
             }
         }
-        if !self.asr.busy
-            && let Some(result) = self.prefetch.poll(prefetch_target_ms)
-        {
-            match result {
-                Ok(batch) => {
-                    self.asr.submit(self.generation, batch);
-                }
-                Err(err) => eprintln!("AI 音频预读失败：{err}"),
-            }
-        }
         let mut translated = Vec::new();
         if let Some(llm) = &mut self.llm {
             translated = current_reply(llm, self.generation).unwrap_or_default();
-            if !llm.busy && !self.translations.is_empty() {
-                let Some(segments) =
+            if !llm.busy
+                && (self.parallel_workers || !self.asr.busy)
+                && let Some(segments) =
                     take_current_translation_batch(&mut self.translations, clock.pts_ms())
-                else {
-                    return (original, translated);
-                };
+            {
                 let lines: Vec<_> = segments.iter().map(|seg| seg.source_text.clone()).collect();
                 let mut request = TranslationRequest::new(
                     self.source_language.clone(),
@@ -300,6 +302,18 @@ impl LiveInference {
                     self.context.pop_front();
                 }
                 llm.submit(self.generation, Translation { request, segments });
+            }
+        }
+        let translation_busy = self.llm.as_ref().is_some_and(|llm| llm.busy);
+        if !self.asr.busy
+            && (self.parallel_workers || !translation_busy)
+            && let Some(result) = self.prefetch.poll(prefetch_target_ms)
+        {
+            match result {
+                Ok(batch) => {
+                    self.asr.submit(self.generation, batch);
+                }
+                Err(err) => eprintln!("AI 音频预读失败：{err}"),
             }
         }
         (original, translated)

@@ -8,6 +8,11 @@ use std::sync::{Arc, Mutex};
 
 use echo_core::{AudioMasterClock, PlaybackState};
 
+#[cfg(feature = "device-output")]
+mod device_output;
+#[cfg(feature = "device-output")]
+pub use device_output::{DeviceAudioError, DeviceAudioOutput};
+
 /// 音频输出流参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioOutputSpec {

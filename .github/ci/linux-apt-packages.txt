@@ -1,0 +1,10 @@
+# Slint 桌面构建
+libfontconfig1-dev
+libxkbcommon-dev
+
+# CPAL 的 ALSA 构建接口
+libasound2-dev
+
+# SDK 媒体库的 VA-API 运行时依赖
+libva2
+libva-drm2

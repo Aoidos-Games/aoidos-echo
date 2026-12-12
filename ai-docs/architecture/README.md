@@ -9,3 +9,4 @@
 | [媒体与音频](media/README.md) | 双解复用器、硬件解码自动降级与音频主时钟同步 |
 | [渲染与界面](render/README.md) | Slint + `wgpu` 视频管线、色彩空间转换与交互式双语字幕 |
 | [AI 管线与模型](ai-pipeline/README.md) | Sidecar IPC、Seek 抢占、显存自动分级、模型管理与字幕持久化 |
+| [性能与并发](performance/README.md) | 多核优化优先级、播放与推理的 CPU 预算及性能验收 |

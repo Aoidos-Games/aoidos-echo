@@ -4,9 +4,11 @@
 //! - 桌面播放模式由 [`PlayerController`] 统一装配主时钟、音频引擎、视频/ASS 合成器、
 //!   双解复用预读策略、播放列表与字幕区间索引。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use aoidos_media::{HwAccelBackend, Pts, RgbaBitmapSlice, VideoFrame};
+use aoidos_media::{AudioPcmChunk, HwAccelBackend, MediaError, Pts, RgbaBitmapSlice, VideoFrame};
+#[cfg(feature = "device-output")]
+use echo_audio::DeviceAudioOutput;
 use echo_audio::{AudioEngine, AudioOutputSpec};
 use echo_core::{AudioMasterClock, PlaybackState, SubtitleIndex, SubtitleSegment};
 use echo_ipc::WorkerKind;
@@ -18,6 +20,8 @@ use echo_render::{
 mod live_inference;
 
 use live_inference::LiveInference;
+
+const VIDEO_SYNC_TOLERANCE_MS: i64 = 20;
 
 /// 声明式 Slint 主窗口源码（供桌面端 Slint 编译与校验引用）。
 pub const MAIN_SLINT_UI: &str = include_str!("../ui/main.slint");
@@ -52,14 +56,32 @@ where
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SoftwareAudioFill {
+    Empty,
+    Partial,
+    Full,
+}
+
 /// 桌面播放器状态与子系统组合根。
 pub struct PlayerController {
     clock: AudioMasterClock,
     audio: AudioEngine,
+    software_audio_mix: Vec<f32>,
+    audio_seek_floor: Pts,
+    audio_frames_queued: u64,
+    #[cfg(feature = "device-output")]
+    use_device_audio: bool,
+    #[cfg(feature = "device-output")]
+    device_audio: Option<DeviceAudioOutput>,
     composer: FrameComposer,
     overlay: SubtitleOverlayEngine,
     demux_config: DualDemuxConfig,
     pipeline: Option<PlaybackPipeline>,
+    background_decode: bool,
+    opening_video: Option<PathBuf>,
+    preview_pending: bool,
+    playback_error: Option<String>,
     subtitles: SubtitleIndex,
     file_subtitles: Vec<SubtitleSegment>,
     live_inference: Option<LiveInference>,
@@ -79,10 +101,21 @@ impl PlayerController {
         Self {
             clock: AudioMasterClock::new(),
             audio: AudioEngine::new(AudioOutputSpec::default()),
+            software_audio_mix: Vec::new(),
+            audio_seek_floor: Pts::from_millis(0),
+            audio_frames_queued: 0,
+            #[cfg(feature = "device-output")]
+            use_device_audio: false,
+            #[cfg(feature = "device-output")]
+            device_audio: None,
             composer: FrameComposer::new(ColorSpace::Bt709),
             overlay: SubtitleOverlayEngine::null(),
             demux_config: DualDemuxConfig::default(),
             pipeline: None,
+            background_decode: false,
+            opening_video: None,
+            preview_pending: false,
+            playback_error: None,
             subtitles: SubtitleIndex::new(),
             file_subtitles: Vec::new(),
             live_inference: None,
@@ -91,14 +124,81 @@ impl PlayerController {
         }
     }
 
-    pub fn open_video(&mut self, path: PathBuf) {
-        self.live_inference = None;
-        let srt_candidate = path.with_extension("srt");
-        let ass_candidate = path.with_extension("ass");
-        let ssa_candidate = path.with_extension("ssa");
-        let mut pipe =
-            PlaybackPipeline::open_playback_or_fallback(&path, self.demux_config.clone());
+    /// 在打开桌面媒体时连接系统音频设备。
+    pub fn enable_device_audio(&mut self) {
+        #[cfg(feature = "device-output")]
+        {
+            self.use_device_audio = true;
+        }
+    }
 
+    /// 将后续打开的桌面媒体交给独立解码线程。
+    pub fn enable_background_decode(&mut self) {
+        self.background_decode = true;
+    }
+
+    /// 即使暂停，也需要接收打开结果或呈现 Seek 后的首帧。
+    #[must_use]
+    pub fn needs_playback_preview(&self) -> bool {
+        self.opening_video.is_some() || self.preview_pending
+    }
+
+    pub fn open_video(&mut self, path: PathBuf) {
+        self.pipeline = None;
+        self.opening_video = None;
+        self.preview_pending = false;
+        self.live_inference = None;
+        self.playback_error = None;
+        #[cfg(feature = "device-output")]
+        {
+            self.device_audio = None;
+        }
+        let srt_candidate = path.with_extension("srt");
+        let gen_id = self.clock.seek(0);
+        self.audio_seek_floor = Pts::from_millis(0);
+        self.audio_frames_queued = 0;
+        self.current_index = Some(self.playlist.len());
+        self.playlist.push(path.clone());
+
+        // 若同目录存在同名外挂 .srt，自动解析载入字幕索引
+        self.file_subtitles = std::fs::read_to_string(&srt_candidate)
+            .ok()
+            .and_then(|text| echo_models::parse_srt(&text).ok())
+            .unwrap_or_default();
+        self.reset_subtitles(gen_id);
+        if self.background_decode {
+            match PlaybackPipeline::open_background(path.clone(), self.demux_config.clone()) {
+                Ok(pipe) => {
+                    self.pipeline = Some(pipe);
+                    self.opening_video = Some(path);
+                    self.preview_pending = true;
+                    self.clock.play();
+                }
+                Err(error) => {
+                    self.fail_playback(error);
+                }
+            }
+            return;
+        }
+
+        match PlaybackPipeline::open_playback(&path, self.demux_config.clone()).and_then(
+            |mut pipe| {
+                pipe.pump_playback()?;
+                Ok(pipe)
+            },
+        ) {
+            Ok(pipe) => {
+                self.clock.play();
+                self.finish_open(&pipe, &path);
+                self.pipeline = Some(pipe);
+            }
+            Err(error) => {
+                self.fail_playback(error);
+            }
+        }
+    }
+
+    fn finish_open(&mut self, pipe: &PlaybackPipeline, path: &Path) {
         // 切换视频时重置旧 ASS 字幕引擎（优先原生 libass，不可用时自动降级）
         let (init_w, init_h) = pipe
             .info()
@@ -120,33 +220,58 @@ impl PlayerController {
             });
             self.audio.set_volume(vol);
             self.audio.set_muted(muted);
+            #[cfg(feature = "device-output")]
+            if self.use_device_audio && pipe.fallback_reason().is_none() {
+                match DeviceAudioOutput::open(self.audio.spec(), self.clock.pts_ms()) {
+                    Ok(output) => {
+                        output.set_volume(vol);
+                        output.set_muted(muted);
+                        output.set_playback_rate(self.clock.playback_rate());
+                        output.set_playing(self.clock.state() == PlaybackState::Playing);
+                        self.device_audio = Some(output);
+                    }
+                    Err(error) => eprintln!("无法打开音频输出设备：{error}"),
+                }
+            }
         }
 
-        let _ = pipe.pump_playback();
-        self.pipeline = Some(pipe);
-
-        let gen_id = self.clock.seek(0);
-        self.audio.reset_for_seek(0);
-        self.clock.play();
-
-        // 若同目录存在同名外挂 .srt，自动解析载入字幕索引
-        self.file_subtitles = std::fs::read_to_string(&srt_candidate)
-            .ok()
-            .and_then(|text| echo_models::parse_srt(&text).ok())
-            .unwrap_or_default();
-        self.reset_subtitles(gen_id);
-        if self.file_subtitles.is_empty() && self.pipeline_fallback_reason().is_none() {
-            self.live_inference = LiveInference::discover(path.clone(), gen_id);
+        self.audio.reset_for_seek(self.clock.pts_ms());
+        if self.file_subtitles.is_empty() && pipe.fallback_reason().is_none() {
+            self.live_inference = LiveInference::discover(
+                path.to_path_buf(),
+                self.clock.generation(),
+                self.clock.pts_ms(),
+            );
         }
 
         // 若同目录存在同名外挂 .ass / .ssa，自动载入特效字幕渲染引擎
-        if let Ok(ass_bytes) =
-            std::fs::read(&ass_candidate).or_else(|_| std::fs::read(&ssa_candidate))
+        if let Ok(ass_bytes) = std::fs::read(path.with_extension("ass"))
+            .or_else(|_| std::fs::read(path.with_extension("ssa")))
         {
             let _ = self.overlay.load_ass(&ass_bytes);
         }
-        self.current_index = Some(self.playlist.len());
-        self.playlist.push(path);
+    }
+
+    /// 返回当前媒体的终止性播放错误。
+    #[must_use]
+    pub fn playback_error(&self) -> Option<&str> {
+        self.playback_error.as_deref()
+    }
+
+    fn fail_playback(&mut self, error: MediaError) -> String {
+        let message = format!("播放失败：{error}");
+        self.clock.stop();
+        self.pipeline = None;
+        self.opening_video = None;
+        self.preview_pending = false;
+        self.live_inference = None;
+        #[cfg(feature = "device-output")]
+        {
+            self.device_audio = None;
+        }
+        self.audio.reset_for_seek(self.clock.pts_ms());
+        self.playback_error = Some(message.clone());
+        message
     }
 
     /// 返回当前播放管线实际生效的解码后端（硬解或软件回退）。
@@ -211,6 +336,10 @@ impl PlayerController {
 
     pub fn set_playback_rate(&mut self, rate: f32) {
         self.clock.set_playback_rate(rate);
+        #[cfg(feature = "device-output")]
+        if let Some(output) = &self.device_audio {
+            output.set_playback_rate(self.clock.playback_rate());
+        }
     }
 
     #[must_use]
@@ -220,6 +349,10 @@ impl PlayerController {
 
     pub fn set_muted(&mut self, muted: bool) {
         self.audio.set_muted(muted);
+        #[cfg(feature = "device-output")]
+        if let Some(output) = &self.device_audio {
+            output.set_muted(muted);
+        }
     }
 
     /// 按桌面定时帧间隔驱动完整播放闭环：
@@ -231,81 +364,202 @@ impl PlayerController {
         fallback_w: u32,
         fallback_h: u32,
     ) -> Result<Option<ComposedRgbaFrame>, String> {
+        self.step_playback_with(delta_ms, fallback_w, fallback_h, FrameComposer::compose)
+    }
+
+    /// 取出应呈现的帧并交给桌面渲染器，同时保留软件合成器供逐帧回退。
+    pub fn step_playback_with<T>(
+        &mut self,
+        delta_ms: i64,
+        fallback_w: u32,
+        fallback_h: u32,
+        mut compose: impl FnMut(
+            &mut FrameComposer,
+            &VideoFrame,
+            &[RgbaBitmapSlice],
+        ) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        if self.playback_error.is_some() {
+            return Ok(None);
+        }
         self.poll_live_subtitles();
         let Some(mut pipe) = self.pipeline.take() else {
-            return self.step_demo_frame(delta_ms, fallback_w, fallback_h);
+            return self.step_demo_with(delta_ms, fallback_w, fallback_h, &mut compose);
         };
 
-        let _ = pipe.pump_playback();
+        pipe.pump_playback()
+            .map_err(|error| self.fail_playback(error))?;
 
-        if self.clock.state() == PlaybackState::Playing && delta_ms > 0 {
-            // 先 peek 确认环形缓冲有足够空间再出队，避免半包丢弃与声道错位
-            while let Some(chunk) = pipe.peek_audio_chunk() {
-                if self.audio.available_write() < chunk.samples.len() {
-                    break;
-                }
-                if let Some(popped) = pipe.pop_audio_chunk() {
-                    let _ = self.audio.enqueue_samples(&popped.samples);
-                }
-            }
-            let spec = self.audio.spec();
-            let frames = ((u64::from(spec.sample_rate) * (delta_ms as u64)) / 1_000) as usize;
-            let sample_count = frames.saturating_mul(usize::from(spec.channels.max(1)));
-            let mut mix_buf = vec![0.0_f32; sample_count];
-            let consumed = self.audio.render_callback(&mut mix_buf, &mut self.clock);
-            if consumed == 0 {
-                let scaled =
-                    ((delta_ms as f64) * f64::from(self.clock.playback_rate())).round() as i64;
-                let next_pts = self.clock.pts_ms().saturating_add(scaled);
-                self.clock.advance_to(next_pts);
-                // 同步重置音频基准，避免音频恢复后主时钟回跳
-                self.audio.reset_for_seek(next_pts);
-            }
+        if pipe.is_opening() {
+            self.pipeline = Some(pipe);
+            return Ok(None);
+        }
+        if let Some(path) = self.opening_video.take() {
+            self.finish_open(&pipe, &path);
+        }
+        // 打开或 Seek 后先呈现新位置的首帧，避免等待解码时推进时钟。
+        if self.clock.state() == PlaybackState::Playing && delta_ms > 0 && !self.preview_pending {
+            self.advance_audio(&mut pipe, delta_ms)
+                .map_err(|error| self.fail_playback(error))?;
         }
 
-        // 按音频主时钟丢弃过期帧并在命中呈现窗口时合成；无论是否出错都保证归还 self.pipeline
-        let mut result: Result<Option<ComposedRgbaFrame>, String> = Ok(None);
+        // 按音频主时钟丢弃过期帧并合成命中的帧，终止性解码错误直接释放管线。
+        let mut result = Ok(None);
         let mut pump_retries = 0_u8;
         loop {
             let Some(front) = pipe.peek_video_frame() else {
                 if pump_retries < 2 {
                     pump_retries += 1;
-                    if let Ok(stats) = pipe.pump_playback()
-                        && stats.video_frames_queued > 0
-                    {
+                    let stats = pipe
+                        .pump_playback()
+                        .map_err(|error| self.fail_playback(error))?;
+                    if stats.video_frames_queued > 0 {
                         continue;
                     }
                 }
                 break;
             };
-            match evaluate_frame_sync(front.pts, &self.clock, 20) {
+            match evaluate_frame_sync(front.pts, &self.clock, VIDEO_SYNC_TOLERANCE_MS) {
                 FrameSyncDecision::DropLate => {
                     let _ = pipe.pop_video_frame();
                 }
                 FrameSyncDecision::PresentNow => {
                     if let Some(frame) = pipe.pop_video_frame() {
-                        result = self.try_present_video_frame(&frame, &[]);
+                        self.preview_pending = false;
+                        result = self.compose_frame(&frame, &[], &mut compose).map(Some);
                     }
                     break;
                 }
                 FrameSyncDecision::WaitMs(_) => {
-                    // Seek 或打开首帧预览（delta_ms == 0）时直接展示下一可用帧，避免暂停态残留旧画面
-                    if delta_ms == 0
+                    // 预览可提前呈现下一帧，过早的关键帧仍走 DropLate。
+                    if (delta_ms == 0 || self.preview_pending)
                         && let Some(frame) = pipe.pop_video_frame()
                     {
-                        let mut combined = Vec::new();
-                        if let Ok(extra) = self.overlay.render_at(frame.pts.as_millis()) {
-                            combined.extend(extra);
-                        }
-                        result = self.composer.compose(&frame, &combined).map(Some);
+                        self.preview_pending = false;
+                        result = self.compose_frame(&frame, &[], &mut compose).map(Some);
                     }
                     break;
                 }
             }
         }
 
+        if pipe.video_finished() {
+            self.preview_pending = false;
+        }
         self.pipeline = Some(pipe);
         result
+    }
+
+    fn advance_audio(
+        &mut self,
+        pipe: &mut PlaybackPipeline,
+        delta_ms: i64,
+    ) -> Result<(), MediaError> {
+        #[cfg(feature = "device-output")]
+        if let Some(output) = &mut self.device_audio {
+            let failed = output.has_failed();
+            let software_tail = if failed {
+                false
+            } else {
+                while let Some(chunk) = pipe.peek_audio_chunk() {
+                    if !queue_timed_audio(
+                        chunk,
+                        self.audio_seek_floor,
+                        &mut self.audio_frames_queued,
+                        output.available_write(),
+                        |samples| output.enqueue_samples(samples),
+                    ) {
+                        break;
+                    }
+                    let _ = pipe.pop_audio_chunk();
+                }
+                pipe.audio_finished() && !output.has_queued_audio()
+            };
+            let device_pts_ms = output.pts_ms();
+            if software_tail {
+                // 从本轮开始前的 PTS 补齐无声尾部，避免把设备已计时的采样重复累加。
+                self.advance_software_clock(self.clock.pts_ms(), delta_ms);
+            }
+            self.clock
+                .advance_to(self.clock.pts_ms().max(device_pts_ms));
+            if !failed {
+                return Ok(());
+            }
+            self.device_audio = None;
+            self.audio.reset_for_seek(self.clock.pts_ms());
+            self.audio_seek_floor = Pts::from_millis(self.clock.pts_ms());
+            self.audio_frames_queued = 0;
+            seek_playback_pipeline(pipe, self.audio_seek_floor)?;
+            self.preview_pending = self.background_decode;
+            eprintln!("音频设备流已失效，切换到软件时钟");
+        }
+
+        while let Some(chunk) = pipe.peek_audio_chunk() {
+            if !queue_timed_audio(
+                chunk,
+                self.audio_seek_floor,
+                &mut self.audio_frames_queued,
+                self.audio.available_write(),
+                |samples| self.audio.enqueue_samples(samples),
+            ) {
+                break;
+            }
+            let _ = pipe.pop_audio_chunk();
+        }
+        self.advance_software_audio_clock(delta_ms, pipe.audio_finished());
+        Ok(())
+    }
+
+    fn advance_software_audio_clock(&mut self, delta_ms: i64, audio_finished: bool) {
+        let start_pts_ms = self.clock.pts_ms();
+        let fill = self.render_software_audio(delta_ms);
+        if (audio_finished && fill != SoftwareAudioFill::Full)
+            || (!self.background_decode && fill == SoftwareAudioFill::Empty)
+        {
+            self.advance_software_clock(start_pts_ms, delta_ms);
+            self.audio.reset_for_seek(self.clock.pts_ms());
+            self.audio_seek_floor = Pts::from_millis(self.clock.pts_ms());
+            self.audio_frames_queued = 0;
+        }
+    }
+
+    fn render_software_audio(&mut self, delta_ms: i64) -> SoftwareAudioFill {
+        const MIX_BLOCK_SAMPLES: usize = 4_096;
+        let spec = self.audio.spec();
+        let mut frames = u128::from(spec.sample_rate) * delta_ms.max(0) as u128 / 1_000;
+        if frames == 0 {
+            return SoftwareAudioFill::Empty;
+        }
+
+        let channels = usize::from(spec.channels.max(1));
+        let frames_per_block = (MIX_BLOCK_SAMPLES / channels).max(1);
+        self.software_audio_mix
+            .resize(frames_per_block * channels, 0.0);
+        let mut rendered = false;
+        while frames > 0 {
+            let block_frames = frames.min(frames_per_block as u128) as usize;
+            let samples = block_frames * channels;
+            let consumed = self
+                .audio
+                .render_callback(&mut self.software_audio_mix[..samples], &mut self.clock);
+            rendered |= consumed > 0;
+            // 缓冲耗尽时停止，尾部静音由主时钟按本轮起点补齐。
+            if consumed < samples {
+                return if rendered {
+                    SoftwareAudioFill::Partial
+                } else {
+                    SoftwareAudioFill::Empty
+                };
+            }
+            frames -= block_frames as u128;
+        }
+        SoftwareAudioFill::Full
+    }
+
+    fn advance_software_clock(&mut self, start_pts_ms: i64, delta_ms: i64) {
+        let scaled = ((delta_ms as f64) * f64::from(self.clock.playback_rate())).round() as i64;
+        self.clock
+            .advance_to(self.clock.pts_ms().max(start_pts_ms.saturating_add(scaled)));
     }
 
     /// 更新后台字幕，暂停期间也可接收 Seek 后的新结果。
@@ -329,6 +583,20 @@ impl PlayerController {
         width: u32,
         height: u32,
     ) -> Result<Option<ComposedRgbaFrame>, String> {
+        self.step_demo_with(delta_ms, width, height, &mut FrameComposer::compose)
+    }
+
+    fn step_demo_with<T>(
+        &mut self,
+        delta_ms: i64,
+        width: u32,
+        height: u32,
+        compose: &mut impl FnMut(
+            &mut FrameComposer,
+            &VideoFrame,
+            &[RgbaBitmapSlice],
+        ) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
         if self.clock.state() == PlaybackState::Playing {
             let scaled =
                 ((delta_ms.max(0) as f64) * f64::from(self.clock.playback_rate())).round() as i64;
@@ -336,7 +604,7 @@ impl PlayerController {
             self.clock.advance_to(next_pts);
         }
         let frame = echo_render::generate_demo_video_frame(width, height, self.clock.pts_ms());
-        self.try_present_video_frame(&frame, &[])
+        self.compose_frame(&frame, &[], compose).map(Some)
     }
 
     #[must_use]
@@ -350,24 +618,43 @@ impl PlayerController {
     }
 
     pub fn toggle_play_pause(&mut self) {
+        if self.playback_error.is_some() {
+            return;
+        }
         match self.clock.state() {
             PlaybackState::Playing => self.clock.pause(),
             PlaybackState::Paused | PlaybackState::Stopped => self.clock.play(),
+        }
+        #[cfg(feature = "device-output")]
+        if let Some(output) = &self.device_audio {
+            output.set_playing(self.clock.state() == PlaybackState::Playing);
         }
     }
 
     /// 响应 Seek：递增会话代际号、向双 Sidecar 发送 `CancelJob` 抢占重置并清空音频缓冲。
     pub fn seek_ms(&mut self, target_ms: i64) -> u64 {
+        if self.playback_error.is_some() {
+            return self.clock.generation();
+        }
         let clamped = target_ms.max(0);
         let gen_id = self.clock.seek(clamped);
+        self.audio_seek_floor = Pts::from_millis(clamped);
+        self.audio_frames_queued = 0;
         self.reset_subtitles(gen_id);
         if let Some(inference) = &mut self.live_inference {
             inference.seek(gen_id, clamped);
         }
         self.audio.reset_for_seek(clamped);
-        if let Some(pipe) = self.pipeline.as_mut() {
-            let _ = pipe.seek(Pts::from_millis(clamped));
-            let _ = pipe.pump_playback();
+        #[cfg(feature = "device-output")]
+        if let Some(output) = &mut self.device_audio {
+            output.reset_for_seek(clamped);
+        }
+        self.preview_pending = self.background_decode && self.pipeline.is_some();
+        if let Some(pipe) = self.pipeline.as_mut()
+            && let Err(error) = seek_playback_pipeline(pipe, Pts::from_millis(clamped))
+                .and_then(|()| pipe.pump_playback())
+        {
+            self.fail_playback(error);
         }
         gen_id
     }
@@ -401,16 +688,29 @@ impl PlayerController {
         frame: &VideoFrame,
         ass_slices: &[RgbaBitmapSlice],
     ) -> Result<Option<ComposedRgbaFrame>, String> {
-        match evaluate_frame_sync(frame.pts, &self.clock, 20) {
+        match evaluate_frame_sync(frame.pts, &self.clock, VIDEO_SYNC_TOLERANCE_MS) {
             FrameSyncDecision::DropLate | FrameSyncDecision::WaitMs(_) => Ok(None),
-            FrameSyncDecision::PresentNow => {
-                let mut combined = ass_slices.to_vec();
-                if let Ok(extra) = self.overlay.render_at(frame.pts.as_millis()) {
-                    combined.extend(extra);
-                }
-                self.composer.compose(frame, &combined).map(Some)
-            }
+            FrameSyncDecision::PresentNow => self
+                .compose_frame(frame, ass_slices, &mut FrameComposer::compose)
+                .map(Some),
         }
+    }
+
+    fn compose_frame<T>(
+        &mut self,
+        frame: &VideoFrame,
+        ass_slices: &[RgbaBitmapSlice],
+        compose: &mut impl FnMut(
+            &mut FrameComposer,
+            &VideoFrame,
+            &[RgbaBitmapSlice],
+        ) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut combined = ass_slices.to_vec();
+        if let Ok(extra) = self.overlay.render_at(frame.pts.as_millis()) {
+            combined.extend(extra);
+        }
+        compose(&mut self.composer, frame, &combined)
     }
 
     /// 返回组合根关联的两个独立 Sidecar 可执行文件名。
@@ -423,11 +723,244 @@ impl PlayerController {
     }
 }
 
+// 以源 PCM 的采样帧为单位操作，缓冲区填满时保留当前块以便续写。
+fn seek_playback_pipeline(pipe: &mut PlaybackPipeline, target: Pts) -> Result<(), MediaError> {
+    let floor = Pts::from_millis(target.as_millis().saturating_sub(VIDEO_SYNC_TOLERANCE_MS));
+    pipe.seek_with_video_floor(target, floor)
+}
+
+fn queue_timed_audio(
+    chunk: &AudioPcmChunk,
+    origin: Pts,
+    queued_frames: &mut u64,
+    available: usize,
+    mut enqueue: impl FnMut(&[f32]) -> usize,
+) -> bool {
+    const SILENCE: [f32; 4096] = [0.0; 4096];
+    let channels = usize::from(chunk.channels);
+    if channels == 0 || chunk.sample_rate == 0 || !chunk.samples.len().is_multiple_of(channels) {
+        return true;
+    }
+
+    let offset = i128::from(chunk.pts.as_micros()) - i128::from(origin.as_micros());
+    let offset_samples = offset * i128::from(chunk.sample_rate);
+    let start_frame = if offset_samples < 0 {
+        offset_samples.div_euclid(1_000_000)
+    } else {
+        (offset_samples + 500_000) / 1_000_000
+    };
+    let mut remaining = available;
+    while i128::from(*queued_frames) < start_frame {
+        let gap = start_frame - i128::from(*queued_frames);
+        let frames = gap.min((remaining.min(SILENCE.len()) / channels) as i128) as usize;
+        if frames == 0 {
+            return false;
+        }
+        let padded = enqueue(&SILENCE[..frames * channels]);
+        if padded == 0 {
+            return false;
+        }
+        *queued_frames += (padded / channels) as u64;
+        remaining -= padded;
+    }
+
+    let skipped = (i128::from(*queued_frames) - start_frame)
+        .min((chunk.samples.len() / channels) as i128) as usize;
+    let samples = &chunk.samples[skipped * channels..];
+    let count = samples.len().min(remaining - remaining % channels);
+    let written = if count == 0 {
+        0
+    } else {
+        enqueue(&samples[..count])
+    };
+    *queued_frames += (written / channels) as u64;
+    written == samples.len()
+}
+
 #[cfg(test)]
 mod tests {
-    use aoidos_media::{HwAccelBackend, PixelFormat, Pts};
+    use std::{cell::Cell, rc::Rc};
+
+    use aoidos_media::{DemuxRole, MediaDecoder, MediaInfo, Pts};
+    #[cfg(not(feature = "native-media"))]
+    use aoidos_media::{HwAccelBackend, PixelFormat};
 
     use super::*;
+
+    #[test]
+    fn software_audio_drains_a_large_tick_with_reusable_bounded_scratch() {
+        let mut player = PlayerController::new();
+        player.clock.play();
+        let samples = vec![0.5; 9_600];
+        assert_eq!(player.audio.enqueue_samples(&samples), samples.len());
+
+        assert_eq!(
+            player.render_software_audio(i64::MAX),
+            SoftwareAudioFill::Partial
+        );
+        assert_eq!(player.pts_ms(), 100);
+        assert_eq!(player.software_audio_mix.len(), 4_096);
+        let scratch = player.software_audio_mix.as_ptr();
+
+        assert_eq!(
+            player.render_software_audio(i64::MAX),
+            SoftwareAudioFill::Empty
+        );
+        assert_eq!(player.pts_ms(), 100);
+        assert_eq!(player.audio.enqueue_samples(&[0.5; 96]), 96);
+        assert_eq!(player.render_software_audio(1), SoftwareAudioFill::Full);
+        assert_eq!(player.pts_ms(), 101);
+        assert_eq!(player.software_audio_mix.as_ptr(), scratch);
+    }
+
+    #[test]
+    fn software_clock_fills_the_partial_silent_tail_only_after_audio_ends() {
+        for (audio_finished, expected_pts_ms) in [(true, 300), (false, 10)] {
+            let mut player = PlayerController::new();
+            player.enable_background_decode();
+            player.clock.play();
+            assert_eq!(player.audio.enqueue_samples(&[0.5; 960]), 960);
+
+            player.advance_software_audio_clock(300, audio_finished);
+
+            assert_eq!(player.pts_ms(), expected_pts_ms);
+        }
+    }
+
+    #[test]
+    fn long_surround_gap_fills_available_capacity_in_one_tick() {
+        let chunk = AudioPcmChunk {
+            pts: Pts::from_millis(1_000),
+            sample_rate: 48_000,
+            channels: 6,
+            samples: vec![1.0; 6],
+        };
+        let mut queued = 0;
+        let available = 33 * 48 * 6;
+        let complete = queue_timed_audio(
+            &chunk,
+            Pts::from_millis(0),
+            &mut queued,
+            available,
+            |samples| {
+                assert!(samples.iter().all(|&sample| sample == 0.0));
+                samples.len()
+            },
+        );
+        assert!(!complete);
+        assert_eq!(queued, 33 * 48);
+    }
+
+    #[test]
+    fn decode_error_stops_playback_and_is_not_retried_until_open() {
+        struct BrokenDecoder {
+            info: MediaInfo,
+            attempts: Rc<Cell<usize>>,
+        }
+
+        impl MediaDecoder for BrokenDecoder {
+            fn info(&self) -> &MediaInfo {
+                &self.info
+            }
+            fn role(&self) -> DemuxRole {
+                DemuxRole::Playback
+            }
+            fn next_video_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
+                self.attempts.set(self.attempts.get() + 1);
+                Err(MediaError::DecodeFailed("示例解码失败".into()))
+            }
+            fn next_audio_chunk(&mut self) -> Result<Option<AudioPcmChunk>, MediaError> {
+                Ok(None)
+            }
+            fn seek(&mut self, _: Pts) -> Result<(), MediaError> {
+                Ok(())
+            }
+        }
+
+        let attempts = Rc::new(Cell::new(0));
+        let mut player = PlayerController::new();
+        player.pipeline = Some(PlaybackPipeline::from_decoders(
+            Box::new(BrokenDecoder {
+                info: MediaInfo {
+                    duration: None,
+                    video_streams: vec![],
+                    audio_streams: vec![],
+                    subtitle_streams: vec![],
+                },
+                attempts: Rc::clone(&attempts),
+            }),
+            None,
+            DualDemuxConfig::default(),
+        ));
+        player.clock.play();
+        let result = player.step_playback(33, 320, 180);
+        assert!(matches!(result, Err(ref error) if error.contains("示例解码失败")));
+        assert_eq!(
+            player.playback_error(),
+            result.as_ref().err().map(String::as_str)
+        );
+        assert_eq!(player.state(), PlaybackState::Stopped);
+        player.toggle_play_pause();
+        assert_eq!(player.state(), PlaybackState::Stopped);
+        assert!(matches!(player.step_playback(33, 320, 180), Ok(None)));
+        assert_eq!(attempts.get(), 1);
+
+        #[cfg(not(feature = "native-media"))]
+        {
+            player.open_video(PathBuf::from("sample.mkv"));
+            assert_eq!(player.playback_error(), None);
+            assert_eq!(player.state(), PlaybackState::Playing);
+        }
+    }
+
+    #[cfg(feature = "native-media")]
+    #[test]
+    fn missing_media_stops_native_playback() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("missing-video-for-test.mkv");
+        let mut player = PlayerController::new();
+        player.open_video(path.clone());
+        assert_eq!(player.current_video(), Some(&path));
+        assert_eq!(player.state(), PlaybackState::Stopped);
+        assert!(
+            player
+                .playback_error()
+                .is_some_and(|error| error.contains("播放失败"))
+        );
+        assert!(matches!(player.step_playback(33, 320, 180), Ok(None)));
+    }
+
+    #[test]
+    fn playback_audio_pads_gaps_and_retries_the_unqueued_suffix() {
+        let origin = Pts::from_millis(100);
+        let chunk = AudioPcmChunk {
+            pts: Pts::from_millis(102),
+            sample_rate: 1_000,
+            channels: 2,
+            samples: vec![1.0, -1.0, 0.5, -0.5],
+        };
+        let mut queued = 0;
+        let mut output = Vec::new();
+        let mut write = |samples: &[f32]| {
+            output.extend_from_slice(samples);
+            samples.len()
+        };
+        assert!(!queue_timed_audio(
+            &chunk,
+            origin,
+            &mut queued,
+            6,
+            &mut write
+        ));
+        assert_eq!(queued, 3);
+        assert!(queue_timed_audio(
+            &chunk,
+            origin,
+            &mut queued,
+            2,
+            &mut write
+        ));
+        assert_eq!(output, [0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.5, -0.5]);
+    }
 
     #[test]
     fn sub_command_routes_to_headless_cli_before_gui() {
@@ -447,6 +980,7 @@ mod tests {
         assert!(MAIN_SLINT_UI.contains("EchoMainWindow"));
     }
 
+    #[cfg(not(feature = "native-media"))]
     #[test]
     fn player_controller_coordinates_seek_subtitles_and_frame_presentation() {
         let mut player = PlayerController::new();
@@ -492,6 +1026,115 @@ mod tests {
 
     #[cfg(feature = "native-media")]
     #[test]
+    #[ignore = "需要原生 SDK 与 AOIDOS_PLAYBACK_SMOKE_DIR 中的 1080p H.264 和 HEVC 样片"]
+    fn native_playback_presents_frames_and_seeks() -> Result<(), Box<dyn std::error::Error>> {
+        verify_native_playback(&["h264", "hevc"])
+    }
+
+    #[cfg(feature = "native-media")]
+    #[test]
+    #[ignore = "需要支持软件 AV1 解码的原生 SDK 与 AOIDOS_PLAYBACK_SMOKE_DIR 中的 AV1 样片"]
+    fn native_playback_presents_av1_frames_and_seeks() -> Result<(), Box<dyn std::error::Error>> {
+        verify_native_playback(&["av1"])
+    }
+
+    #[cfg(feature = "native-media")]
+    fn verify_native_playback(codecs: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+        let fixtures = std::env::var_os("AOIDOS_PLAYBACK_SMOKE_DIR")
+            .map(PathBuf::from)
+            .ok_or("缺少 AOIDOS_PLAYBACK_SMOKE_DIR")?;
+
+        for codec in codecs {
+            let mut player = PlayerController::new();
+            player.open_video(fixtures.join(format!("{codec}.mkv")));
+            assert!(
+                player.pipeline_fallback_reason().is_none(),
+                "{codec} 应打开原生解码器"
+            );
+
+            let mut presented = 0;
+            for _ in 0..30 {
+                if let Some((width, height)) =
+                    player.step_playback_with(33, 320, 180, |_, frame, _| {
+                        Ok((frame.width, frame.height))
+                    })?
+                {
+                    assert_eq!((width, height), (1920, 1080), "{codec} 帧尺寸应与样片一致");
+                    presented += 1;
+                }
+            }
+            assert!(
+                presented >= 5,
+                "{codec} 应连续呈现视频帧，实际 {presented} 帧"
+            );
+            assert!(player.pts_ms() >= 700, "{codec} 播放时钟应连续推进");
+
+            player.seek_ms(250);
+            let frame_pts =
+                player.step_playback_with(0, 320, 180, |_, frame, _| Ok(frame.pts.as_millis()))?;
+            assert!(
+                frame_pts.is_some_and(|pts| (230..=400).contains(&pts)),
+                "{codec} 应展示 Seek 后的帧，实际 {frame_pts:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "native-media")]
+    #[test]
+    #[ignore = "需要正式 SDK 与 AOIDOS_PLAYBACK_SMOKE_DIR 中的 1080p 样片"]
+    fn native_background_playback_presents_and_seeks() -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::{Duration, Instant};
+
+        let fixtures = std::env::var_os("AOIDOS_PLAYBACK_SMOKE_DIR")
+            .map(PathBuf::from)
+            .ok_or("缺少 AOIDOS_PLAYBACK_SMOKE_DIR")?;
+        let mut player = PlayerController::new();
+        player.enable_background_decode();
+
+        for codec in ["h264", "hevc", "av1"] {
+            player.open_video(fixtures.join(format!("{codec}.mkv")));
+            assert_eq!(player.state(), PlaybackState::Playing);
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let mut played = 0;
+            while played < 5 && Instant::now() < deadline {
+                if let Some(size) = player.step_playback_with(33, 320, 180, |_, frame, _| {
+                    Ok((frame.width, frame.height))
+                })? {
+                    assert_eq!(size, (1920, 1080));
+                    played += 1;
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            assert_eq!(played, 5, "{codec} 后台解码应连续呈现画面");
+            assert!(player.pipeline_fallback_reason().is_none());
+
+            player.toggle_play_pause();
+            player.seek_ms(1_000);
+            player.seek_ms(250);
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let pts = loop {
+                if let Some(pts) = player
+                    .step_playback_with(0, 320, 180, |_, frame, _| Ok(frame.pts.as_millis()))?
+                {
+                    break pts;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{codec} 等待暂停 Seek 后首帧超时"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert!((230..=400).contains(&pts), "{codec} 最新 Seek 首帧为 {pts}");
+            assert_eq!(player.state(), PlaybackState::Paused);
+            assert_eq!(player.pts_ms(), 250);
+            assert!(!player.needs_playback_preview());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "native-media")]
+    #[test]
     #[ignore = "需要原生 SDK、已安装模型和 AOIDOS_SMOKE_MEDIA 指定的音视频样片"]
     fn native_live_subtitles_recover_after_seeks() -> Result<(), Box<dyn std::error::Error>> {
         use std::time::{Duration, Instant};
@@ -500,22 +1143,15 @@ mod tests {
             .map(PathBuf::from)
             .ok_or("缺少 AOIDOS_SMOKE_MEDIA")?;
         let mut player = PlayerController::new();
+        player.enable_background_decode();
         player.open_video(path);
-        assert!(
-            player.pipeline_fallback_reason().is_none(),
-            "必须使用原生媒体解复用器"
-        );
         player.toggle_play_pause();
-        for _ in 0..32 {
-            player.poll_live_subtitles();
-            std::thread::sleep(Duration::from_millis(2));
-        }
         player.seek_ms(1_000);
         player.seek_ms(7_000);
         let generation = player.seek_ms(4_000);
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            player.poll_live_subtitles();
+            let _ = player.step_playback_with(0, 320, 180, |_, _, _| Ok(()))?;
             if player.active_subtitles().iter().any(|subtitle| {
                 subtitle.generation == generation && subtitle.translated_text.is_some()
             }) {

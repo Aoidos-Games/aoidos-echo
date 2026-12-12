@@ -7,11 +7,11 @@
 | 领域 | 当前 / 规划依赖 | 约束与用途 |
 | --- | --- | --- |
 | 组织跨平台基础 | `aoidos-platform`（来自 `aoidos-kit`，已接入） | 默认纯标准库，提供可移植路径、目录包含边界、换行规范化与系统标准目录；按需为 `echo-models` 开启 `file-publication`（模型与 `.srt` 原子无覆盖发布），为 `echo-app` 开启 `crash-reporting`（原生崩溃处理器与 `crash-reports/` 落盘）。 |
-| UI 与桌面交互 | `slint` + `slint-build`（`default-features = false`，仅启用 `compat-1-2`、`backend-winit`、`renderer-femtovg`、`std`，已接入） | 仅 `echo-app` 使用，显式避开 Skia 与移动端后端以控制包体与构建复杂度；Linux 编译期需系统 `libfontconfig1-dev` 与 `libxkbcommon-dev`。 |
+| UI 与桌面交互 | [`slint` 与 `slint-build` 1.19.1](https://github.com/slint-ui/slint/releases/tag/v1.19.1) | `echo-app` 使用 winit、FemtoVG 和软件渲染后端。`gpu-rendering` 通过 Slint 1.19 的 `unstable-wgpu-30` 导入同一设备的纹理，因此版本范围限制在 1.19.x。Linux 系统依赖由 [CI APT 清单](../../.github/ci/linux-apt-packages.txt) 管理。 |
 | 媒体与特效字幕 | `aoidos-media`（来自 `aoidos-kit`，已接入） | 仅 `echo-media` 使用；所有 FFmpeg（LGPL）与 `libass`（ISC）的纯 C FFI 与 `unsafe` 封装收敛在 `aoidos-kit`（预生成 `bindgen` / 薄 `extern "C"`，不使用 `cxx`），`aoidos-echo` 保持纯安全 Rust 且无需本机 `libclang`/C++ 编译器。 |
-| 音频输出 | `cpal`、`ringbuf`（规划，待任务 005 补齐硬件输出） | 仅 `echo-audio` 使用，维护音频主同步时钟；Linux 启用 `cpal` 前需确认 `alsa-lib-devel` / `libasound2-dev`。 |
-| GPU 渲染 | `wgpu`（规划，待任务 005/008 接入零拷贝纹理桥接） | 仅 `echo-render` 使用，承载 NV12/P010 WGSL 管线与纹理上传。 |
-| 模型下载 | 系统 `curl`、[`sha2` 0.10.9](https://docs.rs/crate/sha2/0.10.9) | `echo-models` 复用 SDK 下载采用的 `curl`，以 `sha2` 流式校验模型文件。关闭 `sha2` 默认 feature，无额外原生链接库，上游 MSRV 为 Rust 1.41，采用 MIT 或 Apache-2.0。下载行为由本地 HTTP 断线续传和摘要不匹配用例覆盖。 |
+| 音频输出 | [`cpal` 0.18.2](https://docs.rs/cpal/0.18.2/cpal/)、[`ringbuf` 0.6.0](https://docs.rs/ringbuf/0.6.0/ringbuf/) | `echo-audio` 的 `device-output` 适配器独占这两项依赖，通过安全 SPSC 队列向设备回调传递 PCM。两者采用 MIT 或 Apache-2.0。CPAL 的 ALSA 构建最低支持 Rust 1.85，Linux 编译需 `alsa-lib-devel` 或 `libasound2-dev`。 |
+| GPU 渲染 | [`wgpu` 30](https://docs.rs/wgpu/30.0.2/wgpu/) | `echo-app` 在 Slint 桌面适配器内执行 WGSL 合成并导入输出纹理，与 Slint 共用 wgpu 30 版本和设备。`echo-render` 提供软件合成与帧同步逻辑。wgpu 支持 Vulkan、Metal、DX12，采用 MIT 或 Apache-2.0。 |
+| 归档与模型下载 | 系统 `curl`、`aoidos-platform::FileLock`、[`sha2` 0.11.3](https://docs.rs/crate/sha2/0.11.3) | SDK 下载复用 Kit 的文件锁。模型下载在释放句柄前显式解锁，以支持并行启动进程时的无等待重试。`xtask` 通过 `aoidos-xtask` 的 `download` feature 校验 SDK 归档，与 `echo-models` 使用同一版本的 `sha2`。关闭 `sha2` 默认 feature，无额外原生链接库，上游 MSRV 为 Rust 1.88，采用 MIT 或 Apache-2.0。归档和模型的校验、模型断线续传均有回归覆盖。 |
 | 推理文本帧与术语表 | `serde`、`serde_json` | `echo-inference` 使用工作区已锁定版本，将 JSON 帧转换成字幕与翻译请求类型。两者采用 MIT 或 Apache-2.0，无原生库链接。 |
 | SDK 清单 | `toml` | `xtask` 使用工作区已锁定版本读取 SDK 产物和摘要，启用解析功能。采用 MIT 或 Apache-2.0，无原生库链接。 |
 | 指纹与持久化 | `blake3`、`rusqlite`（WAL，规划，见任务 007） | 用于快速文件指纹与 SQLite 字幕区间缓存。 |

@@ -1,56 +1,56 @@
 # aoidos-sdk 预编译产物锁定清单（由 cargo xtask fetch-sdk 校验并消费）
-# 对应 Release：https://github.com/Aoidos-Games/aoidos-sdk/releases/tag/v0.1.2
-sdk_version = "0.1.2"
+# 对应 Release：https://github.com/Aoidos-Games/aoidos-sdk/releases/tag/v0.1.3
+sdk_version = "0.1.3"
 abi_major = 1
 
 [media.linux-x64]
 filename = "aoidos-sdk-media-linux-x64.tar.gz"
-sha256 = "c3df12837623e318225fda8c6adcadeae8009fca306e25a40864c77629fd7230"
+sha256 = "ed3f1c2081ec4ce20631dd5ecede5f9d7f01c3f3d03831e494bba3182cb0612d"
 
 [media.macos-arm64]
 filename = "aoidos-sdk-media-macos-arm64.tar.gz"
-sha256 = "c3ae54df4f9f021898f6921ed62c72cf67bc4d8ee22b23c74118d1bc3f35a6be"
+sha256 = "259ed64210e6ad561b0c33ed002da472e414a588b226dd96557a897202cf5111"
 
 [media.win-x64]
 filename = "aoidos-sdk-media-win-x64.zip"
-sha256 = "56e01e204f83c9baa293d0336095775dfb5dee5c031caf3182e23bf66ad677bb"
+sha256 = "14a436d05ba04eba4bb3a87446e88338be576e94790366c0b3e3be19866acb88"
 
 [ggml.linux-x64]
 filename = "aoidos-sdk-ggml-linux-x64.tar.gz"
-sha256 = "cc2f6edca4cabde82f97245a3c214d7718fcabbd04bd5f289886a7fde1f841c9"
+sha256 = "daf64a4a3fab896b5f51df02ec3a26263905f285f76a1a9dd4fcf8b93ba9ab4c"
 
 [ggml.macos-arm64]
 filename = "aoidos-sdk-ggml-macos-arm64.tar.gz"
-sha256 = "4817f83aa7e9586d0d04e35ee469e71e50c52320ba0ff314709628fe2eab2318"
+sha256 = "d7c128cbaff50e2d279079420d7e8eca4d7965693338dfc884dc431f133452d4"
 
 [ggml.win-x64]
 filename = "aoidos-sdk-ggml-win-x64.zip"
-sha256 = "a2849ea9e82756a4f4211b5a24e4078742a3dba44c27599df3041a1391f81894"
+sha256 = "f21e8042bde31d5a7c4e748113809488fcdc569e2d876b690be591ced0df95c9"
 
 [asr-worker.linux-x64]
 filename = "aoidos-sdk-asr-worker-linux-x64.tar.gz"
-sha256 = "0b11220cfc84330aaf9b6e55f33dbfb723f293cedddcfdd4e7c621ed331772fa"
+sha256 = "b38990df35e3d4daa62ac57fd9a33685246743910b225e78ed7cf03cb87530b1"
 
 [asr-worker.macos-arm64]
 filename = "aoidos-sdk-asr-worker-macos-arm64.tar.gz"
-sha256 = "b2e1a3e9de921134021cc8a6a551f291b13b740919120661bc603618bc67f9e6"
+sha256 = "f7a77a6b56a118c85cedae7f7c88ff6bf161610966a4fb8fd0fff46baab280c3"
 
 [asr-worker.win-x64]
 filename = "aoidos-sdk-asr-worker-win-x64.zip"
-sha256 = "89d1c04d386c71b7a019c98e4466b2d0794d2ffffc76e640a1274201fcdb12ae"
+sha256 = "35af12713d7e4f6ee9ec3ff0b3cb13aa4c0a699fb5d0f6f776c9c2e6d47ebade"
 
 [llm-worker.linux-x64]
 filename = "aoidos-sdk-llm-worker-linux-x64.tar.gz"
-sha256 = "2e737b86be906c0366407cd77cad37eee50267ecd6c081a46f88a1343363a1f4"
+sha256 = "cd429c027f9f588fb8e8b7e1f4cd39ca9d1527e01cea826683705bf7b41d70e8"
 
 [llm-worker.macos-arm64]
 filename = "aoidos-sdk-llm-worker-macos-arm64.tar.gz"
-sha256 = "db2f5f7d5eb680aeef49a1f8c4a0ade79a03cb7012b7e9b9c786ea5b6fb54191"
+sha256 = "3cd84ad1c6d22abe822ecbc8c41bb91a66a3d2ef194a3adf1710a5220fe25f90"
 
 [llm-worker.win-x64]
 filename = "aoidos-sdk-llm-worker-win-x64.zip"
-sha256 = "2ca8b8369d71b0474d06c0350eb5f2d2d842a99933e7bea0547c01510b22a855"
+sha256 = "e141276de856c73edbf96f38a843735e70041da891d23cfbfe8ea101cce04de9"
 
 [ggml-cuda.linux-x64]
 filename = "aoidos-sdk-ggml-cuda-linux-x64.tar.gz"
-sha256 = "fa2225bd2f5905c287571dc4bebe3cb95d100ffb038fb0b3d454136fa1871381"
+sha256 = "5de1f43cbd165b7c0efcfcf58ddd5ec29b2823cd3e4cac1b95f7ad2739658402"

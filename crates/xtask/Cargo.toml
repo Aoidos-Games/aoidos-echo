@@ -19,7 +19,7 @@ path = "../../.githooks/hooks.rs"
 [dependencies]
 aoidos-media.workspace = true
 aoidos-platform.workspace = true
-aoidos-xtask.workspace = true
+aoidos-xtask = { workspace = true, features = ["download"] }
 toml = "1.2.3"
 
 [lints]

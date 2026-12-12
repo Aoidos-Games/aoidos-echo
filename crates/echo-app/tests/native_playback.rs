@@ -1,0 +1,170 @@
+//! 使用正式 SDK 媒体库验证桌面控制器的后台解码、定位与恢复。
+
+#![cfg(all(feature = "native-media", not(miri)))]
+
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use aoidos_media::{
+    DemuxRole, FfmpegDecoder, HwAccelBackend, HwAccelPolicy, MediaDecoder, PixelFormat,
+};
+use echo_app::PlayerController;
+use echo_core::PlaybackState;
+use echo_render::ComposedRgbaFrame;
+
+#[derive(Clone, Copy)]
+struct Clip {
+    name: &'static str,
+    size: (u32, u32),
+    dominant_channel: usize,
+}
+
+const H264: Clip = Clip {
+    name: "h264.mkv",
+    size: (96, 64),
+    dominant_channel: 0,
+};
+const HEVC: Clip = Clip {
+    name: "hevc.mkv",
+    size: (80, 64),
+    dominant_channel: 2,
+};
+const AV1: Clip = Clip {
+    name: "av1.mkv",
+    size: (64, 48),
+    dominant_channel: 1,
+};
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(name)
+}
+
+fn step(
+    player: &mut PlayerController,
+    elapsed_ms: i64,
+) -> Result<Option<ComposedRgbaFrame>, String> {
+    player.step_playback_with(elapsed_ms, 2, 2, |composer, frame, overlay| {
+        assert_eq!(frame.backend, HwAccelBackend::Software);
+        assert_eq!(frame.format, PixelFormat::Rgba8);
+        composer.compose(frame, overlay)
+    })
+}
+
+fn wait_for_preview(player: &mut PlayerController) -> Result<ComposedRgbaFrame, String> {
+    let deadline = Instant::now() + OPEN_TIMEOUT;
+    loop {
+        if let Some(frame) = step(player, 0)? {
+            return Ok(frame);
+        }
+        if Instant::now() >= deadline {
+            return Err("等待原生后台解码的预览帧超时".into());
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn assert_preview(clip: Clip, frame: &ComposedRgbaFrame, pts_ms: i64) {
+    assert_eq!((frame.width, frame.height), clip.size, "{}", clip.name);
+    assert_eq!(frame.pts.as_millis(), pts_ms, "{}", clip.name);
+    assert_eq!(frame.rgba.len(), (clip.size.0 * clip.size.1 * 4) as usize);
+    let center = ((clip.size.1 / 2) * clip.size.0 + clip.size.0 / 2) as usize * 4;
+    let pixel = &frame.rgba[center..center + 4];
+    assert_eq!(pixel[3], 255, "{}", clip.name);
+    let dominant = pixel[clip.dominant_channel];
+    for (channel, &value) in pixel[..3].iter().enumerate() {
+        if channel != clip.dominant_channel {
+            assert!(
+                dominant > value.saturating_add(64),
+                "{} 的中心像素为 {pixel:?}",
+                clip.name
+            );
+        }
+    }
+}
+
+#[test]
+fn native_background_playback_steps_with_pcm_and_keeps_latest_paused_seek()
+-> Result<(), Box<dyn std::error::Error>> {
+    for clip in [H264, HEVC, AV1] {
+        let path = fixture(clip.name);
+        let mut audio =
+            FfmpegDecoder::open(&path, DemuxRole::AiPrefetch, HwAccelPolicy::software_only())?;
+        let first = audio.next_audio_chunk()?.ok_or("原生库没有解出 PCM")?;
+        assert_eq!(
+            (first.sample_rate, first.channels, first.pts.as_millis()),
+            (8_000, 1, 0)
+        );
+        assert!(first.samples.iter().any(|sample| sample.abs() > 0.05));
+
+        let mut player = PlayerController::new();
+        player.enable_background_decode();
+        player.open_video(path);
+        assert_preview(clip, &wait_for_preview(&mut player)?, 0);
+        assert!(player.pipeline_fallback_reason().is_none(), "{}", clip.name);
+        assert_eq!(player.state(), PlaybackState::Playing);
+        for (elapsed_ms, expected_pts) in [(100, 100), (400, 500)] {
+            let frame = step(&mut player, elapsed_ms)?.ok_or("播放步进没有呈现目标帧")?;
+            assert_preview(clip, &frame, expected_pts);
+            assert_eq!(player.pts_ms(), expected_pts, "{}", clip.name);
+        }
+
+        // 音轨在 525 ms 结束，同一次刷新仍须用软时钟走完剩余时间。
+        let _ = step(&mut player, 125)?;
+        assert_eq!(player.pts_ms(), 625, "{}", clip.name);
+
+        player.toggle_play_pause();
+        assert_eq!(player.state(), PlaybackState::Paused);
+        let old_generation = player.seek_ms(1_300);
+        let newer_generation = player.seek_ms(200);
+        let latest_generation = player.seek_ms(1_000);
+        assert!(old_generation < newer_generation && newer_generation < latest_generation);
+        assert!(player.needs_playback_preview());
+        assert_preview(clip, &wait_for_preview(&mut player)?, 1_000);
+        assert_eq!(player.state(), PlaybackState::Paused);
+        assert_eq!(player.pts_ms(), 1_000);
+        assert!(!player.needs_playback_preview());
+    }
+    Ok(())
+}
+
+#[test]
+fn native_background_playback_switches_media_and_recovers_from_invalid_input()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut player = PlayerController::new();
+    player.enable_background_decode();
+    player.open_video(fixture(H264.name));
+    assert_preview(H264, &wait_for_preview(&mut player)?, 0);
+    player.seek_ms(1_300);
+    player.open_video(fixture(HEVC.name));
+    assert_preview(HEVC, &wait_for_preview(&mut player)?, 0);
+    assert_eq!(player.pts_ms(), 0);
+
+    player.open_video(fixture("invalid.mkv"));
+    let Err(error) = wait_for_preview(&mut player) else {
+        return Err("无效容器必须停止原生播放".into());
+    };
+    assert_eq!(player.state(), PlaybackState::Stopped);
+    assert_eq!(player.playback_error(), Some(error.as_str()));
+    assert!(!player.needs_playback_preview());
+    assert!(step(&mut player, 100)?.is_none());
+
+    player.open_video(fixture(AV1.name));
+    assert_preview(AV1, &wait_for_preview(&mut player)?, 0);
+    assert_eq!(player.state(), PlaybackState::Playing);
+    assert!(player.playback_error().is_none());
+
+    // 关闭解码仍可能在途的控制器，再以新实例打开同一文件。
+    player.seek_ms(1_300);
+    drop(player);
+    let mut reopened = PlayerController::new();
+    reopened.enable_background_decode();
+    reopened.open_video(fixture(AV1.name));
+    assert_preview(AV1, &wait_for_preview(&mut reopened)?, 0);
+    assert_eq!(reopened.pts_ms(), 0);
+    Ok(())
+}

@@ -6,7 +6,7 @@
 //!   [`SyntheticMediaDecoder`]，确保上层播放主循环、音频主时钟与字幕同步链路全量可验证。
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use aoidos_media::{
@@ -15,6 +15,7 @@ use aoidos_media::{
 };
 use echo_core::AudioMasterClock;
 
+use crate::background_playback::{BackgroundPlayback, DecodedPlayback, ReadCapacity};
 use crate::{DualDemuxConfig, prepare_asr_audio};
 
 /// 管线单次拉帧统计。
@@ -168,14 +169,63 @@ impl MediaDecoder for SyntheticMediaDecoder {
     }
 }
 
+enum PlaybackSource {
+    Synchronous(Box<dyn MediaDecoder>),
+    Background(Box<BackgroundPlayback>),
+}
+
+// 每批只扫描一段定位前滚帧，给共享解复用器的另一条轨道留出读取机会。
+const SEEK_VIDEO_READS_PER_BATCH: usize = 32;
+const SEEK_AUDIO_READS_PER_BATCH: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct SeekPreroll {
+    video_floor: Option<Pts>,
+    audio_floor: Option<Pts>,
+}
+
+impl SeekPreroll {
+    pub(crate) fn new(target: Pts, video_floor: Option<Pts>) -> Self {
+        Self {
+            video_floor,
+            audio_floor: video_floor.map(|_| target),
+        }
+    }
+
+    fn discard_audio(&mut self, chunk: &AudioPcmChunk) -> bool {
+        let Some(floor) = self.audio_floor else {
+            return false;
+        };
+        let channels = usize::from(chunk.channels);
+        if channels == 0
+            || chunk.sample_rate == 0
+            || chunk.samples.is_empty()
+            || !chunk.samples.len().is_multiple_of(channels)
+        {
+            return false;
+        }
+
+        // 只丢弃在定位点或之前结束的整块音频，保留与定位点相交的 PCM。
+        let frames = (chunk.samples.len() / channels) as i128;
+        let until_floor_us = i128::from(floor.as_micros()) - i128::from(chunk.pts.as_micros());
+        if frames * 1_000_000 <= until_floor_us * i128::from(chunk.sample_rate) {
+            return true;
+        }
+        self.audio_floor = None;
+        false
+    }
+}
+
 /// 双解复用器播放与 AI 预读调度管线。
 pub struct PlaybackPipeline {
     config: DualDemuxConfig,
     bounds: QueueBounds,
-    playback_decoder: Box<dyn MediaDecoder>,
+    playback: PlaybackSource,
     prefetch_decoder: Option<Box<dyn MediaDecoder>>,
     video_queue: VecDeque<VideoFrame>,
     audio_queue: VecDeque<AudioPcmChunk>,
+    video_eof: bool,
+    audio_eof: bool,
     asr_queue: VecDeque<AudioPcmChunk>,
     asr_eof: bool,
     last_prefetch_ms: i64,
@@ -191,25 +241,58 @@ impl PlaybackPipeline {
         prefetch_decoder: Option<Box<dyn MediaDecoder>>,
         config: DualDemuxConfig,
     ) -> Self {
-        let active_backend = config
-            .playback_hw_policy
-            .fallback_order()
-            .first()
-            .copied()
-            .unwrap_or(HwAccelBackend::Software);
+        Self::new(
+            PlaybackSource::Synchronous(playback_decoder),
+            prefetch_decoder,
+            config,
+        )
+    }
+
+    fn new(
+        playback: PlaybackSource,
+        prefetch_decoder: Option<Box<dyn MediaDecoder>>,
+        config: DualDemuxConfig,
+    ) -> Self {
         Self {
             config,
             bounds: QueueBounds::default(),
-            playback_decoder,
+            playback,
             prefetch_decoder,
             video_queue: VecDeque::new(),
             audio_queue: VecDeque::new(),
+            video_eof: false,
+            audio_eof: false,
             asr_queue: VecDeque::new(),
             asr_eof: false,
             last_prefetch_ms: 0,
-            active_backend,
+            // 只有解码后的帧能证实所用后端，探测优先级不能用作运行状态。
+            active_backend: HwAccelBackend::Software,
             fallback_reason: None,
         }
+    }
+
+    /// 在独立线程打开主播放解复用器。调用方用 `pump_playback` 获取元数据和解码结果。
+    pub fn open_background(path: PathBuf, config: DualDemuxConfig) -> Result<Self, MediaError> {
+        let worker_config = config.clone();
+        Self::with_background_opener(config, move || Self::open_playback(&path, worker_config))
+    }
+
+    fn with_background_opener(
+        config: DualDemuxConfig,
+        open: impl FnOnce() -> Result<Self, MediaError> + Send + 'static,
+    ) -> Result<Self, MediaError> {
+        let source = BackgroundPlayback::spawn(open)?;
+        Ok(Self::new(
+            PlaybackSource::Background(Box::new(source)),
+            None,
+            config,
+        ))
+    }
+
+    /// 后台媒体元数据尚未由 `pump_playback` 接收。
+    #[must_use]
+    pub fn is_opening(&self) -> bool {
+        matches!(&self.playback, PlaybackSource::Background(source) if source.is_opening())
     }
 
     /// 优先尝试使用 `aoidos-media::FfmpegDecoder` 打开本地媒体文件；
@@ -243,18 +326,17 @@ impl PlaybackPipeline {
                     ))),
                     config,
                 );
-                pipe.active_backend = HwAccelBackend::Software;
                 pipe.fallback_reason = Some(err.to_string());
                 pipe
             }
         }
     }
 
-    /// 仅打开主播放解复用器，AI 预读由后台任务独立管理。
-    #[must_use]
-    pub fn open_playback_or_fallback(path: &Path, config: DualDemuxConfig) -> Self {
+    /// 打开主播放解复用器，AI 预读由后台任务独立管理。无原生功能的构建使用演示解码器。
+    pub fn open_playback(path: &Path, config: DualDemuxConfig) -> Result<Self, MediaError> {
         match FfmpegDecoder::open(path, DemuxRole::Playback, config.playback_hw_policy.clone()) {
-            Ok(playback) => Self::from_decoders(Box::new(playback), None, config),
+            Ok(playback) => Ok(Self::from_decoders(Box::new(playback), None, config)),
+            Err(err) if cfg!(feature = "native-media") => Err(err),
             Err(err) => {
                 let mut pipe = Self::from_decoders(
                     Box::new(SyntheticMediaDecoder::new(
@@ -266,16 +348,18 @@ impl PlaybackPipeline {
                     None,
                     config,
                 );
-                pipe.active_backend = HwAccelBackend::Software;
                 pipe.fallback_reason = Some(err.to_string());
-                pipe
+                Ok(pipe)
             }
         }
     }
 
     #[must_use]
     pub fn info(&self) -> &MediaInfo {
-        self.playback_decoder.info()
+        match &self.playback {
+            PlaybackSource::Synchronous(decoder) => decoder.info(),
+            PlaybackSource::Background(source) => source.info(),
+        }
     }
 
     #[must_use]
@@ -285,7 +369,10 @@ impl PlaybackPipeline {
 
     #[must_use]
     pub fn fallback_reason(&self) -> Option<&str> {
-        self.fallback_reason.as_deref()
+        match &self.playback {
+            PlaybackSource::Synchronous(_) => self.fallback_reason.as_deref(),
+            PlaybackSource::Background(source) => source.fallback_reason(),
+        }
     }
 
     #[must_use]
@@ -303,40 +390,126 @@ impl PlaybackPipeline {
         self.asr_queue.len()
     }
 
-    /// 从主播放解复用器拉取视频帧与音频块，直至达到有界队列上限或到达 EOF。
+    /// 拉取视频帧与音频块直至队列上限或 EOF。后台模式仅接收就绪结果并请求补帧。
     pub fn pump_playback(&mut self) -> Result<PumpStats, MediaError> {
-        let mut stats = PumpStats::default();
-        let mut video_eof = false;
-        let mut audio_eof = false;
+        if let PlaybackSource::Background(source) = &mut self.playback {
+            let mut stats = PumpStats::default();
+            if let Some(mut batch) = source.receive()? {
+                stats.video_frames_queued = batch.video.len();
+                stats.audio_chunks_queued = batch.audio.len();
+                if let Some(frame) = batch.video.back() {
+                    self.active_backend = frame.backend;
+                }
+                self.video_queue.append(&mut batch.video);
+                self.audio_queue.append(&mut batch.audio);
+                self.video_eof = batch.video_eof;
+                self.audio_eof = batch.audio_eof;
+            }
+            source.request(ReadCapacity {
+                video: if self.video_eof {
+                    0
+                } else {
+                    self.bounds
+                        .max_video_frames
+                        .saturating_sub(self.video_queue.len())
+                },
+                audio: if self.audio_eof {
+                    0
+                } else {
+                    self.bounds
+                        .max_audio_chunks
+                        .saturating_sub(self.audio_queue.len())
+                },
+            })?;
+            stats.reached_eof = self.video_eof && self.audio_eof;
+            return Ok(stats);
+        }
+        self.read_until(
+            ReadCapacity {
+                video: self.bounds.max_video_frames,
+                audio: self.bounds.max_audio_chunks,
+            },
+            &mut SeekPreroll::default(),
+            || true,
+        )
+    }
 
-        while self.video_queue.len() < self.bounds.max_video_frames {
-            match self.playback_decoder.next_video_frame()? {
+    pub(crate) fn read_background_batch(
+        &mut self,
+        capacity: ReadCapacity,
+        preroll: &mut SeekPreroll,
+        is_current: impl Fn() -> bool,
+    ) -> Result<DecodedPlayback, MediaError> {
+        let result = self.read_until(capacity, preroll, is_current);
+        let video = std::mem::take(&mut self.video_queue);
+        let audio = std::mem::take(&mut self.audio_queue);
+        result?;
+        Ok(DecodedPlayback {
+            video,
+            audio,
+            video_eof: self.video_eof,
+            audio_eof: self.audio_eof,
+        })
+    }
+
+    fn read_until(
+        &mut self,
+        capacity: ReadCapacity,
+        preroll: &mut SeekPreroll,
+        is_current: impl Fn() -> bool,
+    ) -> Result<PumpStats, MediaError> {
+        let PlaybackSource::Synchronous(decoder) = &mut self.playback else {
+            unreachable!("后台读取须持有同步解码器");
+        };
+        let mut stats = PumpStats::default();
+        let video_reads = if preroll.video_floor.is_some() {
+            SEEK_VIDEO_READS_PER_BATCH
+        } else {
+            capacity.video
+        };
+        for _ in 0..video_reads {
+            if self.video_eof || self.video_queue.len() >= capacity.video || !is_current() {
+                break;
+            }
+            match decoder.next_video_frame()? {
+                Some(frame) if preroll.video_floor.is_some_and(|floor| frame.pts < floor) => {}
                 Some(frame) => {
                     self.active_backend = frame.backend;
                     self.video_queue.push_back(frame);
                     stats.video_frames_queued += 1;
+                    if preroll.video_floor.take().is_some() {
+                        // 立即交付定位后的首帧，后续批次再填充播放队列。
+                        return Ok(stats);
+                    }
                 }
                 None => {
-                    video_eof = true;
-                    break;
+                    self.video_eof = true;
                 }
             }
         }
 
-        while self.audio_queue.len() < self.bounds.max_audio_chunks {
-            match self.playback_decoder.next_audio_chunk()? {
+        let audio_reads = if preroll.audio_floor.is_some() {
+            SEEK_AUDIO_READS_PER_BATCH
+        } else {
+            capacity.audio
+        };
+        for _ in 0..audio_reads {
+            if self.audio_eof || self.audio_queue.len() >= capacity.audio || !is_current() {
+                break;
+            }
+            match decoder.next_audio_chunk()? {
+                Some(chunk) if preroll.discard_audio(&chunk) => {}
                 Some(chunk) => {
                     self.audio_queue.push_back(chunk);
                     stats.audio_chunks_queued += 1;
                 }
                 None => {
-                    audio_eof = true;
-                    break;
+                    self.audio_eof = true;
                 }
             }
         }
 
-        stats.reached_eof = video_eof && audio_eof;
+        stats.reached_eof = self.video_eof && self.audio_eof;
         Ok(stats)
     }
 
@@ -356,7 +529,7 @@ impl PlaybackPipeline {
             match prefetch.next_audio_chunk()? {
                 Some(chunk) => {
                     let pts_ms = chunk.pts.as_millis();
-                    let asr_chunk = prepare_asr_audio(&chunk)?;
+                    let asr_chunk = prepare_asr_audio(chunk)?;
                     self.last_prefetch_ms = self.last_prefetch_ms.max(pts_ms);
                     self.asr_queue.push_back(asr_chunk);
                     queued += 1;
@@ -389,6 +562,18 @@ impl PlaybackPipeline {
         self.audio_queue.pop_front()
     }
 
+    /// 视频解码已结束，预取的视频帧已全部取出。
+    #[must_use]
+    pub fn video_finished(&self) -> bool {
+        self.video_eof && self.video_queue.is_empty()
+    }
+
+    /// 音频解码已结束，预取的音频块已全部取出。
+    #[must_use]
+    pub fn audio_finished(&self) -> bool {
+        self.audio_eof && self.audio_queue.is_empty()
+    }
+
     pub fn pop_asr_chunk(&mut self) -> Option<AudioPcmChunk> {
         self.asr_queue.pop_front()
     }
@@ -399,14 +584,39 @@ impl PlaybackPipeline {
         (self.asr_eof || self.prefetch_decoder.is_none()) && self.asr_queue.is_empty()
     }
 
-    /// 响应 Seek：清空全部待消费队列，并同步定位主播放与 AI 预读两个解复用器。
+    /// 清空全部待消费队列。后台播放只提交最新定位请求，同步模式立即定位解复用器。
     pub fn seek(&mut self, target: Pts) -> Result<(), MediaError> {
+        self.seek_impl(target, None)
+    }
+
+    /// 定位后台播放，直接从满足视频预览下界的帧开始交付。同步模式按定位点解复用。
+    pub fn seek_with_video_floor(
+        &mut self,
+        target: Pts,
+        video_floor: Pts,
+    ) -> Result<(), MediaError> {
+        self.seek_impl(target, Some(video_floor))
+    }
+
+    fn seek_impl(&mut self, target: Pts, video_floor: Option<Pts>) -> Result<(), MediaError> {
         self.video_queue.clear();
         self.audio_queue.clear();
+        self.video_eof = false;
+        self.audio_eof = false;
         self.asr_queue.clear();
         self.asr_eof = false;
         self.last_prefetch_ms = target.as_millis().max(0);
-        let playback_result = self.playback_decoder.seek(target);
+        let playback_result = match &mut self.playback {
+            PlaybackSource::Synchronous(decoder) => decoder.seek(target),
+            PlaybackSource::Background(source) => {
+                source.seek(target, video_floor);
+                let capacity = ReadCapacity {
+                    video: self.bounds.max_video_frames,
+                    audio: self.bounds.max_audio_chunks,
+                };
+                source.request(capacity)
+            }
+        };
         let prefetch_result = self
             .prefetch_decoder
             .as_mut()
@@ -421,6 +631,250 @@ impl PlaybackPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(miri))]
+    mod background {
+        use std::sync::mpsc::{self, Receiver, Sender};
+        use std::time::Instant;
+
+        use super::*;
+
+        const TIMEOUT: Duration = Duration::from_secs(3);
+
+        fn wait_for(
+            pipeline: &mut PlaybackPipeline,
+            ready: impl Fn(&PlaybackPipeline) -> bool,
+        ) -> Result<(), MediaError> {
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                pipeline.pump_playback()?;
+                if ready(pipeline) {
+                    return Ok(());
+                }
+                assert!(Instant::now() < deadline, "等待后台解码结果超时");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        struct GateDecoder {
+            inner: SyntheticMediaDecoder,
+            first_read: Option<(Sender<()>, Receiver<()>)>,
+            seeks: Sender<Pts>,
+            seek_lands_on_first_keyframe: bool,
+            dropped: Option<Sender<()>>,
+        }
+
+        impl Drop for GateDecoder {
+            fn drop(&mut self) {
+                if let Some(dropped) = self.dropped.take() {
+                    let _ = dropped.send(());
+                }
+            }
+        }
+
+        impl MediaDecoder for GateDecoder {
+            fn info(&self) -> &MediaInfo {
+                self.inner.info()
+            }
+
+            fn role(&self) -> DemuxRole {
+                self.inner.role()
+            }
+
+            fn next_video_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
+                if let Some((started, release)) = self.first_read.take() {
+                    let _ = started.send(());
+                    let _ = release.recv_timeout(TIMEOUT);
+                    return Err(MediaError::DecodeFailed("旧代际解码错误".into()));
+                }
+                self.inner.next_video_frame()
+            }
+
+            fn next_audio_chunk(&mut self) -> Result<Option<AudioPcmChunk>, MediaError> {
+                self.inner.next_audio_chunk()
+            }
+
+            fn seek(&mut self, target: Pts) -> Result<(), MediaError> {
+                let _ = self.seeks.send(target);
+                self.inner.seek(if self.seek_lands_on_first_keyframe {
+                    Pts::ZERO
+                } else {
+                    target
+                })
+            }
+        }
+
+        #[test]
+        fn open_and_decode_do_not_block_and_latest_seek_discards_stale_error()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let (allow_open, open_gate) = mpsc::channel();
+            let (reading, first_read) = mpsc::channel();
+            let (allow_decode, read_gate) = mpsc::channel();
+            let (seeks, seek_events) = mpsc::channel();
+            let mut pipeline =
+                PlaybackPipeline::with_background_opener(DualDemuxConfig::default(), move || {
+                    open_gate
+                        .recv_timeout(TIMEOUT)
+                        .map_err(|_| MediaError::DecodeFailed("等待打开媒体许可超时".into()))?;
+                    Ok(PlaybackPipeline::from_decoders(
+                        Box::new(GateDecoder {
+                            inner: SyntheticMediaDecoder::new(DemuxRole::Playback, 8, 8, 1_000),
+                            first_read: Some((reading, read_gate)),
+                            seeks,
+                            seek_lands_on_first_keyframe: false,
+                            dropped: None,
+                        }),
+                        None,
+                        DualDemuxConfig::default(),
+                    ))
+                })?;
+
+            assert!(pipeline.is_opening());
+            assert!(pipeline.info().video_streams.is_empty());
+            assert_eq!(pipeline.pump_playback()?, PumpStats::default());
+            allow_open.send(())?;
+            wait_for(&mut pipeline, |pipeline| !pipeline.is_opening())?;
+            assert_eq!(pipeline.info().video_streams[0].width, 8);
+            first_read.recv_timeout(TIMEOUT)?;
+            assert_eq!(pipeline.pump_playback()?, PumpStats::default());
+            assert!(!pipeline.audio_finished());
+            assert!(!pipeline.video_finished());
+            pipeline.seek(Pts::from_millis(250))?;
+            pipeline.seek(Pts::from_millis(750))?;
+            assert!(seek_events.try_recv().is_err(), "应等待在途解码结束");
+            allow_decode.send(())?;
+            wait_for(&mut pipeline, |pipeline| pipeline.video_queue_len() > 0)?;
+            let expected = Pts::from_millis(750);
+            assert_eq!(seek_events.recv_timeout(TIMEOUT)?, expected);
+            assert!(seek_events.try_recv().is_err(), "只应执行最后的 Seek");
+            assert_eq!(
+                pipeline.peek_video_frame().map(|frame| frame.pts),
+                Some(expected)
+            );
+            assert_eq!(
+                pipeline.peek_audio_chunk().map(|chunk| chunk.pts),
+                Some(expected)
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn dropping_playback_releases_the_decoder_after_an_in_flight_read()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let (reading, first_read) = mpsc::channel();
+            let (allow_decode, read_gate) = mpsc::channel();
+            let (seeks, _) = mpsc::channel();
+            let (notify_drop, dropped) = mpsc::channel();
+            let mut pipeline =
+                PlaybackPipeline::with_background_opener(DualDemuxConfig::default(), move || {
+                    Ok(PlaybackPipeline::from_decoders(
+                        Box::new(GateDecoder {
+                            inner: SyntheticMediaDecoder::new(DemuxRole::Playback, 8, 8, 1_000),
+                            first_read: Some((reading, read_gate)),
+                            seeks,
+                            seek_lands_on_first_keyframe: false,
+                            dropped: Some(notify_drop),
+                        }),
+                        None,
+                        DualDemuxConfig::default(),
+                    ))
+                })?;
+
+            wait_for(&mut pipeline, |pipeline| !pipeline.is_opening())?;
+            first_read.recv_timeout(TIMEOUT)?;
+            drop(pipeline);
+            assert!(
+                matches!(dropped.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "关闭控制器应在解码调用返回前完成"
+            );
+            allow_decode.send(())?;
+            dropped.recv_timeout(TIMEOUT)?;
+            Ok(())
+        }
+
+        #[test]
+        fn background_seek_skips_keyframe_preroll_and_preserves_overlapping_audio()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let (seeks, seek_events) = mpsc::channel();
+            let mut pipeline =
+                PlaybackPipeline::with_background_opener(DualDemuxConfig::default(), move || {
+                    Ok(PlaybackPipeline::from_decoders(
+                        Box::new(GateDecoder {
+                            inner: SyntheticMediaDecoder::new(DemuxRole::Playback, 8, 8, 2_000),
+                            first_read: None,
+                            seeks,
+                            seek_lands_on_first_keyframe: true,
+                            dropped: None,
+                        }),
+                        None,
+                        DualDemuxConfig::default(),
+                    ))
+                })?;
+
+            let target = Pts::from_millis(1_347);
+            pipeline.seek_with_video_floor(target, Pts::from_millis(1_327))?;
+            wait_for(&mut pipeline, |pipeline| pipeline.video_queue_len() > 0)?;
+            assert_eq!(seek_events.recv_timeout(TIMEOUT)?, target);
+            assert_eq!(pipeline.video_queue_len(), 1);
+            assert_eq!(
+                pipeline.peek_video_frame().map(|frame| frame.pts),
+                Some(Pts::from_millis(1_353))
+            );
+            assert!(!pipeline.audio_finished());
+
+            wait_for(&mut pipeline, |pipeline| pipeline.audio_queue_len() > 0)?;
+            assert_eq!(
+                pipeline.peek_audio_chunk().map(|chunk| chunk.pts),
+                Some(Pts::from_millis(1_340))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn background_fills_only_available_space_and_tracks_eof_after_drain()
+        -> Result<(), MediaError> {
+            let mut pipeline =
+                PlaybackPipeline::with_background_opener(DualDemuxConfig::default(), || {
+                    Ok(PlaybackPipeline::from_decoders(
+                        Box::new(SyntheticMediaDecoder::new(DemuxRole::Playback, 8, 8, 1_000)),
+                        None,
+                        DualDemuxConfig::default(),
+                    ))
+                })?;
+            let bounds = QueueBounds::default();
+            let queues_full = |pipeline: &PlaybackPipeline| {
+                assert!(pipeline.video_queue_len() <= bounds.max_video_frames);
+                assert!(pipeline.audio_queue_len() <= bounds.max_audio_chunks);
+                pipeline.video_queue_len() == bounds.max_video_frames
+                    && pipeline.audio_queue_len() == bounds.max_audio_chunks
+            };
+            wait_for(&mut pipeline, queues_full)?;
+            assert!(pipeline.pop_video_frame().is_some());
+            assert!(pipeline.pop_audio_chunk().is_some());
+            wait_for(&mut pipeline, queues_full)?;
+
+            pipeline.seek(Pts::from_millis(980))?;
+            assert_eq!(pipeline.video_queue_len(), 0);
+            assert_eq!(pipeline.audio_queue_len(), 0);
+            wait_for(&mut pipeline, |pipeline| {
+                pipeline.video_queue_len() == 1 && pipeline.audio_queue_len() == 1
+            })?;
+            assert!(!pipeline.video_finished());
+            assert!(!pipeline.audio_finished());
+            assert_eq!(
+                pipeline.pop_video_frame().map(|frame| frame.pts),
+                Some(Pts::from_millis(980))
+            );
+            assert_eq!(
+                pipeline.pop_audio_chunk().map(|chunk| chunk.pts),
+                Some(Pts::from_millis(980))
+            );
+            assert!(pipeline.video_finished());
+            assert!(pipeline.audio_finished());
+            assert!(pipeline.pump_playback()?.reached_eof);
+            Ok(())
+        }
+    }
 
     #[test]
     fn pipeline_falls_back_gracefully_and_pumps_bounded_queues() {

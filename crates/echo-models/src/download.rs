@@ -1,6 +1,6 @@
 //! 使用系统 `curl` 续传模型权重，按锁定的字节长度和 SHA-256 校验后再发布。
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -236,7 +236,11 @@ fn verify_file(path: &Path, size: u64, spec: &ModelSpec) -> Result<(), DownloadE
         }
         hash.update(&buffer[..count]);
     }
-    let actual = format!("{:x}", hash.finalize());
+    let digest = hash.finalize();
+    let mut actual = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(actual, "{byte:02x}");
+    }
     if !actual.eq_ignore_ascii_case(&spec.sha256) {
         return Err(DownloadError::DigestMismatch {
             expected: spec.sha256.clone(),
