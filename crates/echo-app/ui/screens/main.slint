@@ -1,15 +1,18 @@
 // 桌面播放器的自绘窗口壳、视频画布与空闲欢迎页。
 
 import { EchoTheme } from "../tokens.slint";
+import { EchoPlatformWindow } from "@echo-platform";
 export { EchoTheme } from "../tokens.slint";
 import { EchoRoundedClip } from "../atoms/rounded_clip.slint";
 import { EchoTopBar } from "../components/top_bar.slint";
 import { EchoSubtitleOverlay } from "../components/subtitle_overlay.slint";
 import { EchoControlBar } from "../components/control_bar.slint";
 import { WelcomePanel, RecentMediaRow } from "../components/welcome.slint";
+import { EchoSettingsPanel, SettingsLabels, SettingsModelRow } from "../components/settings_panel.slint";
+export { SettingsLabels, SettingsModelRow } from "../components/settings_panel.slint";
 export { RecentMediaRow } from "../components/welcome.slint";
 
-export component EchoMainWindow inherits Window {
+export component EchoMainWindow inherits EchoPlatformWindow {
     title: "Aoidos Echo";
     icon: @image-url("../assets/echo-mark.svg");
     preferred-width: EchoTheme.window-preferred-width;
@@ -23,7 +26,7 @@ export component EchoMainWindow inherits Window {
 
     in-out property <image> video-frame;
     in-out property <string> media-title: "No media loaded";
-    in-out property <string> status-badge: "Offline AI · Ready";
+    in-out property <string> status-badge: "Waiting for playback";
     in-out property <bool> inference-degraded: false;
     in-out property <string> state-playing-label: "Playing";
     in-out property <string> state-paused-label: "Ready · Press Play";
@@ -33,7 +36,7 @@ export component EchoMainWindow inherits Window {
     in-out property <string> seek-forward-label: "+10s";
     in-out property <string> sound-label: "Unmute";
     in-out property <string> muted-label: "Mute";
-    in-out property <string> locale-label: "EN";
+    in property <int> locale-index: 0;
 
     // 欢迎页与文件打开 API 由播放器控制层提供数据与文件选择器。
     in-out property <bool> has-media: false;
@@ -49,7 +52,6 @@ export component EchoMainWindow inherits Window {
     in-out property <string> open-error: "";
     in-out property <string> fullscreen-label: "Toggle fullscreen";
     in-out property <string> change-rate-label: "Change playback speed";
-    in-out property <string> change-language-label: "Change language";
     in-out property <string> minimize-label: "Minimize window";
     in-out property <string> maximize-label: "Maximize or restore window";
     in-out property <string> close-label: "Close window";
@@ -60,7 +62,14 @@ export component EchoMainWindow inherits Window {
     in-out property <string> current-time-label: "00:00:00";
     in-out property <string> primary-subtitle: "";
     in-out property <string> secondary-subtitle: "";
-    in-out property <bool> controls-visible: true;
+    in-out property <bool> settings-open: false;
+    in-out property <bool> auto-hide-controls: true;
+    in property <SettingsLabels> settings-labels;
+    in property <[SettingsModelRow]> settings-asr-models;
+    in property <[SettingsModelRow]> settings-llm-models;
+    in property <string> settings-message;
+    out property <bool> controls-visible: !root.has-media || !root.is-playing
+        || !root.auto-hide-controls || root.pointer-active || root.settings-open;
     in-out property <bool> pointer-active: true;
     in-out property <bool> composited-window: false;
     in-out property <bool> native-titlebar-controls: false;
@@ -74,13 +83,23 @@ export component EchoMainWindow inherits Window {
     callback seek-relative(int);
     callback cycle-rate();
     callback toggle-mute();
-    callback cycle-locale();
+    callback select-locale(int);
+    callback open-settings();
+    callback dismiss-settings();
+    callback reveal-controls();
+    callback toggle-auto-hide();
+    callback download-model(string);
+    callback select-model(string);
+    callback reset-model(bool);
     callback open-media();
     callback open-recent(int);
     callback toggle-fullscreen();
     callback minimize-window();
     callback toggle-maximize-window();
     callback close-window();
+
+    settings-menu-title: root.settings-labels.title + "…";
+    activate-settings-menu => { root.open-settings(); }
 
     Rectangle {
         width: 100%;
@@ -123,25 +142,20 @@ export component EchoMainWindow inherits Window {
             y: 0px;
             width: 100%;
             window-radius: root.window-radius;
-            opacity: !root.is-playing || root.pointer-active ? 1 : 0;
-            active: !root.is-playing || root.pointer-active;
+            opacity: root.controls-visible ? 1 : 0;
+            active: root.controls-visible && !root.settings-open;
             animate opacity { duration: EchoTheme.motion-normal; }
             media-title: root.has-media ? root.media-title : "";
             brand-mark: root.icon;
-            change-language-label: root.change-language-label;
+            settings-label: root.settings-labels.title;
             minimize-label: root.minimize-label;
             maximize-label: root.maximize-label;
             close-label: root.close-label;
-            status-badge: root.status-badge;
-            inference-degraded: root.inference-degraded;
-            locale-label: root.locale-label;
-            open-label: root.open-label;
             native-titlebar-controls: root.native-titlebar-controls;
             native-left-inset: root.native-left-inset > 0px ? root.native-left-inset : root.safe-area-insets.left;
             window-buttons-left: root.window-buttons-left;
             window-buttons-right: root.window-buttons-right;
-            cycle-locale => { root.cycle-locale(); }
-            open-media => { root.open-media(); }
+            open-settings => { root.open-settings(); }
             minimize-window => { root.minimize-window(); }
             toggle-maximize-window => { root.toggle-maximize-window(); }
             close-window => { root.close-window(); }
@@ -172,7 +186,10 @@ export component EchoMainWindow inherits Window {
             controls-visible: root.controls-visible;
         }
 
-        if root.has-media && root.controls-visible : EchoControlBar {
+        if root.has-media : EchoControlBar {
+            opacity: root.controls-visible ? 1 : 0;
+            active: root.controls-visible && !root.settings-open;
+            animate opacity { duration: EchoTheme.motion-normal; }
             y: parent.height - EchoTheme.controlbar-height;
             width: 100%;
             is-playing: root.is-playing;
@@ -192,6 +209,26 @@ export component EchoMainWindow inherits Window {
             cycle-rate => { root.cycle-rate(); }
             toggle-mute => { root.toggle-mute(); }
             toggle-fullscreen => { root.toggle-fullscreen(); }
+        }
+
+        if root.settings-open : EchoSettingsPanel {
+            width: 100%;
+            height: 100%;
+            labels: root.settings-labels;
+            asr-models: root.settings-asr-models;
+            llm-models: root.settings-llm-models;
+            auto-hide: root.auto-hide-controls;
+            locale-index: root.locale-index;
+            window-radius: root.window-radius;
+            message: root.settings-message;
+            status-badge: root.status-badge;
+            inference-degraded: root.inference-degraded;
+            dismiss => { root.dismiss-settings(); }
+            select-locale(index) => { root.select-locale(index); }
+            toggle-auto-hide => { root.toggle-auto-hide(); }
+            download-model(id) => { root.download-model(id); }
+            select-model(id) => { root.select-model(id); }
+            reset-model(asr) => { root.reset-model(asr); }
         }
     }
 }

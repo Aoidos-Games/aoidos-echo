@@ -6,11 +6,7 @@ import { EchoIconButton } from "../atoms/icon_button.slint";
 
 export component EchoTopBar inherits Rectangle {
     in property <string> media-title: "Aoidos Echo";
-    in property <string> status-badge: "Offline AI · Ready";
-    in property <bool> inference-degraded: false;
-    in property <string> locale-label: "EN";
-    in property <string> open-label: "Open video";
-    in property <string> change-language-label: "Change language";
+    in property <string> settings-label: "Settings";
     in property <string> minimize-label: "Minimize window";
     in property <string> maximize-label: "Maximize or restore window";
     in property <string> close-label: "Close window";
@@ -22,8 +18,7 @@ export component EchoTopBar inherits Rectangle {
     in property <[string]> window-buttons-left: [];
     in property <[string]> window-buttons-right: [];
 
-    callback cycle-locale();
-    callback open-media();
+    callback open-settings();
     callback minimize-window();
     callback toggle-maximize-window();
     callback close-window();
@@ -105,64 +100,15 @@ export component EchoTopBar inherits Rectangle {
                     horizontal-stretch: 1;
                 }
 
-                HorizontalLayout {
+                    HorizontalLayout {
                     spacing: EchoTheme.space-xs + EchoTheme.space-xxs / 2;
                     alignment: end;
-                    EchoIconButton {
-                        width: EchoTheme.topbar-open-width;
+                    if !root.native-titlebar-controls : EchoIconButton {
                         height: EchoTheme.compact-control-size;
-                        icon-name: "open";
-                        hint: root.open-label;
+                        icon-name: "settings";
+                        hint: root.settings-label;
                         enabled: root.active;
-                        clicked => { root.open-media(); }
-                    }
-
-                    Rectangle {
-                        width: EchoTheme.locale-width;
-                        height: EchoTheme.compact-control-size;
-                        border-radius: EchoTheme.radius-xs;
-                        background: EchoTheme.surface-pill;
-                        border-width: EchoTheme.border-width;
-                        border-color: EchoTheme.border-soft;
-                        Text {
-                            text: root.locale-label;
-                            color: EchoTheme.text-body;
-                        font-size: EchoTheme.font-caption;
-                            font-weight: 700;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        accessible-role: button;
-                        accessible-label: root.change-language-label;
-                        accessible-action-default => { if root.active { root.cycle-locale(); } }
-                        TouchArea { enabled: root.active; clicked => { root.cycle-locale(); } }
-                        Tooltip { text: @markdown("\{root.change-language-label}"); }
-                    }
-
-                    Rectangle {
-                        width: EchoTheme.status-width;
-                        height: EchoTheme.status-height;
-                        border-radius: EchoTheme.status-height / 2;
-                        background: root.inference-degraded ? EchoTheme.surface-warning : #14251f;
-                        border-width: EchoTheme.border-width;
-                        border-color: #a5e8d522;
-                        HorizontalLayout {
-                            padding-left: EchoTheme.space-sm;
-                            spacing: EchoTheme.space-xs;
-                            Rectangle {
-                                width: EchoTheme.status-dot-size;
-                                height: EchoTheme.status-dot-size;
-                                border-radius: EchoTheme.status-dot-size / 2;
-                            background: root.inference-degraded ? EchoTheme.accent-warning : EchoTheme.accent-ready;
-                            }
-                            Text {
-                                text: root.status-badge;
-                                color: root.inference-degraded ? EchoTheme.accent-warning : EchoTheme.accent-ready;
-                                font-size: EchoTheme.font-caption;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                        }
+                        clicked => { root.open-settings(); }
                     }
 
                     HorizontalLayout {

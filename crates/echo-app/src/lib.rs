@@ -84,6 +84,8 @@ pub struct PlayerController {
     preview_pending: bool,
     playback_error: Option<String>,
     inference_status: Option<String>,
+    asr_model_override: Option<PathBuf>,
+    llm_model_override: Option<PathBuf>,
     subtitles: SubtitleIndex,
     file_subtitles: Vec<SubtitleSegment>,
     live_inference: Option<LiveInference>,
@@ -119,6 +121,8 @@ impl PlayerController {
             preview_pending: false,
             playback_error: None,
             inference_status: None,
+            asr_model_override: None,
+            llm_model_override: None,
             subtitles: SubtitleIndex::new(),
             file_subtitles: Vec::new(),
             live_inference: None,
@@ -138,6 +142,12 @@ impl PlayerController {
     /// 将后续打开的桌面媒体交给独立解码线程。
     pub fn enable_background_decode(&mut self) {
         self.background_decode = true;
+    }
+
+    /// 覆盖后续媒体会话使用的模型路径；`None` 保留环境变量与自动发现优先级。
+    pub fn set_model_paths(&mut self, asr: Option<PathBuf>, llm: Option<PathBuf>) {
+        self.asr_model_override = asr;
+        self.llm_model_override = llm;
     }
 
     /// 即使暂停，也需要接收打开结果或呈现 Seek 后的首帧。
@@ -244,6 +254,8 @@ impl PlayerController {
                 path.to_path_buf(),
                 self.clock.generation(),
                 self.clock.pts_ms(),
+                self.asr_model_override.clone(),
+                self.llm_model_override.clone(),
             ) {
                 Ok(inference) => self.live_inference = Some(inference),
                 Err(error) => {
@@ -836,6 +848,21 @@ mod tests {
     use aoidos_media::{HwAccelBackend, PixelFormat};
 
     use super::*;
+
+    #[test]
+    fn model_path_overrides_are_retained_for_later_video_opens() {
+        let mut player = PlayerController::new();
+        let asr = PathBuf::from("models/asr.gguf");
+        let llm = PathBuf::from("models/llm.gguf");
+        player.set_model_paths(Some(asr.clone()), Some(llm.clone()));
+
+        assert_eq!(player.asr_model_override, Some(asr));
+        assert_eq!(player.llm_model_override, Some(llm));
+
+        player.set_model_paths(None, None);
+        assert_eq!(player.asr_model_override, None);
+        assert_eq!(player.llm_model_override, None);
+    }
 
     #[test]
     fn software_audio_drains_a_large_tick_with_reusable_bounded_scratch() {

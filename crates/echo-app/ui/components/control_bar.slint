@@ -4,6 +4,7 @@ import { EchoTheme } from "../tokens.slint";
 import { EchoIconButton } from "../atoms/icon_button.slint";
 
 export component EchoControlBar inherits Rectangle {
+    in property <bool> active: true;
     in property <bool> is-playing: false;
     in property <bool> is-muted: false;
     in property <string> play-label: "Play";
@@ -35,14 +36,33 @@ export component EchoControlBar inherits Rectangle {
         border-width: EchoTheme.border-width;
         border-color: EchoTheme.border-soft;
 
-        VerticalLayout {
-            alignment: center;
+        Rectangle {
+            width: 100%;
+            height: EchoTheme.primary-control-height;
+
+            Text {
+                x: EchoTheme.space-md;
+                width: 96px;
+                height: 100%;
+                text: root.current-time-label;
+                color: EchoTheme.text-body;
+                font-size: EchoTheme.font-body;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
 
             HorizontalLayout {
+                x: (parent.width - EchoTheme.control-size * 2 - EchoTheme.play-button-width - 2 * EchoTheme.space-sm) / 2;
+                width: EchoTheme.control-size * 2 + EchoTheme.play-button-width + 2 * EchoTheme.space-sm;
                 height: EchoTheme.primary-control-height;
-                padding-left: EchoTheme.space-md;
-                padding-right: EchoTheme.space-md;
                 spacing: EchoTheme.space-sm;
+
+                EchoIconButton {
+                    icon-name: "rewind";
+                    hint: root.seek-back-label;
+                    enabled: root.active;
+                    clicked => { if root.active { root.seek-relative(-10000); } }
+                }
 
                 EchoIconButton {
                     width: EchoTheme.play-button-width;
@@ -50,30 +70,23 @@ export component EchoControlBar inherits Rectangle {
                     primary: true;
                     icon-name: root.is-playing ? "pause" : "play";
                     hint: root.is-playing ? root.pause-label : root.play-label;
-                    clicked => { root.toggle-play(); }
-                }
-
-                EchoIconButton {
-                    icon-name: "rewind";
-                    hint: root.seek-back-label;
-                    clicked => { root.seek-relative(-10000); }
+                    enabled: root.active;
+                    clicked => { if root.active { root.toggle-play(); } }
                 }
 
                 EchoIconButton {
                     icon-name: "forward";
                     hint: root.seek-forward-label;
-                    clicked => { root.seek-relative(10000); }
+                    enabled: root.active;
+                    clicked => { if root.active { root.seek-relative(10000); } }
                 }
+            }
 
-                Text {
-                    text: root.current-time-label;
-                    color: EchoTheme.text-body;
-                    font-size: EchoTheme.font-body;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                }
-
-                Rectangle { horizontal-stretch: 1; }
+            HorizontalLayout {
+                x: parent.width - self.width - EchoTheme.space-md;
+                width: EchoTheme.rate-button-width + EchoTheme.control-size * 2 + 2 * EchoTheme.space-sm;
+                height: EchoTheme.primary-control-height;
+                spacing: EchoTheme.space-sm;
 
                 Rectangle {
                     width: EchoTheme.rate-button-width;
@@ -81,8 +94,9 @@ export component EchoControlBar inherits Rectangle {
                     border-radius: EchoTheme.radius-sm;
                     background: pace.has-hover ? EchoTheme.surface-card-raised : EchoTheme.surface-card;
                     accessible-role: button;
+                    accessible-enabled: root.active;
                     accessible-label: root.change-rate-label + " " + root.rate-label;
-                    accessible-action-default => { root.cycle-rate(); }
+                    accessible-action-default => { if root.active { root.cycle-rate(); } }
                     Text {
                         text: root.rate-label;
                         color: EchoTheme.text-body;
@@ -91,20 +105,22 @@ export component EchoControlBar inherits Rectangle {
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
-                    pace := TouchArea { clicked => { root.cycle-rate(); } }
+                    pace := TouchArea { enabled: root.active; clicked => { if root.active { root.cycle-rate(); } } }
                     Tooltip { text: @markdown("\{root.change-rate-label}"); }
                 }
 
                 EchoIconButton {
                     icon-name: root.is-muted ? "mute" : "volume";
                     hint: root.is-muted ? root.sound-label : root.muted-label;
-                    clicked => { root.toggle-mute(); }
+                    enabled: root.active;
+                    clicked => { if root.active { root.toggle-mute(); } }
                 }
 
                 EchoIconButton {
                     icon-name: "fullscreen";
                     hint: root.fullscreen-label;
-                    clicked => { root.toggle-fullscreen(); }
+                    enabled: root.active;
+                    clicked => { if root.active { root.toggle-fullscreen(); } }
                 }
             }
         }

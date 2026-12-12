@@ -1,0 +1,5 @@
+// Linux 和 Windows 由共用标题栏提供设置入口。
+export component EchoPlatformWindow inherits Window {
+    in property <string> settings-menu-title;
+    callback activate-settings-menu();
+}
