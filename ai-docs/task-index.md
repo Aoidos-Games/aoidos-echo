@@ -32,3 +32,4 @@
 | 008 | [Slint 视觉设计系统与原生毛玻璃窗口壳](task/008-slint-design-system-and-window-chrome.md) | `ready` | 005 | `tokens.slint` 视觉体系、SVG 图标库与无边框毛玻璃窗口壳 |
 | 009 | [Slint 影院级播控交互、时间轴预览与交互式双语字幕](task/009-slint-playback-controls-and-interactive-subtitles.md) | `planned` | 008 | 自动隐藏播控栏、字幕区间时间轴、快捷键 OSD 与交互式双语字幕 |
 | 010 | [Slint 抽屉面板（模型中心、术语表、播放列表）与三端发版打包](task/010-slint-drawers-model-center-and-packaging.md) | `planned` | 006、007、009 | 滑出式抽屉（播放列表/模型中心/术语表）与三端打包发布 |
+| 011 | [多核播放与推理调度](task/011-multicore-playback-and-inference.md) | `in-progress` | 005、006 | 后台解码与有界队列、跨组件 CPU 预算、可复现的播放与推理基准 |

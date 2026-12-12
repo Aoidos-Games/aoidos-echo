@@ -11,6 +11,7 @@ use aoidos_platform::host::HOST_OS;
 use echo_core::AudioMasterClock;
 
 pub mod asr_prefetch;
+mod background_playback;
 pub mod pipeline;
 
 pub use asr_prefetch::BackgroundAsrPrefetch;
@@ -51,8 +52,8 @@ impl DualDemuxConfig {
 }
 
 /// 将解码后的音频块转换为 `aoidos-asr-worker` 要求的 16kHz Mono `f32` PCM。
-pub fn prepare_asr_audio(chunk: &AudioPcmChunk) -> Result<AudioPcmChunk, MediaError> {
-    chunk.to_asr_pcm_16k_mono()
+pub fn prepare_asr_audio(chunk: AudioPcmChunk) -> Result<AudioPcmChunk, MediaError> {
+    chunk.into_asr_pcm_16k_mono()
 }
 
 /// 连续的 16 kHz 单声道样本与其媒体时间轴起点。
@@ -191,7 +192,7 @@ impl AsrAudioReader {
     /// 返回下一个 16 kHz 音频窗口，直到读完整条音轨。
     pub fn next_batch(&mut self) -> Result<Option<AsrAudioBatch>, MediaError> {
         while let Some(chunk) = self.decoder.next_audio_chunk()? {
-            if let Some(batch) = self.batcher.push(prepare_asr_audio(&chunk)?) {
+            if let Some(batch) = self.batcher.push(prepare_asr_audio(chunk)?) {
                 return Ok(Some(batch));
             }
         }
@@ -458,7 +459,7 @@ mod tests {
             channels: 2,
             samples: vec![0.5, 0.5, 0.5, 0.5],
         };
-        let asr = match prepare_asr_audio(&chunk) {
+        let asr = match prepare_asr_audio(chunk) {
             Ok(v) => v,
             Err(err) => panic!("音频预处理失败：{err}"),
         };

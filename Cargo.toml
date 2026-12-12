@@ -22,9 +22,9 @@ license = "GPL-3.0-only"
 repository = "https://github.com/Aoidos-Games/aoidos-echo"
 
 [workspace.dependencies]
-aoidos-platform = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "edb5323" }
-aoidos-media = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "edb5323" }
-aoidos-xtask = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "edb5323" }
+aoidos-platform = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "6c104716a54823c30ac54a31d78c3cff9ee44ad0" }
+aoidos-media = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "6c104716a54823c30ac54a31d78c3cff9ee44ad0" }
+aoidos-xtask = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "6c104716a54823c30ac54a31d78c3cff9ee44ad0" }
 
 [workspace.lints.rust]
 # aoidos-echo 永久保持纯安全 Rust、零裸 FFI；所有媒体纯 C FFI 收口在 aoidos-kit::aoidos-media

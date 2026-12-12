@@ -80,6 +80,11 @@ impl AudioMasterClock {
         }
     }
 
+    /// 停止播放并保留最后的呈现位置。
+    pub fn stop(&mut self) {
+        self.state = PlaybackState::Stopped;
+    }
+
     /// 设置倍速并钳位到 `[0.25, 4.0]`。
     pub fn set_playback_rate(&mut self, rate: f32) {
         if rate.is_finite() {

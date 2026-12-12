@@ -11,8 +11,14 @@ description = "aoidos-echo 桌面端主程序组合根（支持 sub 无头分发
 name = "aoidos-echo"
 path = "src/main.rs"
 
+[[example]]
+name = "playback_benchmark"
+required-features = ["native-media"]
+
 [features]
-default = []
+default = ["device-output", "gpu-rendering"]
+device-output = ["echo-audio/device-output"]
+gpu-rendering = ["slint/renderer-femtovg-wgpu", "slint/unstable-wgpu-30"]
 # 启用 aoidos-sdk 原生 FFmpeg (LGPL) 与 libass (ISC) 动态库链接
 native-media = ["echo-cli/native-media", "echo-media/native-media"]
 
@@ -27,10 +33,10 @@ echo-ipc = { path = "../echo-ipc" }
 echo-media = { path = "../echo-media" }
 echo-models = { path = "../echo-models" }
 echo-render = { path = "../echo-render" }
-slint = { version = "1.16", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-femtovg", "std"] }
+slint = { version = "~1.19.1", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "std"] }
 
 [build-dependencies]
-slint-build = "1.16"
+slint-build = "~1.19.1"
 
 [lints.rust]
 # 仅放行 slint::include_modules!() 生成模块内部的 unsafe，第一方业务代码保持零 unsafe

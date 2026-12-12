@@ -201,7 +201,7 @@ fn run_worker(
             wait_for_target_advance(&control, generation, target_ms);
             continue;
         }
-        match prepare_asr_audio(&chunk) {
+        match prepare_asr_audio(chunk) {
             Ok(chunk) => {
                 if let Some(batch) = batcher.push(chunk)
                     && !publish(&control, generation, Ok(batch))

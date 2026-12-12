@@ -9,6 +9,12 @@ description = "aoidos-echo 音频输出适配层：固定容量环形缓冲、�
 
 [dependencies]
 echo-core = { path = "../echo-core" }
+cpal = { version = "0.18.2", optional = true }
+ringbuf = { version = "0.6.0", optional = true }
+
+[features]
+default = []
+device-output = ["dep:cpal", "dep:ringbuf"]
 
 [lints]
 workspace = true

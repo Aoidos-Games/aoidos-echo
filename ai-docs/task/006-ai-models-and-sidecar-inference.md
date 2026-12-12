@@ -64,4 +64,4 @@ Hy-MT2 两个镜像地址采用 ModelScope 的 `Tencent-Hunyuan` 命名空间。
 
 Linux 已实测模型下载与真实推理。Windows 和 macOS 的硬件推理待实机验证。主播放流的硬件设备输出见[任务 005 的验收记录](005-native-media-playback-loop.md#验收与验证)。
 
-SDK 锁定为已发布的 0.1.2，ABI 主版本为 1。CI 校验全套正式归档，并在 Linux 加载原生媒体桥及运行两个真实 Worker 的冒烟检查。[SDK 0.1.2 正式发布](https://github.com/Aoidos-Games/aoidos-sdk/releases/tag/v0.1.2) · [Linux/macOS 发布归档](https://github.com/Aoidos-Games/aoidos-sdk/actions/runs/48863648127) · [Windows Vulkan 发布归档](https://github.com/Aoidos-Games/aoidos-sdk/actions/runs/48933955334)
+本任务在已发布的 SDK 0.1.2、ABI 主版本 1 上完成验收。CI 校验全套正式归档，并在 Linux 加载原生媒体桥及运行两个真实 Worker 的冒烟检查。[SDK 0.1.2 正式发布](https://github.com/Aoidos-Games/aoidos-sdk/releases/tag/v0.1.2) · [Linux/macOS 发布归档](https://github.com/Aoidos-Games/aoidos-sdk/actions/runs/48863648127) · [Windows Vulkan 发布归档](https://github.com/Aoidos-Games/aoidos-sdk/actions/runs/48933955334)

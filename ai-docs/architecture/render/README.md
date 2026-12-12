@@ -13,6 +13,7 @@
 
 ## 视频帧通路
 
+- **当前桌面通路**：Slint 1.19.1 的 FemtoVG WGPU 后端与视频合成共享设备及队列。桌面适配器将 WGSL 合成后的 RGBA 纹理直接交给 Slint，保留 `FrameComposer` 软件回退。自动后端启动失败时，在新进程中以 Slint 软件后端重试一次。SDK v0.1.3 的原生 FFmpeg 桥输出软件 RGBA8，NV12/P010 着色器目前通过离屏测试验收。
 - **首版通路（通用稳定）**：硬解后经 `av_hwframe_transfer_data` 将 `NV12` / `P010` 帧读回系统内存，通过 `wgpu::Queue::write_texture` 上传至 Y/UV 纹理，在 WGSL Fragment Shader 中完成色彩空间转换（BT.709 / BT.2020）并与 `libass` RGBA 叠加纹理合成，将输出纹理桥接至 Slint 图像控件渲染。
 - **后续演进（显存零拷贝）**：在通用通路稳定后，按平台逐步引入显存零拷贝导入（Windows `ID3D11Texture2D`、Linux `DMA-BUF`、macOS `IOSurface`），保持 `echo-render` 对外帧提交流程不变。
 
