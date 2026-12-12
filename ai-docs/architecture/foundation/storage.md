@@ -15,6 +15,7 @@ Linux 仅接受绝对路径的 XDG 目录变量。未设置或设置为相对路
 | 离线字幕缓存 | 缓存根下的 `subtitles.sqlite3` | 记录文件和任务指纹、已识别时间区间、原文及译文。SQLite 可在同目录创建 `subtitles.sqlite3-wal` 和 `subtitles.sqlite3-shm`。备份时关闭正在使用缓存的 Echo 进程，或使用 SQLite 备份接口。 |
 | 模型与未完成下载 | 缓存根下的 `models/` | 下载暂存和锁在模型目录的 `.downloads/` 中。设置 `AOIDOS_MODELS_DIR` 可覆盖默认模型目录。下载命令的 `--dir` 优先。 |
 | 桌面设置 | 配置根下的 `settings.json` 及 `settings.lock` | 持锁合并改动并原子替换，保存界面语言、播控显隐偏好、字幕原声与翻译目标语言及选定的内置 ASR 和翻译模型 ID。模型文件仍由模型目录管理。损坏或不兼容的设置使用默认值。 |
+| 播放列表 | 缓存根下的 `playlist.json` | 原子替换保存媒体路径和队列顺序。启动和查看列表时移除已不存在的文件路径。多个实例分别维护各自的队列，重启后恢复最近一次成功保存的队列。 |
 | 最近播放 | 数据根下的 `recent-media.json` 及 `recent-media.lock` | 保存最多五个媒体路径，后台写入使用独立锁文件。 |
 | 原生崩溃日志 | 缓存根下的 `crash-logs/aoidos-echo-crash-<pid>.log` | 桌面进程崩溃时由 Kit 写入本地文件。Sidecar 日志经 `stderr` 传回宿主，IPC 层保留最近的日志行供诊断。 |
 | 生成的 SRT | 输入视频的同级目录 | CLI 默认生成 `<视频名>.srt`。桌面完整任务的导出使用 `<视频名>.<语言>.srt`。已有文件时依次尝试 `.aoidos.srt`、`.aoidos.2.srt` 等名称。媒体目录无法写入时，已提交的字幕仍可从数据库恢复。 |

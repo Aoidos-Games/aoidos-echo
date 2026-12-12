@@ -31,6 +31,7 @@ component EchoRipples inherits Rectangle {
 }
 
 component RecentVideoRow inherits Rectangle {
+    in property <bool> active: true;
     in property <string> title;
     in property <string> folder;
     in property <string> path;
@@ -46,7 +47,8 @@ component RecentVideoRow inherits Rectangle {
     accessible-role: button;
     accessible-id: "recent-media-" + root.item-index.to-string-unlocalized();
     accessible-label: root.title + ", " + root.path;
-    accessible-action-default => { root.selected(root.item-index); }
+    accessible-enabled: root.active;
+    accessible-action-default => { if root.active { root.selected(root.item-index); } }
     Tooltip { text: @markdown("\{root.path}"); }
 
     VerticalLayout {
@@ -72,10 +74,11 @@ component RecentVideoRow inherits Rectangle {
         }
     }
 
-    recent-pointer := TouchArea { clicked => { root.selected(root.item-index); } }
+    recent-pointer := TouchArea { enabled: root.active; clicked => { root.selected(root.item-index); } }
 }
 
 export component WelcomePanel inherits Rectangle {
+    in property <bool> active: true;
     in property <bool> drop-active: false;
     in property <bool> drop-supported: true;
     in property <bool> motion-enabled: false;
@@ -189,7 +192,8 @@ export component WelcomePanel inherits Rectangle {
                         accessible-role: button;
                         accessible-id: "welcome-browse";
                         accessible-label: root.open-label;
-                        accessible-action-default => { root.open-media(); }
+                        accessible-enabled: root.active;
+                        accessible-action-default => { if root.active { root.open-media(); } }
 
                         Text {
                             text: root.open-label;
@@ -200,7 +204,7 @@ export component WelcomePanel inherits Rectangle {
                             vertical-alignment: center;
                         }
 
-                        browse-pointer := TouchArea { clicked => { root.open-media(); } }
+                        browse-pointer := TouchArea { enabled: root.active; clicked => { root.open-media(); } }
                     }
 
                     Text {
@@ -253,6 +257,7 @@ export component WelcomePanel inherits Rectangle {
                 background: #00000000;
 
                 for recent[index] in root.recent-media: RecentVideoRow {
+                    active: root.active;
                     x: Math.mod(index, 2) * ((root.content-width + EchoTheme.space-md) / 2);
                     y: floor(index / 2) * (EchoTheme.control-size + EchoTheme.space-sm);
                     width: (root.content-width - EchoTheme.space-md) / 2;

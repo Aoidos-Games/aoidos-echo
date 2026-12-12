@@ -150,6 +150,7 @@ fn native_background_playback_switches_media_and_recovers_from_invalid_input()
     };
     assert_eq!(player.state(), PlaybackState::Stopped);
     assert_eq!(player.playback_error(), Some(error.as_str()));
+    assert!(!player.take_playback_finished(), "解码失败不触发连播");
     assert!(!player.needs_playback_preview());
     assert!(step(&mut player, 100)?.is_none());
 
@@ -181,6 +182,7 @@ fn native_background_close_cancels_preview_and_can_reopen() -> Result<(), Box<dy
 
     player.close_video();
     assert_eq!(player.state(), PlaybackState::Stopped);
+    assert!(!player.take_playback_finished(), "关闭视频不触发连播");
     assert_eq!(player.current_video(), None, "关闭后不再持有旧视频");
     assert_eq!(player.pts_ms(), 0);
     assert!(!player.needs_playback_preview(), "关闭后不再等待旧预览");
@@ -223,5 +225,42 @@ fn native_background_seek_to_duration_end_shows_last_decoded_frame()
     assert_preview(H264, &preview, last_frame_pts);
     assert_eq!(player.state(), PlaybackState::Paused);
     assert_eq!(player.pts_ms(), duration_ms - 1);
+    assert!(!player.take_playback_finished(), "暂停定位到末帧不触发连播");
+    Ok(())
+}
+
+#[test]
+fn native_background_playback_finishes_once_and_can_replay()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut player = PlayerController::new();
+    player.enable_background_decode();
+    player.open_video(fixture(H264.name));
+    assert_preview(H264, &wait_for_preview(&mut player)?, 0);
+    let duration_ms = player.duration_ms().ok_or("媒体没有时长")?;
+
+    let deadline = Instant::now() + OPEN_TIMEOUT;
+    let mut last_pts = 0;
+    while !player.take_playback_finished() {
+        // 较大的步长让最后一帧迟到，验证 EOF 仍呈现这帧。
+        if let Some(frame) = step(&mut player, 129)? {
+            last_pts = frame.pts.as_millis();
+        }
+        assert!(Instant::now() < deadline, "未收到自然结束事件");
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(last_pts, 1_500, "结束前应呈现实际末帧");
+    assert_eq!(player.pts_ms(), duration_ms, "播放进度应到达媒体结尾");
+    assert_eq!(player.state(), PlaybackState::Paused);
+    assert!(!player.take_playback_finished(), "结束事件只能消费一次");
+    let _ = step(&mut player, 129)?;
+    assert!(
+        !player.take_playback_finished(),
+        "暂停末帧不会重复发出结束事件"
+    );
+
+    player.toggle_play_pause();
+    assert_eq!(player.state(), PlaybackState::Playing);
+    assert_preview(H264, &wait_for_preview(&mut player)?, 0);
+    assert!(!player.take_playback_finished(), "重播预览不会发出结束事件");
     Ok(())
 }

@@ -7,11 +7,13 @@ export component EchoIconButton inherits Rectangle {
     in property <string> icon-name;
     in property <string> hint;
     in property <bool> enabled: true;
+    in property <bool> keyboard-enabled: false;
     in property <bool> primary: false;
     in property <color> icon-color: root.enabled
         ? (root.primary ? EchoTheme.icon-on-accent : EchoTheme.icon-foreground)
         : EchoTheme.icon-disabled;
     callback clicked();
+    callback double-clicked();
 
     width: EchoTheme.control-size;
     height: EchoTheme.control-size;
@@ -21,12 +23,18 @@ export component EchoIconButton inherits Rectangle {
         : (pointer.has-hover ? EchoTheme.surface-card-raised : EchoTheme.surface-card);
     animate background { duration: EchoTheme.motion-fast; }
 
+    border-width: key-focus.has-focus ? EchoTheme.border-width : 0px;
+    border-color: EchoTheme.accent-primary;
+    forward-focus: key-focus;
+
     accessible-role: button;
     accessible-label: root.hint;
     accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.clicked(); } }
 
     EchoIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
         name: root.icon-name;
         tint: root.icon-color;
         width: EchoTheme.icon-size;
@@ -36,6 +44,22 @@ export component EchoIconButton inherits Rectangle {
     pointer := TouchArea {
         enabled: root.enabled;
         clicked => { root.clicked(); }
+        double-clicked => { root.double-clicked(); }
+    }
+
+    key-focus := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        enabled: root.enabled && root.keyboard-enabled;
+        key-pressed(event) => {
+            if !event.repeat && (event.text == Key.Return || event.text == Key.Space) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
     }
 
     Tooltip { text: @markdown("\{root.hint}"); }

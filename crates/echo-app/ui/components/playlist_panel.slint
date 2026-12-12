@@ -1,0 +1,413 @@
+// 播放列表抽屉提供队列操作，播放与队列状态由窗口控制层提供。
+
+import { EchoTheme } from "../tokens.slint";
+import { EchoIcon } from "../atoms/icon.slint";
+import { EchoTextButton } from "../atoms/text_button.slint";
+import { EchoVerticalCenter } from "../atoms/vertical_center.slint";
+
+export struct PlaylistRow {
+    title: string,
+    detail: string,
+    active: bool,
+}
+
+export struct PlaylistLabels {
+    title: string,
+    add: string,
+    empty: string,
+    close: string,
+    remove: string,
+    up: string,
+    down: string,
+    previous: string,
+    next: string,
+}
+
+component PlaylistAction inherits EchoTextButton {
+    width: EchoTheme.compact-control-size;
+    height: EchoTheme.compact-control-size;
+    label-size: EchoTheme.font-subtitle-secondary;
+    opacity: root.enabled ? 1 : 0.48;
+}
+
+component PlaylistItem inherits Rectangle {
+    in property <PlaylistRow> entry;
+    in property <PlaylistLabels> labels;
+    in property <bool> enabled;
+    in property <bool> can-move-up;
+    in property <bool> can-move-down;
+    in property <bool> dragging;
+    in property <bool> insert-before;
+    in property <bool> insert-after;
+    callback play();
+    callback remove();
+    callback move-by(int);
+    callback drag-start(length);
+    callback drag-move(length);
+    callback drag-finish(length, length);
+    callback drag-cancel();
+
+    border-radius: EchoTheme.radius-sm;
+    background: root.entry.active || root.dragging ? #17302e
+        : play-pointer.has-hover ? EchoTheme.surface-card-raised : EchoTheme.surface-card;
+    border-width: EchoTheme.border-width;
+    border-color: root.entry.active || root.dragging ? EchoTheme.accent-primary : EchoTheme.border-soft;
+
+    HorizontalLayout {
+        padding-right: EchoTheme.space-sm;
+        spacing: EchoTheme.space-xxs;
+
+        Rectangle {
+            width: EchoTheme.compact-control-size;
+
+            GridLayout {
+                width: EchoTheme.space-sm + EchoTheme.space-xxs / 2;
+                height: EchoTheme.space-md;
+                spacing: EchoTheme.space-xxs / 2;
+                Row {
+                    Rectangle { background: EchoTheme.text-secondary; border-radius: self.width / 2; }
+                    Rectangle { background: EchoTheme.text-secondary; border-radius: self.width / 2; }
+                }
+                Row {
+                    Rectangle { background: EchoTheme.text-secondary; border-radius: self.width / 2; }
+                    Rectangle { background: EchoTheme.text-secondary; border-radius: self.width / 2; }
+                }
+                Row {
+                    Rectangle { background: EchoTheme.text-secondary; border-radius: self.width / 2; }
+                    Rectangle { background: EchoTheme.text-secondary; border-radius: self.width / 2; }
+                }
+            }
+
+            TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: move;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        root.drag-start(self.mouse-y);
+                    } else if event.kind == PointerEventKind.move && root.dragging {
+                        root.drag-move(self.mouse-y);
+                    } else if event.kind == PointerEventKind.up && root.dragging && event.button == PointerEventButton.left {
+                        root.drag-finish(self.mouse-x, self.mouse-y);
+                    } else if event.kind == PointerEventKind.cancel && root.dragging {
+                        root.drag-cancel();
+                    }
+                }
+            }
+        }
+
+        item-focus := FocusScope {
+            enabled: root.enabled && !root.dragging;
+            horizontal-stretch: 1;
+            accessible-role: button;
+            accessible-label: root.entry.title + " · " + root.entry.detail;
+            accessible-enabled: self.enabled;
+            accessible-action-default => { if self.enabled { root.play(); } }
+            key-pressed(event) => {
+                if !event.repeat && (event.text == Key.Return || event.text == Key.Space) {
+                    root.play();
+                    return accept;
+                }
+                return reject;
+            }
+
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                border-radius: EchoTheme.radius-sm;
+                border-width: EchoTheme.border-width;
+                border-color: item-focus.has-focus ? EchoTheme.accent-primary : transparent;
+
+                Text {
+                    x: EchoTheme.space-xxs;
+                    width: parent.width - EchoTheme.space-sm;
+                    height: parent.height;
+                    text: root.entry.title;
+                    font-size: EchoTheme.font-body;
+                    font-weight: root.entry.active ? 650 : 500;
+                    color: root.entry.active ? EchoTheme.accent-ready : EchoTheme.text-body;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                play-pointer := TouchArea {
+                    enabled: item-focus.enabled;
+                    clicked => { root.play(); }
+                }
+
+                Tooltip { text: @markdown("\{root.entry.detail}"); }
+            }
+        }
+
+        EchoVerticalCenter {
+            HorizontalLayout {
+                spacing: EchoTheme.space-xxs;
+                PlaylistAction {
+                    label: "↑";
+                    hint: root.labels.up + " · " + root.entry.title;
+                    enabled: root.enabled && !root.dragging && root.can-move-up;
+                    clicked => { root.move-by(-1); }
+                }
+                PlaylistAction {
+                    label: "↓";
+                    hint: root.labels.down + " · " + root.entry.title;
+                    enabled: root.enabled && !root.dragging && root.can-move-down;
+                    clicked => { root.move-by(1); }
+                }
+                PlaylistAction {
+                    label: "×";
+                    hint: root.labels.remove + " · " + root.entry.title;
+                    enabled: root.enabled && !root.dragging;
+                    clicked => { root.remove(); }
+                }
+            }
+        }
+    }
+
+    if root.insert-before || root.insert-after : Rectangle {
+        x: EchoTheme.space-sm;
+        y: root.insert-before ? 0px : parent.height - self.height;
+        width: parent.width - 2 * EchoTheme.space-sm;
+        height: 2 * EchoTheme.border-width;
+        border-radius: EchoTheme.border-width;
+        background: EchoTheme.accent-primary;
+    }
+}
+
+export component EchoPlaylistPanel inherits FocusScope {
+    in property <bool> open;
+    in property <[PlaylistRow]> rows;
+    in property <PlaylistLabels> labels;
+    in property <bool> can-previous;
+    in property <bool> can-next;
+    callback dismiss();
+    callback add-files();
+    callback play-index(int);
+    callback remove-index(int);
+    callback move-index(int, int);
+    callback previous();
+    callback next();
+
+    property <length> row-height: EchoTheme.control-size + EchoTheme.space-sm;
+    property <length> row-pitch: root.row-height + EchoTheme.space-xs;
+    property <int> drag-from: -1;
+    property <length> drag-y: 0px;
+    property <int> drag-target: clamp(floor((root.drag-y - list.content-y) / root.row-pitch), 0, max(0, root.rows.length - 1));
+    property <length> drag-edge: EchoTheme.control-size;
+    property <length> drag-scroll: root.drag-y < root.drag-edge ? EchoTheme.space-sm
+        : root.drag-y > list.height - root.drag-edge ? -EchoTheme.space-sm : 0px;
+
+    visible: root.open || sheet.x < root.width;
+    enabled: root.open;
+    accessible-role: groupbox;
+    accessible-label: root.labels.title;
+    changed open => {
+        root.drag-from = -1;
+        if root.open {
+            root.focus();
+        }
+    }
+    changed rows => {
+        root.drag-from = -1;
+        list.content-y = clamp(list.content-y, min(0px, list.height - list.content-height), 0px);
+    }
+    key-pressed(event) => {
+        if root.open && !event.repeat && event.text == Key.Escape {
+            root.dismiss();
+            return accept;
+        }
+        return reject;
+    }
+
+    Timer {
+        interval: 30ms;
+        running: root.open && root.drag-from >= 0 && root.drag-scroll != 0px && list.content-height > list.height;
+        triggered => {
+            list.content-y = clamp(list.content-y + root.drag-scroll, list.height - list.content-height, 0px);
+        }
+    }
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #090c1266;
+        opacity: root.open ? 1 : 0;
+        animate opacity { duration: EchoTheme.motion-normal; }
+        TouchArea {
+            enabled: root.open;
+            clicked => { root.dismiss(); }
+        }
+    }
+
+    sheet := Rectangle {
+        x: root.open ? parent.width - self.width - EchoTheme.space-md : parent.width;
+        y: EchoTheme.space-md;
+        width: min(EchoTheme.notice-width + EchoTheme.space-md, parent.width - 2 * EchoTheme.space-md);
+        height: max(0px, parent.height - 2 * EchoTheme.space-md);
+        animate x { duration: EchoTheme.motion-normal; }
+        background: EchoTheme.surface-controls;
+        border-color: EchoTheme.border-soft;
+        border-width: EchoTheme.border-width;
+        border-radius: EchoTheme.radius-lg;
+        clip: true;
+
+        // 面板空白区不可将点按传递给遮罩。
+        TouchArea { enabled: root.open; }
+
+        VerticalLayout {
+            width: 100%;
+            height: 100%;
+            padding: EchoTheme.space-lg;
+            spacing: EchoTheme.space-md;
+
+            HorizontalLayout {
+                height: EchoTheme.control-size;
+                spacing: EchoTheme.space-sm;
+
+                EchoVerticalCenter {
+                    width: EchoTheme.icon-size;
+                    EchoIcon {
+                        width: EchoTheme.icon-size;
+                        height: EchoTheme.icon-size;
+                        name: "playlist";
+                    }
+                }
+
+                Text {
+                    text: root.labels.title;
+                    color: EchoTheme.text-primary;
+                    font-size: EchoTheme.font-subtitle-secondary;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                EchoVerticalCenter {
+                    PlaylistAction {
+                        label: "×";
+                        hint: root.labels.close;
+                        enabled: root.open;
+                        clicked => { root.dismiss(); }
+                    }
+                }
+            }
+
+            if root.rows.length > 0 : EchoTextButton {
+                width: 100%;
+                label: root.labels.add;
+                enabled: root.open;
+                clicked => { root.add-files(); }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+
+                list := Flickable {
+                    width: 100%;
+                    height: 100%;
+                    visible: root.rows.length > 0;
+                    interactive: root.open && root.drag-from < 0;
+                    mouse-drag-pan-enabled: false;
+                    content-width: self.width;
+                    content-height: max(self.height, root.rows.length * root.row-pitch - EchoTheme.space-xs);
+
+                    for entry[index] in root.rows : PlaylistItem {
+                        x: 0px;
+                        y: index * root.row-pitch;
+                        width: list.width - (list.content-height > list.height ? EchoTheme.space-sm : 0px);
+                        height: root.row-height;
+                        entry: entry;
+                        labels: root.labels;
+                        enabled: root.open;
+                        can-move-up: index > 0;
+                        can-move-down: index < root.rows.length - 1;
+                        dragging: index == root.drag-from;
+                        insert-before: index == root.drag-target && index < root.drag-from;
+                        insert-after: root.drag-from >= 0 && index == root.drag-target && index > root.drag-from;
+                        play => { root.play-index(index); }
+                        remove => { root.remove-index(index); }
+                        move-by(delta) => { root.move-index(index, index + delta); }
+                        drag-start(y) => {
+                            root.drag-y = index * root.row-pitch + list.content-y + y;
+                            root.drag-from = index;
+                        }
+                        drag-move(y) => {
+                            root.drag-y = index * root.row-pitch + list.content-y + y;
+                        }
+                        drag-finish(x, y) => {
+                            root.drag-y = index * root.row-pitch + list.content-y + y;
+                            if x >= 0px && x <= self.width && index != root.drag-target {
+                                root.move-index(index, root.drag-target);
+                            }
+                            root.drag-from = -1;
+                        }
+                        drag-cancel => { root.drag-from = -1; }
+                    }
+                }
+
+                if list.visible && list.content-height > list.height : Rectangle {
+                    x: parent.width - 2 * EchoTheme.border-width;
+                    width: 2 * EchoTheme.border-width;
+                    height: parent.height;
+                    background: EchoTheme.surface-pill;
+                    border-radius: EchoTheme.border-width;
+
+                    Rectangle {
+                        y: (parent.height - self.height) * (-list.content-y / (list.content-height - list.height));
+                        width: parent.width;
+                        height: min(parent.height, max(EchoTheme.space-xxl, list.height * list.height / list.content-height));
+                        background: EchoTheme.text-secondary;
+                        border-radius: EchoTheme.border-width;
+                    }
+                }
+
+                if root.rows.length == 0 : VerticalLayout {
+                    width: 100%;
+                    height: 100%;
+                    alignment: center;
+                    spacing: EchoTheme.space-md;
+
+                    Text {
+                        text: root.labels.empty;
+                        color: EchoTheme.text-secondary;
+                        font-size: EchoTheme.font-body;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle {
+                        width: 100%;
+                        height: EchoTheme.control-size;
+
+                        EchoTextButton {
+                            x: (parent.width - self.width) / 2;
+                            label: root.labels.add;
+                            enabled: root.open;
+                            primary: true;
+                            clicked => { root.add-files(); }
+                        }
+                    }
+                }
+            }
+
+            if root.rows.length > 0 : HorizontalLayout {
+                height: EchoTheme.control-size;
+                spacing: EchoTheme.space-sm;
+                EchoTextButton {
+                    width: (sheet.width - 2 * EchoTheme.space-lg - EchoTheme.space-sm) / 2;
+                    label: root.labels.previous;
+                    enabled: root.open && root.can-previous;
+                    opacity: self.enabled ? 1 : 0.48;
+                    clicked => { root.previous(); }
+                }
+                EchoTextButton {
+                    width: (sheet.width - 2 * EchoTheme.space-lg - EchoTheme.space-sm) / 2;
+                    label: root.labels.next;
+                    enabled: root.open && root.can-next;
+                    opacity: self.enabled ? 1 : 0.48;
+                    clicked => { root.next(); }
+                }
+            }
+        }
+    }
+}
