@@ -1,7 +1,7 @@
 # 009 — Slint 影院级播控交互、时间轴预览与交互式双语字幕
 
 - 状态：`planned`
-- 依赖：[008 — Slint 视觉设计系统与原生毛玻璃窗口壳](008-slint-design-system-and-window-chrome.md)
+- 依赖：[008 — Slint 视觉设计系统与无边框窗口](008-slint-design-system-and-window-chrome.md)
 
 ## 目标与范围
 

@@ -1,0 +1,20 @@
+// 统一的原创线性图标库；SVG 资源在 icons/ 下独立维护。
+export component EchoIcon inherits Image {
+    in property <string> name;
+    source: name == "play" ? @image-url("../icons/play.svg") :
+        name == "pause" ? @image-url("../icons/pause.svg") :
+        name == "volume" ? @image-url("../icons/volume.svg") :
+        name == "mute" ? @image-url("../icons/mute.svg") :
+        name == "captions" ? @image-url("../icons/captions.svg") :
+        name == "speed" ? @image-url("../icons/speed.svg") :
+        name == "fullscreen" ? @image-url("../icons/fullscreen.svg") :
+        name == "settings" ? @image-url("../icons/settings.svg") :
+        name == "playlist" ? @image-url("../icons/playlist.svg") :
+        name == "rewind" ? @image-url("../icons/rewind.svg") :
+        name == "forward" ? @image-url("../icons/forward.svg") :
+        name == "open" ? @image-url("../icons/open.svg") :
+        name == "chevron" ? @image-url("../icons/chevron.svg") :
+        name == "sparkle" ? @image-url("../icons/sparkle.svg") :
+        @image-url("../icons/play.svg");
+    image-fit: contain;
+}

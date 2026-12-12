@@ -21,7 +21,7 @@
 - 可恢复错误使用结构化 `Result`，区分媒体解码、硬件降级、IPC 通信、模型下载校验、持久化与 I/O 错误。
 - **公开错误边界不泄漏第三方类型**：跨 crate 公开错误枚举不得直接暴露 `wgpu`、`cpal`、`slint`、`rusqlite` 等第三方错误类型，应通过私有字段或不透明包装类型收敛；同时 `aoidos-echo` 严禁编写裸 C/C++ FFI 或引入 `cxx`，媒体原生调用统一消费 `aoidos-kit::aoidos-media` 安全抽象。
 - 生产路径对 `unwrap`、`expect` 保持 Clippy `deny` 限制，测试可在具体作用域放开。
-- Workspace 默认 `unsafe_code = "forbid"`。仅在 `echo-media`（FFmpeg FFI）、`echo-render`（平台零拷贝纹理导入）与 `echo-app`（Windows/macOS 原生毛玻璃句柄）等确需 FFI 的最小模块内允许局部豁免，且每处 `unsafe` 必须附带完整的 `// SAFETY:` 契约说明，并在独立评审中重点核查。
+- Workspace 默认 `unsafe_code = "forbid"`。仅在 `echo-media`（FFmpeg FFI）、`echo-render`（平台零拷贝纹理导入）等确需 FFI 的最小模块内允许局部豁免，且每处 `unsafe` 必须附带完整的 `// SAFETY:` 契约说明，并在独立评审中重点核查。
 - 路径规范化、目录包含边界与系统标准目录统一复用 `aoidos-kit` 的 `aoidos-platform`，不手写平台分支路径拼接。
 
 ## 生命周期与兼容清理

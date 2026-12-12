@@ -1,0 +1,10 @@
+// 圆角裁切只作用于会触及外缘的图像和装饰图形，界面文字独立绘制。
+
+export component EchoRoundedClip inherits Rectangle {
+    in property <length> radius: 0px;
+
+    border-radius: root.radius;
+    clip: root.radius > 0px;
+
+    @children
+}

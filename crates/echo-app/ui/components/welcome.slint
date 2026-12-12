@@ -1,0 +1,277 @@
+// 空闲欢迎页使用与 Echo 标志呼应的圆弧，悬停卡片或拖入文件时暂停旋转。
+
+import { EchoTheme } from "../tokens.slint";
+import { EchoRoundedClip } from "../atoms/rounded_clip.slint";
+
+export struct RecentMediaRow {
+    title: string,
+    folder: string,
+    path: string,
+}
+
+component EchoRipples inherits Rectangle {
+    in property <bool> active: false;
+    in property <angle> rotation-angle: 0deg;
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: @radial-gradient(ellipse, #34686f6a, #1b394c2c 48%, transparent 75%);
+        opacity: root.active ? 1.0 : 0.62;
+        animate opacity { duration: EchoTheme.motion-normal; }
+    }
+
+    Image {
+        width: 100%;
+        height: 100%;
+        source: @image-url("../assets/echo-ripples.svg");
+        image-fit: contain;
+        transform-origin: { x: self.width / 2, y: self.height / 2 };
+        transform-rotation: root.rotation-angle;
+    }
+}
+
+component RecentVideoRow inherits Rectangle {
+    in property <string> title;
+    in property <string> folder;
+    in property <string> path;
+    in property <int> item-index;
+    callback selected(int);
+
+    height: EchoTheme.control-size;
+    border-radius: EchoTheme.radius-sm;
+    background: recent-pointer.has-hover ? EchoTheme.surface-card-raised : #111a27;
+    animate background { duration: EchoTheme.motion-fast; }
+    border-width: EchoTheme.border-width;
+    border-color: #d9e6ff17;
+    accessible-role: button;
+    accessible-id: "recent-media-" + root.item-index.to-string-unlocalized();
+    accessible-label: root.title + ", " + root.path;
+    accessible-action-default => { root.selected(root.item-index); }
+    Tooltip { text: @markdown("\{root.path}"); }
+
+    VerticalLayout {
+        width: 100%;
+        height: 100%;
+        padding-left: EchoTheme.space-md;
+        padding-right: EchoTheme.space-md;
+        alignment: center;
+
+        Text {
+            text: root.title;
+            color: EchoTheme.text-body;
+            font-size: EchoTheme.font-body;
+            font-weight: 600;
+            overflow: elide;
+        }
+
+        if root.folder != "" : Text {
+            text: root.folder;
+            color: EchoTheme.text-secondary;
+            font-size: EchoTheme.font-caption;
+            overflow: elide;
+        }
+    }
+
+    recent-pointer := TouchArea { clicked => { root.selected(root.item-index); } }
+}
+
+export component WelcomePanel inherits Rectangle {
+    in property <bool> drop-active: false;
+    in property <bool> drop-supported: true;
+    in property <bool> motion-enabled: false;
+    in property <string> open-error;
+    in property <string> welcome-title;
+    in property <string> drop-label;
+    in property <string> open-label;
+    in property <string> open-shortcut;
+    in property <string> recent-label;
+    in property <[RecentMediaRow]> recent-media;
+    callback open-media();
+    callback open-recent(int);
+
+    property <length> content-width: min(EchoTheme.welcome-max-width, root.width - 2 * EchoTheme.space-xxl);
+    property <int> history-row-count: floor((root.recent-media.length + 1) / 2);
+    property <length> history-title-height: EchoTheme.font-caption + EchoTheme.space-xxs;
+    property <length> history-grid-height: root.history-row-count * EchoTheme.control-size
+        + max(0, root.history-row-count - 1) * EchoTheme.space-sm;
+    property <length> history-height: root.history-title-height + EchoTheme.space-sm + root.history-grid-height;
+    property <length> hero-height: min(EchoTheme.welcome-hero-max-height,
+        max(EchoTheme.welcome-hero-min-height, root.height * EchoTheme.welcome-hero-height-fraction));
+    property <length> content-height: root.hero-height +
+        (root.recent-media.length > 0 ? EchoTheme.space-lg + root.history-height : 0px);
+    property <bool> art-paused: root.drop-active || card-pointer.has-hover || browse-pointer.has-hover;
+    property <bool> art-running: root.motion-enabled && !root.art-paused;
+    property <duration> art-elapsed: 0ms;
+    property <duration> art-started: 0ms;
+    property <angle> art-angle: root.art-elapsed / EchoTheme.welcome-art-rotation-period * 360deg;
+
+    init => {
+        if root.art-running {
+            root.art-started = animation-tick();
+        }
+    }
+
+    // 从当前相位续播，延迟的帧按经过的时间补齐角度。
+    changed art-running => {
+        if root.art-running {
+            root.art-started = animation-tick() - root.art-elapsed;
+        }
+    }
+
+    Timer {
+        interval: EchoTheme.welcome-art-rotation-tick;
+        running: root.art-running;
+        triggered => {
+            if root.art-running {
+                root.art-elapsed = Math.mod(
+                    animation-tick() - root.art-started,
+                    EchoTheme.welcome-art-rotation-period);
+            }
+        }
+    }
+
+    background: #00000000;
+
+    VerticalLayout {
+        x: (root.width - root.content-width) / 2;
+        y: (root.height + EchoTheme.topbar-height - root.content-height) / 2;
+        width: root.content-width;
+        height: root.content-height;
+        spacing: EchoTheme.space-lg;
+
+        Rectangle {
+            width: 100%;
+            height: root.hero-height;
+            border-radius: EchoTheme.radius-lg;
+            background: @linear-gradient(100deg, #101722 7%, #14212e 53%, #193545 100%);
+            border-width: EchoTheme.border-width;
+            border-color: root.drop-active ? EchoTheme.accent-primary : #9cc7e13c;
+            animate border-color { duration: EchoTheme.motion-fast; }
+
+            // 覆盖整张卡片以监听指针；后续的按钮触控区仍可处理自身点击。
+            card-pointer := TouchArea {
+                width: 100%;
+                height: 100%;
+            }
+
+            EchoRoundedClip {
+                width: 100%;
+                height: 100%;
+                radius: EchoTheme.radius-lg;
+
+                EchoRipples {
+                    active: root.art-paused;
+                    rotation-angle: root.art-angle;
+                    width: parent.height * 1.65;
+                    height: self.width * 320 / 340; // 与 SVG 的 viewBox 同比例。
+                    x: parent.width - self.width * 0.85;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            VerticalLayout {
+                x: root.width < EchoTheme.welcome-compact-width ? EchoTheme.welcome-compact-padding : EchoTheme.welcome-padding;
+                y: 0px;
+                width: root.content-width * 0.52;
+                height: 100%;
+                alignment: center;
+                spacing: EchoTheme.space-md;
+
+                Text {
+                    width: 100%;
+                    text: root.welcome-title;
+                    color: #f7f8fc;
+                    font-size: root.width < EchoTheme.welcome-compact-width ? EchoTheme.welcome-compact-title-size : EchoTheme.welcome-title-size;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    width: 100%;
+                    spacing: EchoTheme.space-md;
+                    Rectangle {
+                        width: EchoTheme.welcome-action-width;
+                        height: EchoTheme.primary-control-height;
+                        border-radius: EchoTheme.radius-sm;
+                        background: browse-pointer.has-hover ? #b5f1df : EchoTheme.accent-primary;
+                        animate background { duration: EchoTheme.motion-fast; }
+                        accessible-role: button;
+                        accessible-id: "welcome-browse";
+                        accessible-label: root.open-label;
+                        accessible-action-default => { root.open-media(); }
+
+                        Text {
+                            text: root.open-label;
+                            color: EchoTheme.accent-dark;
+                            font-size: EchoTheme.font-body;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        browse-pointer := TouchArea { clicked => { root.open-media(); } }
+                    }
+
+                    Text {
+                        text: root.open-shortcut;
+                        color: #d0d8e5c9;
+                        font-size: EchoTheme.font-caption;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                Text {
+                    width: 100%;
+                    text: root.drop-label;
+                    color: #d1d9e5d9;
+                    font-size: EchoTheme.font-caption;
+                    visible: root.drop-supported;
+                }
+
+                Text {
+                    width: 100%;
+                    text: root.open-error;
+                    color: #ffaaa0;
+                    font-size: EchoTheme.font-caption;
+                    wrap: word-wrap;
+                    visible: root.open-error != "";
+                }
+            }
+        }
+
+        if root.recent-media.length > 0 : VerticalLayout {
+            width: 100%;
+            height: root.history-height;
+            spacing: EchoTheme.space-sm;
+
+            Text {
+                width: 100%;
+                height: root.history-title-height;
+                text: root.recent-label;
+                color: #aeb9c8;
+                font-size: EchoTheme.font-caption;
+                font-weight: 700;
+                letter-spacing: EchoTheme.border-width;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: 100%;
+                height: root.history-grid-height;
+                background: #00000000;
+
+                for recent[index] in root.recent-media: RecentVideoRow {
+                    x: Math.mod(index, 2) * ((root.content-width + EchoTheme.space-md) / 2);
+                    y: floor(index / 2) * (EchoTheme.control-size + EchoTheme.space-sm);
+                    width: (root.content-width - EchoTheme.space-md) / 2;
+                    title: recent.title;
+                    folder: recent.folder;
+                    path: recent.path;
+                    item-index: index;
+                    selected(index) => { root.open-recent(index); }
+                }
+            }
+        }
+    }
+}

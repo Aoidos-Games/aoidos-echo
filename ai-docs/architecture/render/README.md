@@ -5,7 +5,7 @@
 为兼顾“AI 双语字幕的现代交互质感”与“番剧/影视内嵌特效 ASS 字幕的完整还原”，采用**双层字幕渲染架构**：
 
 1. **AI 双语字幕与普通文本字幕（SRT / WebVTT）-> Slint 原生叠加层**
-   - UI 框架采用 **Slint**（`wgpu` / FemtoVG 渲染路径，明确避开 Skia，控制包体体积与跨平台一致性），渲染后端在 Windows 使用 DX12/Vulkan、Linux 使用 Vulkan、macOS 使用 Metal，异常时回退 `wgpu` 软件渲染 / WARP。
+   - UI 框架采用 **Slint**（`wgpu` / FemtoVG 渲染路径，明确避开 Skia，控制包体体积与跨平台一致性），渲染后端在 Windows 使用 DX12/Vulkan、Linux 使用 Vulkan、macOS 使用 Metal，自动硬件渲染未能启动时使用 Slint 软件后端。
    - 支持淡入淡出动效、双语字号/配色/描边/半透明背景自定义，以及**鼠标悬停暂停、点击字幕跳转时间点、拖拽微调字幕位置**等原生交互能力。
 2. **复杂特效字幕（ASS / SSA）-> 一期 `libass` + `wgpu` 纹理叠加**
    - 直接集成 `aoidos-sdk-media-<target>` 提供的 `libass`（ISC 许可）动态库。
@@ -13,19 +13,23 @@
 
 ## 视频帧通路
 
-- **当前桌面通路**：Slint 1.19.1 的 FemtoVG WGPU 后端与视频合成共享设备及队列。桌面适配器将 WGSL 合成后的 RGBA 纹理直接交给 Slint，保留 `FrameComposer` 软件回退。自动后端启动失败时，在新进程中以 Slint 软件后端重试一次。SDK v0.1.3 的原生 FFmpeg 桥输出软件 RGBA8，NV12/P010 着色器目前通过离屏测试验收。
+- **当前桌面通路**：Slint 1.19.1 的 FemtoVG WGPU 后端与视频合成共享设备及队列。桌面适配器将 WGSL 合成后的 RGBA 纹理直接交给 Slint，保留 `FrameComposer` 软件回退。默认直接选择 FemtoVG WGPU，省去临时适配器枚举。自动启动失败或选到未显式允许的 CPU 适配器时，在新进程中以 Slint 软件后端重试一次。SDK v0.1.3 的原生 FFmpeg 桥输出软件 RGBA8，NV12/P010 着色器目前通过离屏测试验收。
 - **首版通路（通用稳定）**：硬解后经 `av_hwframe_transfer_data` 将 `NV12` / `P010` 帧读回系统内存，通过 `wgpu::Queue::write_texture` 上传至 Y/UV 纹理，在 WGSL Fragment Shader 中完成色彩空间转换（BT.709 / BT.2020）并与 `libass` RGBA 叠加纹理合成，将输出纹理桥接至 Slint 图像控件渲染。
 - **后续演进（显存零拷贝）**：在通用通路稳定后，按平台逐步引入显存零拷贝导入（Windows `ID3D11Texture2D`、Linux `DMA-BUF`、macOS `IOSurface`），保持 `echo-render` 对外帧提交流程不变。
 
 ## 桌面视觉体验与模块化 Slint 结构
 
-- 结合 Slint 原生属性动画与平台原生毛玻璃效果（Windows Mica/Acrylic、macOS Vibrancy），打造轻量化悬浮控制栏与侧边栏抽屉。
-- `crates/echo-app/ui/` 采用模块化目录拆分（`build.rs` 监听整个 `ui/` 目录）：
-  - `ui/tokens.slint`：`EchoTheme` 全局视觉设计 Token（色彩、玻璃层阶、圆角、高度）；
-  - `ui/components/top_bar.slint`：`EchoTopBar`（媒体标题、状态徽章与语言切换胶囊）；
-  - `ui/components/subtitle_overlay.slint`：`EchoSubtitleOverlay`（悬浮双语字幕叠层与半透明暗色背板）；
-  - `ui/components/control_bar.slint`：`EchoControlBar`（底部播控栏）；
-  - `ui/main.slint`：薄窗口组合根 `EchoMainWindow`。
+窗口壳使用 Slint 无边框、系统窗口移动和窗口大小调整。macOS 使用透明标题栏与全尺寸内容视图，将左侧 AppKit 交通灯保留在界面上。工具栏为交通灯预留空间。Windows 与 Linux 使用 Slint 绘制窗口按钮，通过窗口系统执行关闭、最小化和最大化。Windows 按右侧顺序布局，Linux 根据 GNOME 或 KDE 的窗口按钮配置确定两侧的按钮和顺序，其他桌面使用右侧默认布局。播放器内容区提供独立的全屏动作。[Slint Window](https://docs.slint.dev/latest/docs/slint/reference/window/window/) [Slint WindowMoveArea](https://docs.slint.dev/latest/docs/slint/reference/window/windowmovearea/)
+
+标题栏、欢迎页和视频画布采用不透明底色。默认窗口化尺寸按当前屏幕物理宽、高各 50% 计算，并受 Slint 逻辑最小尺寸约束。可定位的平台居中，Wayland 交给合成器放置。支持窗口透明合成时裁切外侧四角，最大化和全屏恢复直角。应用使用 Slint 随系统更新的 DPI，标题栏非按钮区域的双击请求系统切换全屏。播放时，内容工具栏随顶部悬停淡入和空闲淡出。
+
+文件选择器、拖放、最近播放记录与启动参数共用媒体打开流程。当前 winit 在 Windows、macOS 和 X11 上提供文件拖放事件；Wayland 欢迎页提供文件选择入口和快捷键。最近播放只记录呈现首帧的视频，最多保留五项。同名视频显示区分用的目录，悬停及辅助技术可读取完整路径。后台串行合并并原子替换系统数据目录的 `aoidos-echo/recent-media.json`，锁被其他实例占用时重试，退出时给予两秒排空时间。损坏记录可从空列表恢复，无法转为 UTF-8 的路径保留在当前会话。关闭文件选择器时保留当前页面或视频。
+
+- `ui/tokens.slint` 统一影院色彩、文字、间距、圆角和动画时长。`ui/icons/` 使用仓库原创的 SVG 线性图标。`ui/assets/` 内置透明矢量标志。欢迎页使用 Slint 绘制与标志呼应的圆弧及响应光效。图标按钮提供当前语言的悬停说明及辅助功能名称。
+- `ui/atoms/` 定义可复用的图标、图标按钮、窗口按钮和圆角裁切。圆角裁切组件用于视频与装饰图案，文字直接渲染。
+- `ui/components/` 组合标题栏、播控栏、欢迎面板和双语字幕叠层。
+- `ui/screens/` 装配成品窗口。`screens/main.slint` 是桌面编译入口，以系统 DPI 绘制画布与界面。共享逻辑尺寸从 `ui/tokens.slint` 读取，只有窗口平台适配层负责物理尺寸与逻辑坐标换算。
+- `src/window_chrome.rs` 通过 winit 接收窗口事件，`src/window_chrome/platform/` 按平台适配窗口属性、能力和按钮布局。整行标题栏由 `ui/components/top_bar.slint` 统一设计，窗口按钮共用 `window_control.slint`。`src/recent_history.rs` 在桌面层管理最近播放记录。
 
 ## 国际化（i18n）与文本规范
 

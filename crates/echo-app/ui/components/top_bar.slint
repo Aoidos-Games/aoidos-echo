@@ -1,61 +1,195 @@
-// 顶部半透明状态栏：展示当前媒体名称、离线 AI 状态与语言切换胶囊。
+// 自绘标题栏：macOS 为原生交通灯预留空间，其它平台按 Rust 提供的边缘模型绘制窗口按钮。
 
 import { EchoTheme } from "../tokens.slint";
+import { WindowControlButton } from "../atoms/window_control.slint";
+import { EchoIconButton } from "../atoms/icon_button.slint";
 
 export component EchoTopBar inherits Rectangle {
-    in property <string> media-title: "No media loaded";
+    in property <string> media-title: "Aoidos Echo";
     in property <string> status-badge: "Offline AI · Ready";
     in property <string> locale-label: "EN";
+    in property <string> open-label: "Open video";
+    in property <string> change-language-label: "Change language";
+    in property <string> minimize-label: "Minimize window";
+    in property <string> maximize-label: "Maximize or restore window";
+    in property <string> close-label: "Close window";
+    in property <image> brand-mark;
+    in property <length> window-radius: 0px;
+    in property <bool> active: true;
+    in property <bool> native-titlebar-controls: false;
+    in property <length> native-left-inset: 0px;
+    in property <[string]> window-buttons-left: [];
+    in property <[string]> window-buttons-right: [];
 
     callback cycle-locale();
+    callback open-media();
+    callback minimize-window();
+    callback toggle-maximize-window();
+    callback close-window();
+    callback toggle-fullscreen();
 
     height: EchoTheme.topbar-height;
     background: EchoTheme.surface-topbar;
+    border-top-left-radius: root.window-radius;
+    border-top-right-radius: root.window-radius;
 
-    HorizontalLayout {
-        padding-left: 20px;
-        padding-right: 16px;
-        spacing: 12px;
-        alignment: space-between;
+    WindowMoveArea {
+        width: 100%;
+        height: 100%;
+        enabled: root.active;
 
-        Text {
-            text: root.media-title;
-            color: EchoTheme.text-body;
-            font-size: 13px;
-            font-weight: 500;
-            vertical-alignment: center;
+        TouchArea {
+            enabled: root.active;
+            double-clicked => { root.toggle-fullscreen(); }
         }
 
-        HorizontalLayout {
-            spacing: 10px;
-            alignment: end;
+        VerticalLayout {
+            width: 100%;
+            height: 100%;
+            alignment: center;
 
-            Text {
-                text: root.status-badge;
-                color: EchoTheme.accent-ready;
-                font-size: 12px;
-                vertical-alignment: center;
-            }
+            HorizontalLayout {
+                width: 100%;
+                height: EchoTheme.compact-control-size;
+                padding-left: EchoTheme.space-md + EchoTheme.space-xxs / 2;
+                padding-right: EchoTheme.space-md;
+                spacing: EchoTheme.space-sm + EchoTheme.space-xxs / 2;
 
-            Rectangle {
-                width: 44px;
-                height: 24px;
-                border-radius: EchoTheme.radius-sm;
-                background: EchoTheme.surface-pill;
-
-                Text {
-                    text: root.locale-label;
-                    color: EchoTheme.text-body;
-                    font-size: 11px;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                // macOS 的交通灯覆盖在全尺寸内容视图内；保留动态安全区及最小触控余量。
+                Rectangle {
+                    width: root.native-titlebar-controls ? (root.native-left-inset > EchoTheme.macos-controls-inset ? root.native-left-inset : EchoTheme.macos-controls-inset) : 0px;
+                    height: EchoTheme.border-width;
+                    background: transparent;
                 }
 
-                TouchArea {
-                    clicked => { root.cycle-locale(); }
+                HorizontalLayout {
+                    spacing: EchoTheme.space-xxs;
+                    for button in root.window-buttons-left: WindowControlButton {
+                        kind: button;
+                        hint: root.window-action-label(button);
+                        active: root.active;
+                        clicked(kind) => { root.dispatch-window-action(kind); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: EchoTheme.space-sm;
+                    Rectangle {
+                        width: EchoTheme.mark-size + EchoTheme.space-xs;
+                        height: EchoTheme.mark-size + EchoTheme.space-xs;
+                        border-radius: EchoTheme.radius-sm;
+                        background: #172532;
+                        Image {
+                            x: (parent.width - EchoTheme.mark-size) / 2;
+                            y: (parent.height - EchoTheme.mark-size) / 2;
+                            width: EchoTheme.mark-size;
+                            height: EchoTheme.mark-size;
+                            source: root.brand-mark;
+                            image-fit: contain;
+                        }
+                        Tooltip { text: @markdown("Aoidos Echo"); }
+                    }
+                    if root.media-title != "" : Text {
+                        text: root.media-title;
+                        color: EchoTheme.text-body;
+                        font-size: EchoTheme.font-body;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        max-width: EchoTheme.topbar-title-max-width;
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+
+                HorizontalLayout {
+                    spacing: EchoTheme.space-xs + EchoTheme.space-xxs / 2;
+                    alignment: end;
+                    EchoIconButton {
+                        width: EchoTheme.topbar-open-width;
+                        height: EchoTheme.compact-control-size;
+                        icon-name: "open";
+                        hint: root.open-label;
+                        enabled: root.active;
+                        clicked => { root.open-media(); }
+                    }
+
+                    Rectangle {
+                        width: EchoTheme.locale-width;
+                        height: EchoTheme.compact-control-size;
+                        border-radius: EchoTheme.radius-xs;
+                        background: EchoTheme.surface-pill;
+                        border-width: EchoTheme.border-width;
+                        border-color: EchoTheme.border-soft;
+                        Text {
+                            text: root.locale-label;
+                            color: EchoTheme.text-body;
+                        font-size: EchoTheme.font-caption;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        accessible-role: button;
+                        accessible-label: root.change-language-label;
+                        accessible-action-default => { if root.active { root.cycle-locale(); } }
+                        TouchArea { enabled: root.active; clicked => { root.cycle-locale(); } }
+                        Tooltip { text: @markdown("\{root.change-language-label}"); }
+                    }
+
+                    Rectangle {
+                        width: EchoTheme.status-width;
+                        height: EchoTheme.status-height;
+                        border-radius: EchoTheme.status-height / 2;
+                        background: #14251f;
+                        border-width: EchoTheme.border-width;
+                        border-color: #a5e8d522;
+                        HorizontalLayout {
+                            padding-left: EchoTheme.space-sm;
+                            spacing: EchoTheme.space-xs;
+                            Rectangle {
+                                width: EchoTheme.status-dot-size;
+                                height: EchoTheme.status-dot-size;
+                                border-radius: EchoTheme.status-dot-size / 2;
+                                background: EchoTheme.accent-ready;
+                            }
+                            Text {
+                                text: root.status-badge;
+                                color: EchoTheme.accent-ready;
+                                font-size: EchoTheme.font-caption;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: EchoTheme.space-xxs;
+                        for button in root.window-buttons-right: WindowControlButton {
+                            kind: button;
+                            hint: root.window-action-label(button);
+                            active: root.active;
+                            clicked(kind) => { root.dispatch-window-action(kind); }
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    function window-action-label(kind: string) -> string {
+        return kind == "minimize" ? root.minimize-label :
+            kind == "maximize" ? root.maximize-label : root.close-label;
+    }
+
+    function dispatch-window-action(kind: string) {
+        if kind == "minimize" {
+            root.minimize-window();
+        } else if kind == "maximize" {
+            root.toggle-maximize-window();
+        } else if kind == "close" {
+            root.close-window();
         }
     }
 }

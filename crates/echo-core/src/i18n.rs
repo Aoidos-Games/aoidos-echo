@@ -89,6 +89,18 @@ pub struct UiStrings {
     pub btn_sound: String,
     pub btn_muted: String,
     pub locale_badge: String,
+    pub welcome_title: String,
+    pub open_label: String,
+    pub drop_label: String,
+    pub recent_label: String,
+    pub file_unavailable: String,
+    pub video_unavailable: String,
+    pub btn_fullscreen: String,
+    pub btn_change_rate: String,
+    pub btn_change_language: String,
+    pub btn_window_minimize: String,
+    pub btn_window_maximize: String,
+    pub btn_window_close: String,
 }
 
 impl UiStrings {
@@ -134,6 +146,18 @@ impl UiStrings {
             btn_sound: get("btn_sound"),
             btn_muted: get("btn_muted"),
             locale_badge: get("locale_badge"),
+            welcome_title: get("welcome_title"),
+            open_label: get("open_label"),
+            drop_label: get("drop_label"),
+            recent_label: get("recent_label"),
+            file_unavailable: get("file_unavailable"),
+            video_unavailable: get("video_unavailable"),
+            btn_fullscreen: get("btn_fullscreen"),
+            btn_change_rate: get("btn_change_rate"),
+            btn_change_language: get("btn_change_language"),
+            btn_window_minimize: get("btn_window_minimize"),
+            btn_window_maximize: get("btn_window_maximize"),
+            btn_window_close: get("btn_window_close"),
         }
     }
 }

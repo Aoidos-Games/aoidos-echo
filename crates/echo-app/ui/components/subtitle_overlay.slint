@@ -11,9 +11,11 @@ export component EchoSubtitleOverlay inherits Rectangle {
 
     if root.primary-subtitle != "" || root.secondary-subtitle != "" : VerticalLayout {
         alignment: end;
-        padding-bottom: root.controls-visible ? 84px : 28px;
-        padding-left: 48px;
-        padding-right: 48px;
+        padding-bottom: root.controls-visible
+            ? EchoTheme.controlbar-height + EchoTheme.space-xxs * 2
+            : EchoTheme.subtitle-bottom-padding;
+        padding-left: EchoTheme.subtitle-horizontal-padding;
+        padding-right: EchoTheme.subtitle-horizontal-padding;
 
         HorizontalLayout {
             alignment: center;
@@ -23,16 +25,16 @@ export component EchoSubtitleOverlay inherits Rectangle {
                 background: EchoTheme.surface-subtitle;
 
                 VerticalLayout {
-                    padding-top: 10px;
-                    padding-bottom: 10px;
-                    padding-left: 18px;
-                    padding-right: 18px;
-                    spacing: 4px;
+                    padding-top: EchoTheme.space-sm + EchoTheme.space-xxs / 2;
+                    padding-bottom: EchoTheme.space-sm + EchoTheme.space-xxs / 2;
+                    padding-left: EchoTheme.subtitle-card-padding-x;
+                    padding-right: EchoTheme.subtitle-card-padding-x;
+                    spacing: EchoTheme.space-xxs;
 
                     if root.primary-subtitle != "" : Text {
                         text: root.primary-subtitle;
                         color: EchoTheme.text-primary;
-                        font-size: 22px;
+                        font-size: EchoTheme.font-subtitle-primary;
                         font-weight: 600;
                         horizontal-alignment: center;
                         wrap: word-wrap;
@@ -41,7 +43,7 @@ export component EchoSubtitleOverlay inherits Rectangle {
                     if root.secondary-subtitle != "" : Text {
                         text: root.secondary-subtitle;
                         color: EchoTheme.text-secondary;
-                        font-size: 15px;
+                        font-size: EchoTheme.font-subtitle-secondary;
                         horizontal-alignment: center;
                         wrap: word-wrap;
                     }
