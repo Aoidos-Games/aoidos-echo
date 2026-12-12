@@ -27,7 +27,7 @@
 | 003 | [预读管线、双独立 Sidecar 合流与双形态 CLI](task/003-dual-demuxer-and-sidecar-ipc.md) | `done` | 002 | 双 Sidecar IPC 托管、缓存/术语表核心与实机联调 |
 | 004 | [模型管理、持久化与三端发布](task/004-models-persistence-and-release.md) | `done` | 003 | `echo-models` 专用翻译分档、`models` CLI 与 Slint 基础窗口 |
 | 005 | [原生媒体播放闭环与真实音画驱动](task/005-native-media-playback-loop.md) | `implemented` | 002 | `v0.1.0` SDK 锁定、双解复用管线、`native-media` 链接与多语言界面 |
-| 006 | [AI 离线模型体系、多源下载器与双 Sidecar 真实推理](task/006-ai-models-and-sidecar-inference.md) | `ready` | 005 | 专用翻译模型体系、HTTP `Range` 下载器与双 Sidecar 真实推理 |
+| 006 | [AI 离线模型体系、多源下载器与双 Sidecar 真实推理](task/006-ai-models-and-sidecar-inference.md) | `done` | 005 | 专用翻译模型体系、HTTP `Range` 下载器与双 Sidecar 真实推理 |
 | 007 | [SQLite WAL 持久化缓存、BLAKE3 指纹与稳定性加固](task/007-sqlite-wal-persistence-and-stability.md) | `planned` | 006 | `blake3` 指纹、`rusqlite` WAL 缓存、Sidecar 守护与崩溃采集 |
 | 008 | [Slint 视觉设计系统与原生毛玻璃窗口壳](task/008-slint-design-system-and-window-chrome.md) | `ready` | 005 | `tokens.slint` 视觉体系、SVG 图标库与无边框毛玻璃窗口壳 |
 | 009 | [Slint 影院级播控交互、时间轴预览与交互式双语字幕](task/009-slint-playback-controls-and-interactive-subtitles.md) | `planned` | 008 | 自动隐藏播控栏、字幕区间时间轴、快捷键 OSD 与交互式双语字幕 |

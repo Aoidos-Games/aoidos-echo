@@ -31,8 +31,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Linux GUI dev libraries for Slint
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev
+      - name: Install Linux GUI and SDK runtime dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev libva2 libva-drm2
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -61,11 +61,23 @@ jobs:
       - name: Verify native Git hooks build
         run: cargo hooks check
 
-      - name: Verify sdk-lock.toml via fetch-sdk
+      - name: Verify released SDK archives via fetch-sdk
         run: |
-          cargo xtask fetch-sdk --target linux-x64
-          cargo xtask fetch-sdk --target macos-arm64
-          cargo xtask fetch-sdk --target win-x64
+          for target in linux-x64 macos-arm64 win-x64; do
+            for package in media ggml asr-worker llm-worker; do
+              cargo xtask fetch-sdk --target "$target" --package "$package"
+            done
+          done
+          cargo xtask fetch-sdk --target linux-x64 --package ggml-cuda
+
+      - name: Smoke-test Linux SDK workers and native media linkage
+        run: |
+          sdk_root="$PWD/.toolchain/sdk/linux-x64"
+          "$sdk_root/aoidos-sdk-asr-worker-linux-x64/bin/aoidos-asr-worker" --self-test
+          "$sdk_root/aoidos-sdk-llm-worker-linux-x64/bin/aoidos-llm-worker" --self-test
+          export AOIDOS_SDK_MEDIA_LIB_DIR="$sdk_root/aoidos-sdk-media-linux-x64/lib"
+          export LD_LIBRARY_PATH="$AOIDOS_SDK_MEDIA_LIB_DIR"
+          cargo test --locked -p echo-app --lib --features native-media
 
       - name: Check RustSec advisories, licenses and dependency policy
         run: cargo dependency-audit

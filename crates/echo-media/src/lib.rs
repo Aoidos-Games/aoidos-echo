@@ -4,14 +4,16 @@
 //! 负责双解复用器预读窗口规划、硬解降级策略与 ASS 特效字幕渲染调度。
 
 use aoidos_media::{
-    AssCanvasSize, AssRenderer, AudioPcmChunk, DemuxRole, HwAccelPolicy, LibAssRenderer,
-    MediaError, NullAssRenderer, Pts, RgbaBitmapSlice,
+    AssCanvasSize, AssRenderer, AudioPcmChunk, DemuxRole, FfmpegDecoder, HwAccelPolicy,
+    LibAssRenderer, MediaDecoder, MediaError, NullAssRenderer, Pts, RgbaBitmapSlice,
 };
 use aoidos_platform::host::HOST_OS;
 use echo_core::AudioMasterClock;
 
+pub mod asr_prefetch;
 pub mod pipeline;
 
+pub use asr_prefetch::BackgroundAsrPrefetch;
 pub use pipeline::{PlaybackPipeline, PumpStats, QueueBounds, SyntheticMediaDecoder};
 
 /// AI 预读解复用器默认超前播放窗口（毫秒，契约区间 15–30 秒）。
@@ -51,6 +53,150 @@ impl DualDemuxConfig {
 /// 将解码后的音频块转换为 `aoidos-asr-worker` 要求的 16kHz Mono `f32` PCM。
 pub fn prepare_asr_audio(chunk: &AudioPcmChunk) -> Result<AudioPcmChunk, MediaError> {
     chunk.to_asr_pcm_16k_mono()
+}
+
+/// 连续的 16 kHz 单声道样本与其媒体时间轴起点。
+#[derive(Debug)]
+pub struct AsrAudioBatch {
+    pub start_ms: i64,
+    pub samples: Vec<f32>,
+}
+
+impl AsrAudioBatch {
+    const SAMPLE_RATE: u32 = 16_000;
+}
+
+/// 将解码器的小 PCM 包聚合成适合语音检测的推理窗口。
+#[derive(Default)]
+pub struct AsrAudioBatcher {
+    pending: Option<PendingAsrAudioBatch>,
+}
+
+#[derive(Debug)]
+struct PendingAsrAudioBatch {
+    start_us: i64,
+    samples: Vec<f32>,
+}
+
+impl AsrAudioBatcher {
+    /// 追加一个已重采样的 PCM 包。
+    /// 120ms 内的间隙按 16kHz 样本补静音，重叠部分裁去，较大的 PTS 断点提交前一窗口。
+    pub fn push(&mut self, chunk: AudioPcmChunk) -> Option<AsrAudioBatch> {
+        if chunk.samples.is_empty() {
+            return None;
+        }
+        let mut start_us = chunk.pts.as_micros();
+        let mut samples = chunk.samples;
+        if start_us < 0 {
+            let sample_rate = i128::from(AsrAudioBatch::SAMPLE_RATE);
+            let negative_samples = ((-i128::from(start_us) * sample_rate) + 999_999) / 1_000_000;
+            if negative_samples >= samples.len() as i128 {
+                return None;
+            }
+            let discarded_us = (negative_samples * 1_000_000 + sample_rate - 1) / sample_rate;
+            start_us = (i128::from(start_us) + discarded_us) as i64;
+            samples.drain(..negative_samples as usize);
+        }
+        let batch = PendingAsrAudioBatch { start_us, samples };
+        if let Some(pending) = &mut self.pending {
+            let sample_delta = batch.start_us as i128 * i128::from(AsrAudioBatch::SAMPLE_RATE)
+                - pending.start_us as i128 * i128::from(AsrAudioBatch::SAMPLE_RATE)
+                - pending.samples.len() as i128 * 1_000_000;
+            let gap_samples = round_sample_delta(sample_delta);
+            if gap_samples.unsigned_abs() > 1_920 {
+                let completed = self.pending.replace(batch);
+                return completed.map(PendingAsrAudioBatch::into_public);
+            }
+
+            if gap_samples > 0 {
+                pending.samples.resize(
+                    pending.samples.len().saturating_add(gap_samples as usize),
+                    0.0,
+                );
+                pending.samples.extend(batch.samples);
+            } else if gap_samples < 0 {
+                let overlap = gap_samples.unsigned_abs().min(batch.samples.len() as u128) as usize;
+                pending.samples.extend_from_slice(&batch.samples[overlap..]);
+            } else {
+                pending.samples.extend(batch.samples);
+            }
+        } else {
+            self.pending = Some(batch);
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|batch| batch.samples.len() >= 160_000)
+        {
+            return self.finish();
+        }
+        None
+    }
+
+    /// 提交末尾不足一个窗口的样本。
+    pub fn finish(&mut self) -> Option<AsrAudioBatch> {
+        self.pending.take().map(PendingAsrAudioBatch::into_public)
+    }
+
+    /// 下一包位于当前聚合窗口 120ms 以外时，先提交已有样本。
+    pub fn finish_before_discontinuity(&mut self, next_pts: Pts) -> Option<AsrAudioBatch> {
+        let pending = self.pending.as_ref()?;
+        let sample_rate = i128::from(AsrAudioBatch::SAMPLE_RATE);
+        let sample_delta = i128::from(next_pts.as_micros()) * sample_rate
+            - i128::from(pending.start_us) * sample_rate
+            - pending.samples.len() as i128 * 1_000_000;
+        if round_sample_delta(sample_delta).unsigned_abs() > 1_920 {
+            self.finish()
+        } else {
+            None
+        }
+    }
+}
+
+impl PendingAsrAudioBatch {
+    fn into_public(self) -> AsrAudioBatch {
+        AsrAudioBatch {
+            start_ms: self.start_us / 1_000,
+            samples: self.samples,
+        }
+    }
+}
+
+fn round_sample_delta(sample_numerator: i128) -> i128 {
+    let half_sample = 500_000;
+    if sample_numerator < 0 {
+        -((-sample_numerator + half_sample) / 1_000_000)
+    } else {
+        (sample_numerator + half_sample) / 1_000_000
+    }
+}
+
+/// 为无头任务顺序解码真正的音频流。
+pub struct AsrAudioReader {
+    decoder: FfmpegDecoder,
+    batcher: AsrAudioBatcher,
+}
+
+impl AsrAudioReader {
+    /// 以 AI 预读角色打开媒体，对解码失败直接返回错误。
+    pub fn open(path: &std::path::Path) -> Result<Self, MediaError> {
+        let decoder =
+            FfmpegDecoder::open(path, DemuxRole::AiPrefetch, HwAccelPolicy::software_only())?;
+        Ok(Self {
+            decoder,
+            batcher: AsrAudioBatcher::default(),
+        })
+    }
+
+    /// 返回下一个 16 kHz 音频窗口，直到读完整条音轨。
+    pub fn next_batch(&mut self) -> Result<Option<AsrAudioBatch>, MediaError> {
+        while let Some(chunk) = self.decoder.next_audio_chunk()? {
+            if let Some(batch) = self.batcher.push(prepare_asr_audio(&chunk)?) {
+                return Ok(Some(batch));
+            }
+        }
+        Ok(self.batcher.finish())
+    }
 }
 
 /// 动态 ASS 字幕光栅化后端：优先使用原生 `libass`，未启用或不可用时透明降级为 `NullAssRenderer`。
@@ -157,6 +303,130 @@ impl<R: AssRenderer> SubtitleOverlayEngine<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn asr_chunk(start_us: i64, samples: &[f32]) -> AudioPcmChunk {
+        AudioPcmChunk {
+            pts: Pts::from_micros(start_us),
+            sample_rate: AsrAudioBatch::SAMPLE_RATE,
+            channels: 1,
+            samples: samples.to_vec(),
+        }
+    }
+
+    #[test]
+    fn asr_batcher_preserves_short_gaps_and_overlaps_on_sample_timeline() {
+        let mut gap_batcher = AsrAudioBatcher::default();
+        assert!(
+            gap_batcher
+                .push(asr_chunk(0, &[1.0, 2.0, 3.0, 4.0]))
+                .is_none()
+        );
+        assert!(gap_batcher.push(asr_chunk(375, &[5.0, 6.0, 7.0])).is_none());
+        let gap = match gap_batcher.finish() {
+            Some(batch) => batch,
+            None => panic!("短间隙后的 PCM 窗口应当保留"),
+        };
+        assert_eq!(gap.start_ms, 0);
+        assert_eq!(gap.samples, [1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 5.0, 6.0, 7.0]);
+
+        let mut overlap_batcher = AsrAudioBatcher::default();
+        assert!(
+            overlap_batcher
+                .push(asr_chunk(0, &[1.0, 2.0, 3.0, 4.0]))
+                .is_none()
+        );
+        assert!(
+            overlap_batcher
+                .push(asr_chunk(125, &[3.0, 4.0, 5.0, 6.0]))
+                .is_none()
+        );
+        let overlap = match overlap_batcher.finish() {
+            Some(batch) => batch,
+            None => panic!("重叠后的 PCM 窗口应当保留"),
+        };
+        assert_eq!(overlap.samples, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn asr_batcher_uses_microsecond_pts_and_splits_large_discontinuities() {
+        let mut jitter_batcher = AsrAudioBatcher::default();
+        assert!(jitter_batcher.push(asr_chunk(0, &[1.0; 8])).is_none());
+        assert!(jitter_batcher.push(asr_chunk(509, &[2.0; 8])).is_none());
+        let jitter = match jitter_batcher.finish() {
+            Some(batch) => batch,
+            None => panic!("亚样本量化误差应与相邻 PCM 连续合并"),
+        };
+        assert_eq!(jitter.samples.len(), 16);
+
+        let mut batcher = AsrAudioBatcher::default();
+        assert!(batcher.push(asr_chunk(0, &[1.0; 8])).is_none());
+        assert!(batcher.push(asr_chunk(532, &[2.0; 8])).is_none());
+        let joined = match batcher.finish() {
+            Some(batch) => batch,
+            None => panic!("微秒 PTS 应将亚毫秒间隙对齐至一个样本"),
+        };
+        assert_eq!(joined.samples.len(), 17);
+        assert_eq!(joined.samples[8], 0.0);
+
+        assert!(batcher.push(asr_chunk(1_000, &[1.0; 8])).is_none());
+        let completed = batcher.push(asr_chunk(200_000, &[2.0; 8]));
+        assert!(matches!(completed, Some(batch) if batch.samples == [1.0; 8]));
+        let next = match batcher.finish() {
+            Some(batch) => batch,
+            None => panic!("较大时间断点应开启新窗口"),
+        };
+        assert_eq!(next.start_ms, 200);
+        assert_eq!(next.samples, [2.0; 8]);
+    }
+
+    #[test]
+    fn asr_batcher_ignores_empty_pcm_chunks() {
+        let mut batcher = AsrAudioBatcher::default();
+        assert!(batcher.push(asr_chunk(0, &[])).is_none());
+        assert!(batcher.finish().is_none());
+    }
+
+    #[test]
+    fn asr_batcher_discards_fully_negative_audio_without_dropping_zero_pts_audio() {
+        let mut batcher = AsrAudioBatcher::default();
+        assert!(batcher.push(asr_chunk(-10_000, &[1.0; 160])).is_none());
+        assert!(batcher.push(asr_chunk(0, &[2.0; 160])).is_none());
+
+        let batch = match batcher.finish() {
+            Some(batch) => batch,
+            None => panic!("PTS 为零的有效 PCM 应保留"),
+        };
+        assert_eq!(batch.start_ms, 0);
+        assert_eq!(batch.samples, [2.0; 160]);
+    }
+
+    #[test]
+    fn asr_batcher_clips_negative_prefix_and_keeps_audio_after_zero() {
+        let mut batcher = AsrAudioBatcher::default();
+        let mut samples = vec![1.0; 160];
+        samples.extend([2.0; 160]);
+        assert!(batcher.push(asr_chunk(-10_000, &samples)).is_none());
+
+        let batch = match batcher.finish() {
+            Some(batch) => batch,
+            None => panic!("横跨零点的有效 PCM 应保留"),
+        };
+        assert_eq!(batch.start_ms, 0);
+        assert_eq!(batch.samples, [2.0; 160]);
+    }
+
+    #[test]
+    fn asr_batcher_flushes_before_sparse_next_window_but_keeps_contiguous_audio() {
+        let mut batcher = AsrAudioBatcher::default();
+        assert!(batcher.push(asr_chunk(0, &[1.0; 160])).is_none());
+        assert!(
+            batcher
+                .finish_before_discontinuity(Pts::from_millis(10))
+                .is_none()
+        );
+        let completed = batcher.finish_before_discontinuity(Pts::from_millis(60_000));
+        assert!(matches!(completed, Some(batch) if batch.samples == [1.0; 160]));
+    }
 
     #[test]
     fn dual_demux_clamps_prefetch_window_to_15_to_30_seconds() {

@@ -115,6 +115,7 @@ pub struct SubtitleSegment {
 pub struct SubtitleIndex {
     by_start: BTreeMap<i64, Vec<SubtitleSegment>>,
     min_generation: u64,
+    max_duration_ms: u64,
 }
 
 impl SubtitleIndex {
@@ -123,6 +124,7 @@ impl SubtitleIndex {
         Self {
             by_start: BTreeMap::new(),
             min_generation: 0,
+            max_duration_ms: 0,
         }
     }
 
@@ -136,6 +138,9 @@ impl SubtitleIndex {
         if segment.end_ms <= segment.start_ms || segment.generation < self.min_generation {
             return false;
         }
+        self.max_duration_ms = self
+            .max_duration_ms
+            .max(segment.end_ms.abs_diff(segment.start_ms));
         self.by_start
             .entry(segment.start_ms)
             .or_default()
@@ -143,11 +148,35 @@ impl SubtitleIndex {
         true
     }
 
+    /// 将翻译回填到对应的当前代际字幕，保持原有时间轴与顺序。
+    pub fn apply_translation(&mut self, translated: SubtitleSegment) -> bool {
+        if translated.generation < self.min_generation || translated.translated_text.is_none() {
+            return false;
+        }
+        let Some(segment) = self
+            .by_start
+            .get_mut(&translated.start_ms)
+            .and_then(|group| {
+                group.iter_mut().find(|segment| {
+                    segment.end_ms == translated.end_ms
+                        && segment.generation == translated.generation
+                        && segment.source_text == translated.source_text
+                })
+            })
+        else {
+            return false;
+        };
+        segment.translated_text = translated.translated_text;
+        true
+    }
+
     /// 查询在 `pts_ms` 时刻应当显示的所有字幕片段。
     #[must_use]
     pub fn active_at(&self, pts_ms: i64) -> Vec<&SubtitleSegment> {
+        // 活跃字幕的起点距当前 PTS 不会超过索引中的最长有效区间，因此只需扫描该范围。
+        let earliest_start = pts_ms.saturating_sub_unsigned(self.max_duration_ms);
         self.by_start
-            .range(..=pts_ms)
+            .range(earliest_start..=pts_ms)
             .flat_map(|(_, items)| items.iter())
             .filter(|seg| seg.start_ms <= pts_ms && pts_ms < seg.end_ms)
             .collect()
@@ -288,6 +317,55 @@ mod tests {
 
         let srt = index.export_srt(true);
         assert!(srt.contains("00:00:01,000 --> 00:00:03,500\n你好世界\nHello world\n"));
+    }
+
+    #[test]
+    fn subtitle_index_active_range_keeps_overlaps_and_half_open_boundaries() {
+        let mut index = SubtitleIndex::new();
+        for (start_ms, end_ms, text) in [
+            (0, 1_001, "older"),
+            (900, 1_100, "overlap"),
+            (1_000, 1_200, "starts at query"),
+            (1_100, 1_300, "touches query end"),
+        ] {
+            assert!(index.insert(SubtitleSegment {
+                start_ms,
+                end_ms,
+                source_text: text.into(),
+                translated_text: None,
+                generation: 1,
+            }));
+        }
+
+        let active = index.active_at(1_000);
+        assert_eq!(
+            active
+                .iter()
+                .map(|segment| segment.source_text.as_str())
+                .collect::<Vec<_>>(),
+            ["older", "overlap", "starts at query"]
+        );
+        assert_eq!(index.active_at(1_100).len(), 2);
+        assert!(index.active_at(1_300).is_empty());
+    }
+
+    #[test]
+    fn subtitle_index_active_range_handles_the_full_signed_timestamp_span() {
+        let mut index = SubtitleIndex::new();
+        assert!(index.insert(SubtitleSegment {
+            start_ms: i64::MIN,
+            end_ms: i64::MAX,
+            source_text: "long interval".into(),
+            translated_text: None,
+            generation: 1,
+        }));
+        assert!(
+            index
+                .active_at(0)
+                .iter()
+                .any(|segment| { segment.source_text == "long interval" })
+        );
+        assert!(index.active_at(i64::MAX).is_empty());
     }
 
     #[test]

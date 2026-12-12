@@ -66,6 +66,7 @@ flowchart LR
 | `crates/echo-audio` | `cpal` + `ringbuf` 音频输出、重采样消费与主同步时钟维护 | 音频设备控制与当前播放 PTS 查询 |
 | `crates/echo-render` | `wgpu` 视频与 ASS RGBA 纹理合成管线、NV12/P010 WGSL 着色器、Slint 纹理桥接 | 接收视频帧与 ASS 叠加位图并桥接至 Slint 图像控件 |
 | `crates/echo-models` | GPU 显存分级探测、多源模型下载（HF / HF 镜像 / ModelScope / 自定义 URL）、HTTP `Range` 断点续传与 SHA-256 校验 | 硬件档位建议、模型清单与本地权重路径（成熟后可评估迁入 `aoidos-kit`） |
+| `crates/echo-inference` | 桌面与 CLI 共用的双 Sidecar 配置、握手、进程会话及批译 DTO | 不依赖 UI 或媒体播放适配层 |
 | `crates/echo-cli` | 共享无头批处理引擎（命令行参数解析、队列调度、进度条、`.srt` 自动落盘），无 GUI 依赖 | 同时供 `echo-app`（内置 `sub` 子命令）与 `echo-cli-bin` 消费 |
 | `crates/echo-app` | 主桌面端二进制 `aoidos-echo`（终端传 `sub` 子命令时在 Slint 初始化前直接分发至 `echo-cli`；无参数启动 Slint GUI 与毛玻璃适配） | 桌面端组合根装配 |
 | `crates/echo-cli-bin` | 极薄独立无头二进制 `aoidos-echo-cli`（零 Slint/GUI/窗口系统依赖），供 Linux 服务器、Docker 与 NAS 使用 | 独立命令行入口 |

@@ -10,11 +10,13 @@
 
 ```bash
 cargo echo                  # 启动桌面端窗口（等同 cargo run）
-cargo echo sub <video>      # 无头字幕任务（不初始化 GUI）
 cargo echo models           # 查看显存分级推荐与专用翻译模型预设
+cargo echo-cli models download whisper-small-q5_1  # 下载指定模型，重跑同一命令可续传
 cargo echo-cli --version    # 运行独立零 GUI 无头二进制
 cargo quality               # 格式、分层、Clippy、全量单测与 Git hooks 验证
 ```
+
+使用 `native-media` 构建时，两个 CLI 入口均可对视频生成双语字幕。先按[原生 SDK 与模型配置](ai-docs/architecture/ai-pipeline/README.md#运行离线推理)安装媒体库、独立 Worker 和模型。
 
 | 入口 | 内容 |
 | --- | --- |

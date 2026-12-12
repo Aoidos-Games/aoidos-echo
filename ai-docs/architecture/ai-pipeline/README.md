@@ -1,4 +1,4 @@
-# AI 推理管线、混合调度、模型管理与持久化（规划）
+# AI 推理管线、混合调度、模型管理与持久化
 
 ## 双独立 Sidecar 通信与二进制帧协议（`echo-ipc`）
 
@@ -6,15 +6,33 @@
 - **传输通道**：采用父子进程 **`stdin` / `stdout` 管道**传递二进制帧，**`stderr`** 专用于结构化日志（JSON Lines）。
   - 16kHz `f32` 单声道音频码率仅约 64 KB/s，管道吞吐充裕；无临时 Socket 文件或端口冲突；主进程异常退出时操作系统自动通过管道 EOF 触发子进程回收。
 - **帧结构**：`[u32_le payload_len][u8 frame_type][payload bytes]`
-  - **控制/文本帧**：使用 `postcard` 或 `MessagePack` 序列化（如 `InitBackend`、`LoadModel`、`CancelJob`、`AsrSegment`、`TranslateBatch`、`HealthPing`）。
-  - **音频数据帧**：原始 `f32` PCM 字节流直接传输，零序列化开销。
+  - `ControlHello`、`AsrSegment`、`TranslateBatch` 与 `TranslateResult` 使用 UTF-8 JSON。音频数据帧直接传输小端 `f32` PCM。
+  - ASR 响应的时间戳相对于当前 PCM 窗口，宿主换算到媒体时间轴。`TranslateBatch` 带上最近三句原文和 JSON 术语表，返回行数漂移时逐句重试。
 - **Seek 抢占与异常恢复**：
-  - 每次打开视频、切换音轨或 Seek 未命中缓存区间时，递增会话代际号并发送 `CancelJob` 帧中断低优先级块，丢弃旧代际迟到结果，1–3 秒内恢复新位置字幕。
-  - 状态机持续监控子进程退出码与心跳超时；若探测到 GPU 驱动异常崩溃或 OOM，自动标记对应后端不可用并切换为 `ggml-cpu` 重启受影响的单个 Worker，另一条管线不受波及。
+  - 桌面端用后台线程独立解码和重采样 AI 音轨，最多保留一个待消费的 PCM 批次。播放线程按主时钟请求预读并轮询结果。无头批处理顺序解码同一套 16 kHz PCM 窗口。
+  - 打开视频或 Seek 会建立新的代际，清空旧预读窗口。推理线程尽可能发送 `CancelJob` 帧，终止仍在等待同步结果的 Worker。PCM 批次、原文识别与翻译回填均检查代际。
+  - 两条推理通路分别在后台运行，Worker 崩溃后重启并重试同代窗口一次。模型初始化失败支持 CPU 回退。持久化和长期守护见[任务 007](../../task/007-sqlite-wal-persistence-and-stability.md)。
+- `echo-inference` 保存桌面与 CLI 共用的模型和 Worker 路径解析、握手、推理响应映射及翻译兜底策略。
+
+## 运行离线推理
+
+开发环境先运行 `cargo xtask fetch-sdk --package media`、`cargo xtask fetch-sdk --package asr-worker` 和 `cargo xtask fetch-sdk --package llm-worker`。设置 `AOIDOS_SDK_DIR` 为解压目标目录（例如 `.toolchain/sdk/linux-x64`），并将媒体产物的 `lib/` 加到系统动态库搜索路径。构建时用 `AOIDOS_SDK_MEDIA_LIB_DIR` 指向包含桥接库和 libass 的目录。
+
+使用 `cargo echo-cli models` 查看档位与模型 ID，再用 `cargo echo-cli models download <id>` 安装 ASR 和翻译模型。也可通过 `--asr-model`、`--llm-model` 指定本地权重。
+
+```bash
+cargo run -p echo-cli-bin --features native-media -- sub movie.mkv --bilingual --target-language zh
+cargo run -p echo-cli-bin --features native-media -- sub movie.mkv --srt original.srt --mono --target-language zh
+cargo run -p echo-app --features native-media -- movie.mkv
+```
+
+`--srt` 直接翻译外部字幕。视频的 `--mono` 仅保存原文，外挂字幕的 `--mono` 保存译文。字幕原子发布为 `movie.srt`，已占用时依次采用 `movie.aoidos.srt`、`movie.aoidos.2.srt` 等文件名。CLI 的 `--glossary` 与桌面端的 `AOIDOS_GLOSSARY` 接受源词至目标词的 JSON 对象。
+
+有已锁定 CUDA 产物的平台可运行 `cargo xtask fetch-sdk --package ggml-cuda`，再设置 `AOIDOS_GGML_PLUGIN_DIR` 为插件包的 `lib/`。插件与 `aoidos-llm-worker` 的 GGML 版本配套。通过 `--gpu-layers` 或 `AOIDOS_LLM_GPU_LAYERS` 控制翻译 GPU 卸载，设为 0 时在 CPU 上推理。
 
 ## 混合字幕调度器、SQLite 缓存与 `.srt` 自动落盘
 
-播放器采用 **“渐进式边看边算 + 全片/队列批处理”** 混合架构，底层共用同一套基于时间区间（Time Range）的任务调度器：
+桌面端按播放时间预读并按代际回填实时字幕。无头 CLI 按源顺序处理完整音轨或外挂字幕。两条路径共用 PCM 窗口、Sidecar 会话和批译规则。跨会话时间区间的去重和恢复见[任务 007](../../task/007-sqlite-wal-persistence-and-stability.md)。
 
 ### 快速文件指纹与 SQLite（WAL）持久化
 
@@ -31,14 +49,11 @@
 
 ### 同目录 `.srt` 自动落盘策略
 
-当整片字幕全部就绪时，自动在视频所在目录写出 `.srt` 外挂字幕：
-
-- **安全命名规范**：默认 `<视频文件名>.<目标语言>.srt`（或双语 `<视频文件名>.bilingual.<目标语言>.srt`，可自定义），**严格禁止覆盖用户原有同名 `.srt`**；若检测到同名文件已存在，自动追加 `.aoidos` 后缀（如 `movie.aoidos.zh.srt`）。
-- **原子写入与只读容错**：先写入同目录临时文件 `.tmp` 再原子无覆盖发布（复用 `aoidos-platform` 的 `file-publication`）；若目标目录为只读挂载（如只读 NAS / 光盘镜像），静默保留在本地 SQLite 缓存中并给予轻量提示，不中断播放。
+无头批处理的文件命名与发布规则见[运行离线推理](#运行离线推理)。播放过程中持久化字幕，以及在只读挂载下恢复缓存，见[任务 007](../../task/007-sqlite-wal-persistence-and-stability.md)。
 
 ## 翻译质量保障与自定义术语表
 
-- **滑动窗口批译与防漂移校验**：每次向小参数 LLM 提交 3–6 句原文，附带前 3 句已定稿译文作为只读上下文，强制按编号格式（`[1] ...`）输出并校验行数；若检测到漏行、合并或串行，自动回退为单句重译。
+- **滑动窗口批译与防漂移校验**：每批最多 4 句，附带前 3 句原文作为只读上下文。Worker 要求模型保留句间分隔符，再把译文封装成 JSON 字符串数组。宿主在行数漂移时逐句重试。
 - **自定义术语表（Glossary）**：支持为单部视频或整季剧集绑定轻量 JSON 术语表（人名、专有名词对照），自动注入翻译 Prompt。
 - **外挂 `.srt` 离线翻译**：直接跳过 VAD 与 ASR，仅调用 `aoidos-llm-worker` 完成离线翻译并复用同一套缓存与导出流程。
 
@@ -56,4 +71,7 @@
 ## 多源离线模型管理器
 
 - 安装包本体约 50–150 MB，不内置大模型权重。
-- 支持多下载源切换（HuggingFace 官方、HF 镜像站、ModelScope 及自定义 URL）、HTTP `Range` 断点续传、SHA-256 强制校验与本地缓存空间清理；同时支持按需下载 `aoidos-sdk-ggml-cuda-<target>` 可选加速插件包。
+- `aoidos-echo models download <id>` 与 `aoidos-echo-cli models download <id>` 共用 `echo-models` 下载器。默认源为 Hugging Face。通过 `--mirror` 选择 `hf-mirror`、`modelscope`、兼容 Hugging Face 路径的基础 URL，或带 `{filename}` 的 HTTP(S) URL 模板。模板可用 `{repo_path}` 复用清单仓库路径，也可直接写入镜像的不同仓库路径。镜像需要提供相同的文件内容。
+- 下载器需要系统 `curl` 7.63.0 或更新版本。再次执行下载命令时，按摘要查找本地 `.part` 文件，以 HTTP `Range` 从已写入的位置续传，也可切换到拥有同一权重的其他镜像。对忽略或拒绝 `Range` 的镜像发起一次完整请求。[curl 7.63.0 变更记录](https://curl.se/ch/7.63.0.html)
+- 发布前验证锁定的字节数和 SHA-256，通过 `aoidos-platform::file_publication` 无覆盖发布。已有权重必须通过同样的校验才会复用。下载器清理摘要错误的暂存文件。
+- 本地缓存空间管理由后续模型中心任务实现。
