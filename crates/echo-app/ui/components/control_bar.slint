@@ -1,6 +1,7 @@
-// 底部半透明播控栏：播放/暂停、-10s/+10s Seek、时间戳、倍速与静音控制。
+// 悬浮玻璃播控条。图标使用悬停说明，时间与倍速保持可见。
 
 import { EchoTheme } from "../tokens.slint";
+import { EchoIconButton } from "../atoms/icon_button.slint";
 
 export component EchoControlBar inherits Rectangle {
     in property <bool> is-playing: false;
@@ -9,8 +10,10 @@ export component EchoControlBar inherits Rectangle {
     in property <string> pause-label: "Pause";
     in property <string> seek-back-label: "-10s";
     in property <string> seek-forward-label: "+10s";
-    in property <string> sound-label: "Sound";
-    in property <string> muted-label: "Muted";
+    in property <string> sound-label: "Unmute";
+    in property <string> muted-label: "Mute";
+    in property <string> fullscreen-label: "Fullscreen";
+    in property <string> change-rate-label: "Change playback speed";
     in property <string> rate-label: "1.00x";
     in property <string> current-time-label: "00:00:00";
 
@@ -18,123 +21,90 @@ export component EchoControlBar inherits Rectangle {
     callback seek-relative(int);
     callback cycle-rate();
     callback toggle-mute();
+    callback toggle-fullscreen();
 
     height: EchoTheme.controlbar-height;
-    background: EchoTheme.surface-controls;
 
-    HorizontalLayout {
-        padding-left: 20px;
-        padding-right: 20px;
-        spacing: 14px;
-        alignment: space-between;
+    Rectangle {
+        x: EchoTheme.space-xl;
+        y: EchoTheme.space-sm;
+        width: parent.width - EchoTheme.space-xl * 2;
+        height: EchoTheme.controlbar-surface-height;
+        border-radius: EchoTheme.radius-lg;
+        background: EchoTheme.surface-controls;
+        border-width: EchoTheme.border-width;
+        border-color: EchoTheme.border-soft;
 
-        HorizontalLayout {
-            spacing: 10px;
+        VerticalLayout {
+            alignment: center;
 
-            Rectangle {
-                width: 76px;
-                height: 34px;
-                border-radius: EchoTheme.radius-md;
-                background: EchoTheme.accent-primary;
+            HorizontalLayout {
+                height: EchoTheme.primary-control-height;
+                padding-left: EchoTheme.space-md;
+                padding-right: EchoTheme.space-md;
+                spacing: EchoTheme.space-sm;
 
-                Text {
-                    text: root.is-playing ? root.pause-label : root.play-label;
-                    color: EchoTheme.text-primary;
-                    font-size: 13px;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-
-                TouchArea {
+                EchoIconButton {
+                    width: EchoTheme.play-button-width;
+                    height: EchoTheme.primary-control-height;
+                    primary: true;
+                    icon-name: root.is-playing ? "pause" : "play";
+                    hint: root.is-playing ? root.pause-label : root.play-label;
                     clicked => { root.toggle-play(); }
                 }
-            }
 
-            Rectangle {
-                width: 54px;
-                height: 34px;
-                border-radius: EchoTheme.radius-md;
-                background: EchoTheme.surface-button;
-
-                Text {
-                    text: root.seek-back-label;
-                    color: EchoTheme.text-body;
-                    font-size: 13px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-
-                TouchArea {
+                EchoIconButton {
+                    icon-name: "rewind";
+                    hint: root.seek-back-label;
                     clicked => { root.seek-relative(-10000); }
                 }
-            }
 
-            Rectangle {
-                width: 54px;
-                height: 34px;
-                border-radius: EchoTheme.radius-md;
-                background: EchoTheme.surface-button;
-
-                Text {
-                    text: root.seek-forward-label;
-                    color: EchoTheme.text-body;
-                    font-size: 13px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-
-                TouchArea {
+                EchoIconButton {
+                    icon-name: "forward";
+                    hint: root.seek-forward-label;
                     clicked => { root.seek-relative(10000); }
                 }
-            }
-
-            Text {
-                text: root.current-time-label;
-                color: EchoTheme.text-secondary;
-                font-size: 14px;
-                vertical-alignment: center;
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 10px;
-
-            Rectangle {
-                width: 60px;
-                height: 34px;
-                border-radius: EchoTheme.radius-md;
-                background: EchoTheme.surface-button;
 
                 Text {
-                    text: root.rate-label;
+                    text: root.current-time-label;
                     color: EchoTheme.text-body;
-                    font-size: 13px;
-                    horizontal-alignment: center;
+                    font-size: EchoTheme.font-body;
+                    font-weight: 600;
                     vertical-alignment: center;
                 }
 
-                TouchArea {
-                    clicked => { root.cycle-rate(); }
+                Rectangle { horizontal-stretch: 1; }
+
+                Rectangle {
+                    width: EchoTheme.rate-button-width;
+                    height: EchoTheme.control-size;
+                    border-radius: EchoTheme.radius-sm;
+                    background: pace.has-hover ? EchoTheme.surface-card-raised : EchoTheme.surface-card;
+                    accessible-role: button;
+                    accessible-label: root.change-rate-label + " " + root.rate-label;
+                    accessible-action-default => { root.cycle-rate(); }
+                    Text {
+                        text: root.rate-label;
+                        color: EchoTheme.text-body;
+                        font-size: EchoTheme.font-body;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    pace := TouchArea { clicked => { root.cycle-rate(); } }
+                    Tooltip { text: @markdown("\{root.change-rate-label}"); }
                 }
-            }
 
-            Rectangle {
-                width: 68px;
-                height: 34px;
-                border-radius: EchoTheme.radius-md;
-                background: EchoTheme.surface-button;
-
-                Text {
-                    text: root.is-muted ? root.muted-label : root.sound-label;
-                    color: EchoTheme.text-body;
-                    font-size: 13px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-
-                TouchArea {
+                EchoIconButton {
+                    icon-name: root.is-muted ? "mute" : "volume";
+                    hint: root.is-muted ? root.sound-label : root.muted-label;
                     clicked => { root.toggle-mute(); }
+                }
+
+                EchoIconButton {
+                    icon-name: "fullscreen";
+                    hint: root.fullscreen-label;
+                    clicked => { root.toggle-fullscreen(); }
                 }
             }
         }

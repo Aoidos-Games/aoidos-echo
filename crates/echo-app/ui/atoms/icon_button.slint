@@ -1,0 +1,38 @@
+// 工具栏图标按钮。操作说明供悬停提示和辅助技术共同使用。
+
+import { EchoTheme } from "../tokens.slint";
+import { EchoIcon } from "icon.slint";
+
+export component EchoIconButton inherits Rectangle {
+    in property <string> icon-name;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+    callback clicked();
+
+    width: EchoTheme.control-size;
+    height: EchoTheme.control-size;
+    border-radius: EchoTheme.radius-sm;
+    background: root.primary
+        ? (pointer.has-hover ? EchoTheme.accent-ready : EchoTheme.accent-primary)
+        : (pointer.has-hover ? EchoTheme.surface-card-raised : EchoTheme.surface-card);
+    animate background { duration: EchoTheme.motion-fast; }
+
+    accessible-role: button;
+    accessible-label: root.hint;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    EchoIcon {
+        name: root.icon-name;
+        width: EchoTheme.icon-size;
+        height: EchoTheme.icon-size;
+    }
+
+    pointer := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+
+    Tooltip { text: @markdown("\{root.hint}"); }
+}

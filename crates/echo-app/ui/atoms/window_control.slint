@@ -1,0 +1,34 @@
+// 自绘平台窗口按钮的共用呈现；动作由标题栏根据语义标识分派。
+
+import { EchoTheme } from "../tokens.slint";
+
+export component WindowControlButton inherits Rectangle {
+    in property <string> kind;
+    in property <bool> active: true;
+    in property <string> hint;
+    callback clicked(string);
+
+    width: EchoTheme.compact-control-size;
+    height: EchoTheme.compact-control-size;
+    border-radius: EchoTheme.radius-sm;
+    background: root.kind == "close" ? #342126 : EchoTheme.surface-card;
+    accessible-role: button;
+    accessible-label: root.hint;
+    accessible-enabled: root.active;
+    accessible-action-default => { if root.active { root.clicked(root.kind); } }
+    Tooltip { text: @markdown("\{root.hint}"); }
+
+    Text {
+        text: root.kind == "minimize" ? "−" : root.kind == "maximize" ? "□" : "×";
+        color: root.kind == "close" ? #ffd8d5 : EchoTheme.text-secondary;
+        font-size: EchoTheme.font-symbol;
+        font-weight: 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    TouchArea {
+        enabled: root.active;
+        clicked => { root.clicked(root.kind); }
+    }
+}

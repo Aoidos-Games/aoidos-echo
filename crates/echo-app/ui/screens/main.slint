@@ -1,0 +1,195 @@
+// 桌面播放器的自绘窗口壳、视频画布与空闲欢迎页。
+
+import { EchoTheme } from "../tokens.slint";
+export { EchoTheme } from "../tokens.slint";
+import { EchoRoundedClip } from "../atoms/rounded_clip.slint";
+import { EchoTopBar } from "../components/top_bar.slint";
+import { EchoSubtitleOverlay } from "../components/subtitle_overlay.slint";
+import { EchoControlBar } from "../components/control_bar.slint";
+import { WelcomePanel, RecentMediaRow } from "../components/welcome.slint";
+export { RecentMediaRow } from "../components/welcome.slint";
+
+export component EchoMainWindow inherits Window {
+    title: "Aoidos Echo";
+    icon: @image-url("../assets/echo-mark.svg");
+    preferred-width: EchoTheme.window-preferred-width;
+    preferred-height: EchoTheme.window-preferred-height;
+    min-width: EchoTheme.window-min-width;
+    min-height: EchoTheme.window-min-height;
+    full-screen: false;
+    no-frame: !root.native-titlebar-controls;
+    resize-border-width: root.native-titlebar-controls ? 0px : EchoTheme.window-resize-border;
+    background: root.composited-window ? transparent : EchoTheme.canvas-bg;
+
+    in-out property <image> video-frame;
+    in-out property <string> media-title: "No media loaded";
+    in-out property <string> status-badge: "Offline AI · Ready";
+    in-out property <string> state-playing-label: "Playing";
+    in-out property <string> state-paused-label: "Ready · Press Play";
+    in-out property <string> play-label: "Play";
+    in-out property <string> pause-label: "Pause";
+    in-out property <string> seek-back-label: "-10s";
+    in-out property <string> seek-forward-label: "+10s";
+    in-out property <string> sound-label: "Unmute";
+    in-out property <string> muted-label: "Mute";
+    in-out property <string> locale-label: "EN";
+
+    // 欢迎页与文件打开 API 由播放器控制层提供数据与文件选择器。
+    in-out property <bool> has-media: false;
+    in property <bool> welcome-motion-enabled: false;
+    in-out property <bool> drop-active: false;
+    in-out property <bool> drop-supported: true;
+    in-out property <[RecentMediaRow]> recent-media: [];
+    in-out property <string> open-label: "Open video";
+    in-out property <string> open-shortcut: "Ctrl + O · Choose a video file";
+    in-out property <string> welcome-title: "Your next story starts here";
+    in-out property <string> drop-label: "Drop a video anywhere to begin";
+    in-out property <string> recent-label: "RECENTLY PLAYED";
+    in-out property <string> open-error: "";
+    in-out property <string> fullscreen-label: "Toggle fullscreen";
+    in-out property <string> change-rate-label: "Change playback speed";
+    in-out property <string> change-language-label: "Change language";
+    in-out property <string> minimize-label: "Minimize window";
+    in-out property <string> maximize-label: "Maximize or restore window";
+    in-out property <string> close-label: "Close window";
+
+    in-out property <bool> is-playing: false;
+    in-out property <bool> is-muted: false;
+    in-out property <string> rate-label: "1.00x";
+    in-out property <string> current-time-label: "00:00:00";
+    in-out property <string> primary-subtitle: "";
+    in-out property <string> secondary-subtitle: "";
+    in-out property <bool> controls-visible: true;
+    in-out property <bool> pointer-active: true;
+    in-out property <bool> composited-window: false;
+    in-out property <bool> native-titlebar-controls: false;
+    in-out property <length> native-left-inset: 0px;
+    in-out property <[string]> window-buttons-left: [];
+    in-out property <[string]> window-buttons-right: [];
+    property <length> window-radius: root.composited-window && !root.maximized && !root.full-screen
+        ? EchoTheme.radius-md : 0px;
+
+    callback toggle-play();
+    callback seek-relative(int);
+    callback cycle-rate();
+    callback toggle-mute();
+    callback cycle-locale();
+    callback open-media();
+    callback open-recent(int);
+    callback toggle-fullscreen();
+    callback minimize-window();
+    callback toggle-maximize-window();
+    callback close-window();
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: EchoTheme.canvas-bg;
+        border-radius: root.window-radius;
+
+        // 只裁切会触及窗口四角的视频层，界面文字直接绘制到窗口。
+        if root.has-media : EchoRoundedClip {
+            width: 100%;
+            height: 100%;
+            radius: root.window-radius;
+            Image {
+                width: 100%;
+                height: 100%;
+                source: root.video-frame;
+                image-fit: contain;
+            }
+        }
+
+        if !root.has-media : WelcomePanel {
+            width: parent.width;
+            height: parent.height;
+            drop-active: root.drop-active;
+            motion-enabled: root.welcome-motion-enabled && !root.minimized;
+            drop-supported: root.drop-supported;
+            open-error: root.open-error;
+            welcome-title: root.welcome-title;
+            drop-label: root.drop-label;
+            open-label: root.open-label;
+            open-shortcut: root.open-shortcut;
+            recent-label: root.recent-label;
+            recent-media: root.recent-media;
+            open-media => { root.open-media(); }
+            open-recent(index) => { root.open-recent(index); }
+        }
+
+        // 标题栏与底部控制条在暂停态保持可见；播放时随鼠标活动显隐。
+        EchoTopBar {
+            y: 0px;
+            width: 100%;
+            window-radius: root.window-radius;
+            opacity: !root.is-playing || root.pointer-active ? 1 : 0;
+            active: !root.is-playing || root.pointer-active;
+            animate opacity { duration: EchoTheme.motion-normal; }
+            media-title: root.has-media ? root.media-title : "";
+            brand-mark: root.icon;
+            change-language-label: root.change-language-label;
+            minimize-label: root.minimize-label;
+            maximize-label: root.maximize-label;
+            close-label: root.close-label;
+            status-badge: root.status-badge;
+            locale-label: root.locale-label;
+            open-label: root.open-label;
+            native-titlebar-controls: root.native-titlebar-controls;
+            native-left-inset: root.native-left-inset > 0px ? root.native-left-inset : root.safe-area-insets.left;
+            window-buttons-left: root.window-buttons-left;
+            window-buttons-right: root.window-buttons-right;
+            cycle-locale => { root.cycle-locale(); }
+            open-media => { root.open-media(); }
+            minimize-window => { root.minimize-window(); }
+            toggle-maximize-window => { root.toggle-maximize-window(); }
+            close-window => { root.close-window(); }
+            toggle-fullscreen => { root.toggle-fullscreen(); }
+        }
+
+        if root.has-media && root.open-error != "" : Rectangle {
+            y: EchoTheme.topbar-height + EchoTheme.space-md;
+            width: EchoTheme.notice-width;
+            height: EchoTheme.notice-height;
+            background: #342126;
+            border-radius: EchoTheme.radius-sm;
+
+            Text {
+                text: root.open-error;
+                color: #ffaaa0;
+                font-size: EchoTheme.font-body;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        EchoSubtitleOverlay {
+            width: 100%;
+            height: 100%;
+            primary-subtitle: root.primary-subtitle;
+            secondary-subtitle: root.secondary-subtitle;
+            controls-visible: root.controls-visible;
+        }
+
+        if root.has-media && root.controls-visible : EchoControlBar {
+            y: parent.height - EchoTheme.controlbar-height;
+            width: 100%;
+            is-playing: root.is-playing;
+            is-muted: root.is-muted;
+            play-label: root.play-label;
+            pause-label: root.pause-label;
+            seek-back-label: root.seek-back-label;
+            seek-forward-label: root.seek-forward-label;
+            sound-label: root.sound-label;
+            muted-label: root.muted-label;
+            rate-label: root.rate-label;
+            fullscreen-label: root.fullscreen-label;
+            change-rate-label: root.change-rate-label;
+            current-time-label: root.current-time-label;
+            toggle-play => { root.toggle-play(); }
+            seek-relative(delta) => { root.seek-relative(delta); }
+            cycle-rate => { root.cycle-rate(); }
+            toggle-mute => { root.toggle-mute(); }
+            toggle-fullscreen => { root.toggle-fullscreen(); }
+        }
+    }
+}

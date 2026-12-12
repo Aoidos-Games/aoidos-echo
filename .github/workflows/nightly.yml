@@ -69,7 +69,7 @@ jobs:
           SDK_TARGET: ${{ fromJSON('{"linux":"linux-x64","windows":"win-x64","macos":"macos-arm64"}')[matrix.platform] }}
         run: bash .github/ci/native-sdk-smoke.sh "$SDK_TARGET"
 
-      - name: Smoke-test Slint GPU import and software desktop fallback
+      - name: Smoke-test Slint welcome, GPU import and software desktop fallback
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -78,6 +78,7 @@ jobs:
           export SLINT_WGPU_CPU=1
           env -u SLINT_BACKEND xvfb-run -a cargo test --locked -p echo-app --bin aoidos-echo desktop_slint_smoke -- --ignored --nocapture
           SLINT_BACKEND=winit-software xvfb-run -a cargo test --locked -p echo-app --bin aoidos-echo desktop_slint_smoke -- --ignored --nocapture
+          SLINT_BACKEND=winit-software xvfb-run -a cargo test --locked -p echo-app --bin aoidos-echo desktop_welcome_smoke -- --ignored --nocapture
           env -u SLINT_BACKEND AOIDOS_TEST_GPU_FAILURE=1 xvfb-run -a cargo test --locked -p echo-app --bin aoidos-echo desktop_automatic_fallback_smoke -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/desktop-fallback.log"
           grep -F 'wgpu 桌面后端启动失败，尝试软件后端' "$RUNNER_TEMP/desktop-fallback.log"
 

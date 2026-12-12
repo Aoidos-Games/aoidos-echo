@@ -26,4 +26,4 @@
 
 ## 结果与剩余项
 
-已完成 `echo-audio`、`echo-render`（含 BT.709/BT.2020 NV12、P010 与 ASS 叠加 WGSL 着色器及纯 Rust RGBA8 软合成回退）与 `echo-app`（`PlayerController`、`ui/main.slint` 与无头 `sub` 分发），并纳入 `xtask` 分层门禁与 `MIRI_SPEC`；剩余项为桌面图形/音频驱动实机联调（接入 `wgpu` 表面、`cpal` 音频流与 Slint 运行时渲染循环）。
+已完成 `echo-audio`、`echo-render`（含 BT.709/BT.2020 NV12、P010 与 ASS 叠加 WGSL 着色器及纯 Rust RGBA8 软合成回退）与 `echo-app`（`PlayerController`、`ui/screens/main.slint` 与无头 `sub` 分发），并纳入 `xtask` 分层门禁与 `MIRI_SPEC`；剩余项为桌面图形/音频驱动实机联调（接入 `wgpu` 表面、`cpal` 音频流与 Slint 运行时渲染循环）。

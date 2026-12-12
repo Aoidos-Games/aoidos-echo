@@ -33,17 +33,21 @@ impl DesktopRenderer {
     }
 
     pub fn select_backend() -> Result<(), slint::PlatformError> {
+        let selector = slint::BackendSelector::new()
+            .with_winit_window_attributes_hook(crate::window_chrome::window_attributes);
         #[cfg(feature = "gpu-rendering")]
         if Self::automatic_gpu_requested() {
             #[cfg(test)]
             if std::env::var_os("AOIDOS_TEST_GPU_FAILURE").is_some() {
                 return Err(slint::PlatformError::Other("测试 GPU 启动失败".into()));
             }
-            slint::BackendSelector::new()
-                .require_wgpu_30(slint::wgpu_30::WGPUConfiguration::default())
-                .select()?;
+            // 直接创建目标渲染器，省去 require_wgpu_30 的临时适配器枚举。
+            return crate::window_chrome::configure_gpu_backend(
+                selector.renderer_name("femtovg-wgpu".into()),
+            )
+            .select();
         }
-        Ok(())
+        selector.select()
     }
 
     pub fn gpu_setup_seen(&self) -> bool {
@@ -79,6 +83,8 @@ impl DesktopRenderer {
             let gpu = Rc::clone(&self.gpu);
             let gpu_setup_seen = Rc::clone(&self.gpu_setup_seen);
             let rendering_setup_seen = Rc::clone(&self.rendering_setup_seen);
+            let allow_cpu =
+                !Self::automatic_gpu_requested() || std::env::var_os("SLINT_WGPU_CPU").is_some();
             #[cfg(test)]
             let rendered_frames = Rc::clone(&self.rendered_frames);
             window
@@ -88,6 +94,12 @@ impl DesktopRenderer {
                         slint::GraphicsAPI::WGPU30 { device, queue, .. },
                     ) => {
                         rendering_setup_seen.set(true);
+                        if !allow_cpu
+                            && device.adapter_info().device_type
+                                == slint::wgpu_30::wgpu::DeviceType::Cpu
+                        {
+                            return;
+                        }
                         gpu_setup_seen.set(true);
                         *gpu.borrow_mut() =
                             Some(GpuFrameComposer::new(device.clone(), queue.clone()));
@@ -108,8 +120,7 @@ impl DesktopRenderer {
         }
         #[cfg(not(feature = "gpu-rendering"))]
         {
-            let _ = window;
-            false
+            window.set_rendering_notifier(|_, _| {}).is_ok()
         }
     }
 

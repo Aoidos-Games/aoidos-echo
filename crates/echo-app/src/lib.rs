@@ -24,7 +24,7 @@ use live_inference::LiveInference;
 const VIDEO_SYNC_TOLERANCE_MS: i64 = 20;
 
 /// 声明式 Slint 主窗口源码（供桌面端 Slint 编译与校验引用）。
-pub const MAIN_SLINT_UI: &str = include_str!("../ui/main.slint");
+pub const MAIN_SLINT_UI: &str = include_str!("../ui/screens/main.slint");
 
 /// 主程序启动模式。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,8 +85,7 @@ pub struct PlayerController {
     subtitles: SubtitleIndex,
     file_subtitles: Vec<SubtitleSegment>,
     live_inference: Option<LiveInference>,
-    playlist: Vec<PathBuf>,
-    current_index: Option<usize>,
+    current_video: Option<PathBuf>,
 }
 
 impl Default for PlayerController {
@@ -119,8 +118,7 @@ impl PlayerController {
             subtitles: SubtitleIndex::new(),
             file_subtitles: Vec::new(),
             live_inference: None,
-            playlist: Vec::new(),
-            current_index: None,
+            current_video: None,
         }
     }
 
@@ -157,8 +155,7 @@ impl PlayerController {
         let gen_id = self.clock.seek(0);
         self.audio_seek_floor = Pts::from_millis(0);
         self.audio_frames_queued = 0;
-        self.current_index = Some(self.playlist.len());
-        self.playlist.push(path.clone());
+        self.current_video = Some(path.clone());
 
         // 若同目录存在同名外挂 .srt，自动解析载入字幕索引
         self.file_subtitles = std::fs::read_to_string(&srt_candidate)
@@ -609,7 +606,7 @@ impl PlayerController {
 
     #[must_use]
     pub fn current_video(&self) -> Option<&PathBuf> {
-        self.current_index.and_then(|idx| self.playlist.get(idx))
+        self.current_video.as_ref()
     }
 
     #[must_use]

@@ -1,27 +1,84 @@
-// Aoidos Echo 全局视觉设计 Token（暗色影院画布、半透明玻璃层阶、字号与圆角规范）。
+// Aoidos Echo 的暗色影院视觉语言：低亮度画布、冷色玻璃层与克制的青绿强调。
 
 export global EchoTheme {
-    // 表面与画布色彩
-    out property <color> canvas-bg: #0d1016;
-    out property <color> surface-topbar: #0d1016b8;
-    out property <color> surface-controls: #10151fd9;
-    out property <color> surface-subtitle: #0b0e14b8;
-    out property <color> surface-button: #21262d;
-    out property <color> surface-pill: #21262dcc;
+    out property <color> canvas-bg: #090c12;
+    out property <color> surface-topbar: #111722;
+    out property <color> surface-controls: #10151ff2;
+    out property <color> surface-subtitle: #080b11d9;
+    out property <color> surface-card: #141b27;
+    out property <color> surface-card-raised: #192231;
+    out property <color> surface-pill: #202a38cc;
+    out property <color> border-soft: #d9e6ff17;
+    out property <color> accent-primary: #8de3d1;
+    out property <color> accent-dark: #0b2b2b;
+    out property <color> accent-ready: #a5e8d5;
+    out property <color> text-primary: #f6f7fb;
+    out property <color> text-body: #e4e9f1;
+    out property <color> text-secondary: #b6c0ce;
+    out property <length> radius-xs: 5px;
+    out property <length> radius-sm: 8px;
+    out property <length> radius-md: 13px;
+    out property <length> radius-lg: 20px;
+    out property <length> border-width: 1px;
 
-    // 强调色与文本层级
-    out property <color> accent-primary: #238636;
-    out property <color> accent-ready: #7ee787;
-    out property <color> text-primary: #ffffff;
-    out property <color> text-body: #e6edf3;
-    out property <color> text-secondary: #cfd8e3;
-    out property <color> text-muted: #9aa7b8;
-    out property <color> text-watermark: #e6edf326;
+    // 间距与字号均为逻辑像素。
+    out property <length> space-xxs: 4px;
+    out property <length> space-xs: 6px;
+    out property <length> space-sm: 8px;
+    out property <length> space-md: 12px;
+    out property <length> space-lg: 16px;
+    out property <length> space-xl: 20px;
+    out property <length> space-xxl: 24px;
+    out property <length> font-caption: 11px;
+    out property <length> font-body: 13px;
+    out property <length> font-symbol: 14px;
+    out property <length> font-subtitle-secondary: 15px;
+    out property <length> font-subtitle-primary: 22px;
 
-    // 圆角与尺寸规范
-    out property <length> radius-sm: 5px;
-    out property <length> radius-md: 7px;
-    out property <length> radius-lg: 10px;
-    out property <length> topbar-height: 44px;
-    out property <length> controlbar-height: 64px;
+    // 窗口与工具栏。
+    out property <length> window-min-width: 760px;
+    out property <length> window-min-height: 500px;
+    out property <length> window-preferred-width: 1180px;
+    out property <length> window-preferred-height: 720px;
+    out property <float> window-start-fraction: 0.5;
+    out property <length> window-resize-border: 6px;
+    out property <length> macos-controls-inset: 78px;
+    out property <length> topbar-height: 50px;
+    out property <length> compact-control-size: 30px;
+    out property <length> control-size: 38px;
+    out property <length> primary-control-height: 42px;
+    out property <length> topbar-open-width: 34px;
+    out property <length> locale-width: 52px;
+    out property <length> status-width: 120px;
+    out property <length> status-height: 26px;
+    out property <length> status-dot-size: 5px;
+    out property <length> topbar-title-max-width: 220px;
+    out property <length> mark-size: 24px;
+    out property <duration> topbar-hide-delay: 2000ms;
+    out property <length> controlbar-height: 76px;
+    out property <length> controlbar-surface-height: primary-control-height + 2 * space-sm;
+    out property <length> icon-size: 19px;
+    out property <length> play-button-width: 44px;
+    out property <length> rate-button-width: 55px;
+    out property <length> notice-width: 380px;
+    out property <length> notice-height: 36px;
+
+    // 欢迎页和字幕布局。
+    out property <length> welcome-max-width: 920px;
+    out property <length> welcome-compact-width: 850px;
+    out property <length> welcome-hero-min-height: 232px;
+    out property <length> welcome-hero-max-height: 328px;
+    out property <float> welcome-hero-height-fraction: 0.46;
+    out property <length> welcome-padding: 44px;
+    out property <length> welcome-compact-padding: 30px;
+    out property <length> welcome-title-size: 40px;
+    out property <length> welcome-compact-title-size: 32px;
+    out property <length> welcome-action-width: 144px;
+    out property <duration> welcome-art-rotation-tick: 16ms;
+    out property <duration> welcome-art-rotation-period: 43s;
+    out property <length> subtitle-horizontal-padding: 48px;
+    out property <length> subtitle-bottom-padding: 28px;
+    out property <length> subtitle-card-padding-x: 18px;
+    out property <duration> motion-fast: 150ms;
+    out property <duration> motion-normal: 240ms;
 }

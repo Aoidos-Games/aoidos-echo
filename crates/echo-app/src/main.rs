@@ -4,17 +4,22 @@
 
 use std::cell::{Cell, RefCell};
 use std::env;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use echo_app::{LaunchMode, PlayerController, resolve_launch_mode};
 use echo_core::{Locale, PlaybackState, UiStrings};
-use slint::{ComponentHandle as _, Timer, TimerMode};
+use slint::winit_030::WinitWindowAccessor as _;
+use slint::{ComponentHandle as _, ModelRc, Timer, TimerMode, VecModel};
 
 mod desktop_render;
+mod recent_history;
+mod window_chrome;
 
 use desktop_render::DesktopRenderer;
+use recent_history::RecentHistory;
 
 #[allow(unsafe_code, clippy::unwrap_used, clippy::expect_used)]
 mod ui {
@@ -52,7 +57,7 @@ fn main() -> ExitCode {
 }
 
 fn run_desktop_gui_with_fallback(
-    initial_video: Option<std::path::PathBuf>,
+    initial_video: Option<PathBuf>,
 ) -> Result<(), slint::PlatformError> {
     let mut retry_software = DesktopRenderer::automatic_gpu_requested();
     match run_desktop_gui(initial_video, &mut retry_software) {
@@ -79,7 +84,7 @@ fn run_desktop_gui_with_fallback(
 }
 
 fn run_desktop_gui(
-    initial_video: Option<std::path::PathBuf>,
+    initial_video: Option<PathBuf>,
     retry_software: &mut bool,
 ) -> Result<(), slint::PlatformError> {
     // 安装进程级崩溃日志处理器，记录原生图形/媒体崩溃上下文
@@ -93,41 +98,30 @@ fn run_desktop_gui(
 
     DesktopRenderer::select_backend()?;
     let window = ui::EchoMainWindow::new()?;
-    let renderer = attach_desktop_renderer(window.window(), *retry_software)?;
+    let renderer = attach_desktop_renderer(&window, *retry_software)?;
     let startup_error = Rc::new(Cell::new(false));
     let startup_deadline = Instant::now() + Duration::from_secs(15);
     let controller = PlayerController::new();
     let controller = Rc::new(RefCell::new(controller));
     let playback_tick = Rc::new(PlaybackTick::default());
     let rate_idx = Rc::new(RefCell::new(1_usize));
-    // 默认锚定英文（en）；可通过右上角语言胶囊实时切换 EN / 中文
-    let locale = Rc::new(RefCell::new(Locale::En));
-    let has_media = initial_video.is_some();
+    let locale = Rc::new(Cell::new(Locale::En));
+    let selection = Rc::new(RefCell::new(initial_video));
+    let history = Rc::new(RefCell::new(RecentHistory::load()));
 
-    apply_locale(&window, *locale.borrow(), has_media);
-
-    // 自动 GPU 启动时先完成首帧渲染，再打开媒体和音频设备。
-    let startup_video = Rc::new(RefCell::new(initial_video));
+    apply_locale(&window, locale.get());
+    update_recent_media(&window, &history.borrow());
+    bind_media_selection(&window, &selection, &history);
     let wait_for_gpu = DesktopRenderer::automatic_gpu_requested();
-    if !has_media {
-        controller.borrow_mut().load_demo_subtitles();
-    }
-    if !wait_for_gpu {
-        start_playback(&controller, &window, startup_video.borrow_mut().take());
-    }
-    sync_ui_frame(&controller, &renderer, &window, 0);
 
     {
-        let loc = Rc::clone(&locale);
+        let locale = Rc::clone(&locale);
         let weak = window.as_weak();
         window.on_cycle_locale(move || {
-            let next = {
-                let mut cur = loc.borrow_mut();
-                *cur = cur.next();
-                *cur
-            };
+            let next = locale.get().next();
+            locale.set(next);
             if let Some(w) = weak.upgrade() {
-                apply_locale(&w, next, has_media);
+                apply_locale(&w, next);
             }
         });
     }
@@ -151,14 +145,17 @@ fn run_desktop_gui(
         let weak = window.as_weak();
         let renderer = renderer.clone();
         let playback_tick = Rc::clone(&playback_tick);
+        let locale = Rc::clone(&locale);
         window.on_seek_relative(move |delta_ms| {
             {
                 let mut c = ctrl.borrow_mut();
                 let next = c.pts_ms().saturating_add(i64::from(delta_ms)).max(0);
                 let _ = c.seek_ms(next);
             }
-            if let Some(w) = weak.upgrade() {
-                sync_ui_frame(&ctrl, &renderer, &w, 0);
+            if let Some(w) = weak.upgrade()
+                && let Err(error) = sync_ui_frame(&ctrl, &renderer, &w, 0)
+            {
+                show_playback_error(&ctrl, &w, locale.get(), &error);
             }
             playback_tick.rebase_for(Instant::now(), &ctrl.borrow());
         });
@@ -199,13 +196,15 @@ fn run_desktop_gui(
 
     // 定时器只安排刷新，播放推进使用实际经过的单调时间。
     let frame_timer = Timer::default();
+    let open_error_timer = Timer::default();
     {
         let ctrl = Rc::clone(&controller);
         let weak = window.as_weak();
         let renderer = renderer.clone();
-        let startup_video = Rc::clone(&startup_video);
         let startup_error = Rc::clone(&startup_error);
         let playback_tick = Rc::clone(&playback_tick);
+        let history = Rc::clone(&history);
+        let mut first_frame = None;
         frame_timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
             if let Some(w) = weak.upgrade() {
                 if wait_for_gpu
@@ -216,12 +215,38 @@ fn run_desktop_gui(
                     let _ = slint::quit_event_loop();
                     return;
                 }
-                if wait_for_gpu && renderer.gpu_setup_seen() {
-                    let video = startup_video.borrow_mut().take();
-                    if video.is_some() {
-                        start_playback(&ctrl, &w, video);
-                        playback_tick.rebase_for(Instant::now(), &ctrl.borrow());
+                if wait_for_gpu && !renderer.gpu_setup_seen() {
+                    return;
+                }
+                if let Some(path) = selection.borrow_mut().take() {
+                    match std::path::absolute(path) {
+                        Ok(path) if path.is_file() => {
+                            start_playback(&ctrl, &w, &path, locale.get());
+                            first_frame = Some(path);
+                            playback_tick.rebase_for(Instant::now(), &ctrl.borrow());
+                        }
+                        _ => {
+                            let message = UiStrings::for_locale(locale.get()).file_unavailable;
+                            w.set_open_error(message.into());
+                            if w.get_has_media() {
+                                let window = w.as_weak();
+                                open_error_timer.start(
+                                    TimerMode::SingleShot,
+                                    Duration::from_secs(5),
+                                    move || {
+                                        if let Some(window) = window.upgrade()
+                                            && window.get_has_media()
+                                        {
+                                            window.set_open_error("".into());
+                                        }
+                                    },
+                                );
+                            }
+                        }
                     }
+                }
+                if !w.get_has_media() && first_frame.is_none() {
+                    return;
                 }
                 let (playing, preview) = {
                     let controller = ctrl.borrow();
@@ -231,17 +256,35 @@ fn run_desktop_gui(
                     )
                 };
                 let delta_ms = playback_tick.elapsed_ms(Instant::now(), playing && !preview);
-                if preview || delta_ms > 0 {
-                    sync_ui_frame(&ctrl, &renderer, &w, delta_ms);
+                if preview || delta_ms > 0 || first_frame.is_some() {
+                    match sync_ui_frame(&ctrl, &renderer, &w, delta_ms) {
+                        Ok(true) => {
+                            if let Some(path) = first_frame.take() {
+                                w.set_has_media(true);
+                                w.set_media_title(media_name(&path));
+                                let mut history = history.borrow_mut();
+                                history.remember(path);
+                                update_recent_media(&w, &history);
+                            }
+                        }
+                        Ok(false)
+                            if first_frame.is_some() && !ctrl.borrow().needs_playback_preview() =>
+                        {
+                            first_frame = None;
+                            show_playback_error(&ctrl, &w, locale.get(), "没有解码出视频帧");
+                        }
+                        Err(error) => {
+                            first_frame = None;
+                            show_playback_error(&ctrl, &w, locale.get(), &error);
+                        }
+                        Ok(false) => {}
+                    }
                     if preview {
                         playback_tick.rebase_for(Instant::now(), &ctrl.borrow());
                     }
                 } else if !playing {
                     let mut controller = ctrl.borrow_mut();
                     controller.poll_live_subtitles();
-                    if let Some(error) = controller.playback_error() {
-                        w.set_status_badge(error.into());
-                    }
                     sync_ui_subtitles(&controller, &w);
                 }
             }
@@ -249,6 +292,8 @@ fn run_desktop_gui(
     }
 
     let result = window.run();
+    frame_timer.stop();
+    history.borrow_mut().finish_writes();
     *retry_software &= !renderer.gpu_setup_seen();
     if startup_error.get() {
         return Err(slint::PlatformError::Other("GPU 渲染器未能初始化".into()));
@@ -284,36 +329,155 @@ impl PlaybackTick {
 }
 
 fn attach_desktop_renderer(
-    window: &slint::Window,
+    window: &ui::EchoMainWindow,
     require_gpu: bool,
 ) -> Result<DesktopRenderer, slint::PlatformError> {
     let renderer = DesktopRenderer::default();
-    if !renderer.attach(window) && require_gpu {
+    // 当前编译的渲染器中，只有支持旋转的 FemtoVG 提供渲染通知。
+    let can_rotate = renderer.attach(window.window());
+    if !can_rotate && require_gpu {
         return Err(slint::PlatformError::Other("无法注册 GPU 渲染通知".into()));
     }
+    window.set_welcome_motion_enabled(can_rotate);
     Ok(renderer)
+}
+
+fn bind_media_selection(
+    window: &ui::EchoMainWindow,
+    selection: &Rc<RefCell<Option<PathBuf>>>,
+    history: &Rc<RefCell<RecentHistory>>,
+) {
+    let from_drop = Rc::clone(selection);
+    window_chrome::bind(window, move |path| {
+        from_drop.replace(Some(path));
+    });
+
+    let from_recent = Rc::clone(selection);
+    let history = Rc::clone(history);
+    window.on_open_recent(move |index| {
+        if let Ok(index) = usize::try_from(index)
+            && let Some(path) = history.borrow().paths().get(index)
+        {
+            from_recent.replace(Some(path.clone()));
+        }
+    });
+
+    let from_dialog = Rc::clone(selection);
+    let dialog_open = Rc::new(Cell::new(false));
+    let weak = window.as_weak();
+    window.on_open_media(move || {
+        let Some(window) = weak.upgrade() else { return };
+        if dialog_open.replace(true) {
+            return;
+        }
+        let mut dialog = rfd::AsyncFileDialog::new().set_title(window.get_open_label().as_str());
+        if let Some(parented) = window
+            .window()
+            .with_winit_window(|native| dialog.clone().set_parent(native))
+        {
+            dialog = parented;
+        }
+        let pending = Rc::clone(&dialog_open);
+        let selection = Rc::clone(&from_dialog);
+        if let Err(error) = slint::spawn_local(async move {
+            if let Some(file) = dialog.pick_file().await {
+                selection.replace(Some(file.path().to_path_buf()));
+            }
+            pending.set(false);
+        }) {
+            dialog_open.set(false);
+            eprintln!("无法启动文件选择器：{error}");
+        }
+    });
+}
+
+fn media_name(path: &Path) -> slint::SharedString {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .as_ref()
+        .into()
+}
+
+fn update_recent_media(window: &ui::EchoMainWindow, history: &RecentHistory) {
+    window.set_recent_media(ModelRc::new(VecModel::from(recent_media_rows(
+        history.paths(),
+    ))));
+}
+
+fn recent_media_rows(paths: &[PathBuf]) -> Vec<ui::RecentMediaRow> {
+    paths
+        .iter()
+        .map(|path| {
+            let name = media_name(path);
+            let same_name: Vec<_> = paths
+                .iter()
+                .filter(|other| *other != path && media_name(other) == name)
+                .collect();
+            let folder = if !same_name.is_empty()
+                && let Some(directory) = path.parent()
+            {
+                directory
+                    .ancestors()
+                    .find(|prefix| same_name.iter().all(|other| other.starts_with(prefix)))
+                    .and_then(|prefix| directory.strip_prefix(prefix).ok())
+                    .filter(|suffix| !suffix.as_os_str().is_empty())
+                    .unwrap_or(directory)
+                    .to_string_lossy()
+                    .as_ref()
+                    .into()
+            } else {
+                slint::SharedString::default()
+            };
+            ui::RecentMediaRow {
+                title: name,
+                folder,
+                path: path.to_string_lossy().as_ref().into(),
+            }
+        })
+        .collect()
 }
 
 fn start_playback(
     controller: &Rc<RefCell<PlayerController>>,
     window: &ui::EchoMainWindow,
-    initial_video: Option<std::path::PathBuf>,
+    path: &Path,
+    locale: Locale,
 ) {
-    if let Some(video) = initial_video {
-        let title = video
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map_or_else(|| video.display().to_string(), str::to_owned);
-        let mut controller = controller.borrow_mut();
-        controller.enable_device_audio();
-        controller.enable_background_decode();
-        controller.open_video(video);
-        window.set_media_title(title.into());
-        window.set_is_playing(controller.state() == PlaybackState::Playing);
-        if let Some(error) = controller.playback_error() {
-            window.set_status_badge(error.into());
-        }
+    let mut controller = controller.borrow_mut();
+    controller.enable_device_audio();
+    controller.enable_background_decode();
+    controller.open_video(path.to_path_buf());
+    window.set_has_media(false);
+    window.set_open_error("".into());
+    let strings = UiStrings::for_locale(locale);
+    window.set_media_title(strings.no_media_title.into());
+    window.set_status_badge(strings.status_badge.into());
+    window.set_video_frame(slint::Image::default());
+    window.set_primary_subtitle("".into());
+    window.set_secondary_subtitle("".into());
+    window.set_is_playing(controller.state() == PlaybackState::Playing);
+}
+
+fn show_playback_error(
+    controller: &RefCell<PlayerController>,
+    window: &ui::EchoMainWindow,
+    locale: Locale,
+    error: &str,
+) {
+    eprintln!("无法播放视频：{error}");
+    let mut controller = controller.borrow_mut();
+    if controller.state() == PlaybackState::Playing {
+        controller.toggle_play_pause();
     }
+    window.set_has_media(false);
+    window.set_is_playing(false);
+    let strings = UiStrings::for_locale(locale);
+    window.set_media_title(strings.no_media_title.into());
+    window.set_open_error(strings.video_unavailable.into());
+    window.set_video_frame(slint::Image::default());
+    window.set_primary_subtitle("".into());
+    window.set_secondary_subtitle("".into());
 }
 
 fn sync_ui_frame(
@@ -321,19 +485,22 @@ fn sync_ui_frame(
     renderer: &DesktopRenderer,
     window: &ui::EchoMainWindow,
     delta_ms: i64,
-) {
+) -> Result<bool, String> {
     let mut c = controller.borrow_mut();
-    if let Ok(Some(image)) = c.step_playback_with(delta_ms, 320, 180, |cpu, frame, overlay| {
+    let image = c.step_playback_with(delta_ms, 320, 180, |cpu, frame, overlay| {
         renderer.compose(cpu, frame, overlay)
-    }) {
+    })?;
+    if let Some(error) = c.playback_error() {
+        return Err(error.to_owned());
+    }
+    let presented = image.is_some();
+    if let Some(image) = image {
         window.set_video_frame(image);
     }
     window.set_current_time_label(format_hms(c.pts_ms()).into());
     window.set_is_playing(c.state() == PlaybackState::Playing);
-    if let Some(error) = c.playback_error() {
-        window.set_status_badge(error.into());
-    }
     sync_ui_subtitles(&c, window);
+    Ok(presented)
 }
 
 fn sync_ui_subtitles(controller: &PlayerController, window: &ui::EchoMainWindow) {
@@ -348,12 +515,23 @@ fn sync_ui_subtitles(controller: &PlayerController, window: &ui::EchoMainWindow)
     window.set_secondary_subtitle(secondary.into());
 }
 
-fn apply_locale(window: &ui::EchoMainWindow, locale: Locale, has_media: bool) {
+fn apply_locale(window: &ui::EchoMainWindow, locale: Locale) {
     let s = UiStrings::for_locale(locale);
-    if !has_media {
+    if !window.get_has_media() {
         window.set_media_title(s.no_media_title.into());
     }
     window.set_status_badge(s.status_badge.into());
+    window.set_open_shortcut(window_chrome::open_shortcut_label().into());
+    window.set_welcome_title(s.welcome_title.into());
+    window.set_open_label(s.open_label.into());
+    window.set_fullscreen_label(s.btn_fullscreen.into());
+    window.set_change_rate_label(s.btn_change_rate.into());
+    window.set_change_language_label(s.btn_change_language.into());
+    window.set_minimize_label(s.btn_window_minimize.into());
+    window.set_maximize_label(s.btn_window_maximize.into());
+    window.set_close_label(s.btn_window_close.into());
+    window.set_drop_label(s.drop_label.into());
+    window.set_recent_label(s.recent_label.into());
     window.set_state_playing_label(s.state_playing.into());
     window.set_state_paused_label(s.state_paused.into());
     window.set_play_label(s.btn_play.into());
@@ -426,13 +604,72 @@ mod playback_tick_tests {
 #[cfg(all(test, feature = "gpu-rendering"))]
 mod desktop_smoke_tests {
     use std::cell::Cell;
+    use std::path::PathBuf;
     use std::rc::Rc;
     use std::time::{Duration, Instant};
 
-    use slint::{ComponentHandle as _, Timer, TimerMode};
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use slint::{
+        ComponentHandle as _, LogicalPosition, LogicalSize, ModelRc, Timer, TimerMode, VecModel,
+    };
 
     use super::{DesktopRenderer, PlayerController, attach_desktop_renderer, sync_ui_frame, ui};
     use std::cell::RefCell;
+
+    /// 在最小窗口中经过欢迎页的真实命中区触发选片与最近播放。
+    #[test]
+    #[ignore = "需要实际窗口系统；CI 使用 Xvfb"]
+    fn desktop_welcome_smoke() -> Result<(), Box<dyn std::error::Error>> {
+        DesktopRenderer::select_backend()?;
+        let window = ui::EchoMainWindow::new()?;
+        let paths = [
+            PathBuf::from("/library/cuts/render/scene.mkv"),
+            PathBuf::from("/library/dailies/render/scene.mkv"),
+        ];
+        let rows = super::recent_media_rows(&paths);
+        assert_eq!(rows[0].folder.as_str(), "cuts/render");
+        assert_eq!(rows[1].folder.as_str(), "dailies/render");
+        for (row, path) in rows.iter().zip(&paths) {
+            assert_eq!(row.title.as_str(), "scene.mkv");
+            assert_eq!(row.path.as_str(), path.to_string_lossy());
+        }
+        window.set_recent_media(ModelRc::new(VecModel::from(rows)));
+        let opened = Rc::new(Cell::new(0));
+        let open_count = Rc::clone(&opened);
+        window.on_open_media(move || open_count.set(open_count.get() + 1));
+        let recent = Rc::new(RefCell::new(Vec::new()));
+        let recent_clicks = Rc::clone(&recent);
+        window.on_open_recent(move |index| recent_clicks.borrow_mut().push(index));
+
+        let theme = window.global::<ui::EchoTheme>();
+        let size = LogicalSize::new(theme.get_window_min_width(), theme.get_window_min_height());
+        window.window().set_size(size);
+        let weak = window.as_weak();
+        Timer::single_shot(Duration::from_millis(350), move || {
+            if let Some(window) = weak.upgrade() {
+                // 最小窗口内依次点击欢迎卡片的选片按钮和两列最近视频。
+                for position in [
+                    LogicalPosition::new(110.0, 250.0),
+                    LogicalPosition::new(100.0, 410.0),
+                    LogicalPosition::new(520.0, 410.0),
+                ] {
+                    let button = PointerEventButton::Left;
+                    window
+                        .window()
+                        .dispatch_event(WindowEvent::PointerPressed { position, button });
+                    window
+                        .window()
+                        .dispatch_event(WindowEvent::PointerReleased { position, button });
+                }
+            }
+            let _ = slint::quit_event_loop();
+        });
+        window.run()?;
+        assert!(!window.get_has_media(), "打开前应保留欢迎页");
+        assert_eq!(opened.get(), 1, "欢迎页选片按钮应触发一次打开操作");
+        assert_eq!(*recent.borrow(), [0, 1], "两列最近视频应保持正确的索引");
+        Ok(())
+    }
 
     /// 在真实窗口绘制回调中验证 wgpu 纹理导入和软件图像回退。
     #[test]
@@ -441,9 +678,10 @@ mod desktop_smoke_tests {
         let expect_gpu = std::env::var_os("SLINT_BACKEND").is_none();
         DesktopRenderer::select_backend()?;
         let window = ui::EchoMainWindow::new()?;
-        let renderer = attach_desktop_renderer(window.window(), expect_gpu)?;
+        let renderer = attach_desktop_renderer(&window, expect_gpu)?;
         let controller = Rc::new(RefCell::new(PlayerController::new()));
         window.set_is_playing(true);
+        window.set_has_media(true);
         let completed = Rc::new(Cell::new(false));
         let completed_for_timer = Rc::clone(&completed);
         let renderer_for_timer = renderer.clone();
@@ -471,7 +709,7 @@ mod desktop_smoke_tests {
                     }
                 }
             } else if !expect_gpu || renderer_for_timer.gpu_setup_seen() {
-                sync_ui_frame(&controller, &renderer_for_timer, &window, 0);
+                let _ = sync_ui_frame(&controller, &renderer_for_timer, &window, 0);
                 let image = window.get_video_frame();
                 let imported = image.to_wgpu_30_texture().is_some();
                 if imported == expect_gpu && image.size().width > 0 {
