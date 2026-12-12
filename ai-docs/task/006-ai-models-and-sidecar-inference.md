@@ -1,6 +1,6 @@
 # 006 — AI 离线模型体系、多源下载器与双 Sidecar 真实推理
 
-- 状态：`in-progress`
+- 状态：`done`
 - 依赖：[005 — 原生媒体播放闭环与真实音画驱动](005-native-media-playback-loop.md)
 
 ## 目标与范围
@@ -49,6 +49,8 @@
 | `native_live_subtitles_recover_after_seeks` | 暂停时连续三个 Seek，3 秒内显示最新代际的译文 | Linux 原生媒体与真实双 Worker，通过，约 1.4 秒 |
 | `cargo test --locked -p echo-app --lib live_inference::tests` | 对阻塞握手快速 Seek，模拟 ASR 和 LLM Worker 退出并重试原任务，跳过等待期间过期的翻译 | Linux 通过，3 项 |
 | `cargo test --locked -p echo-media` | 慢读时 Seek 和关闭保持响应，稀疏音轨及时提交，EOF 尾窗只发一次；PCM 拼接保留媒体时间轴 | 通过，12 项 |
+| SDK 0.1.2 Linux 正式归档 | ASR 与 LLM 帧自检、原生媒体回归、连续 Seek、双语生成与外挂字幕翻译 | 通过。原生应用 5 项测试通过，连续 Seek 1.41 秒，14.22 秒样片双语输出耗时 1.72 秒，RTF 0.121。 |
+| SDK 0.1.2 正式发布 | `sdk-lock.toml` 锁定三平台的 12 个基础归档及 Linux CUDA，校验官方大小和摘要并解压 | 13 项均通过。Windows 提供 Vulkan，Linux 提供 Vulkan 及可选 CUDA，macOS 提供 Metal。 |
 
 ## 结果与剩余项
 
@@ -62,4 +64,4 @@ Hy-MT2 两个镜像地址采用 ModelScope 的 `Tencent-Hunyuan` 命名空间。
 
 Linux 已实测模型下载与真实推理。Windows 和 macOS 的硬件推理待实机验证。主播放流的硬件设备输出见[任务 005 的验收记录](005-native-media-playback-loop.md#验收与验证)。
 
-SDK 真实推理和三平台打包由上游 PR 交付。仓库内已完成依赖模型的实时预读、Seek 代际隔离、原文即时发布与译文回填，以及无头批处理。等待 SDK 发布校验清单以更新锁定版本与产物摘要。[SDK 推理与发布构建 PR](https://github.com/Aoidos-Games/aoidos-sdk/pull/10)
+SDK 锁定为已发布的 0.1.2，ABI 主版本为 1。CI 校验全套正式归档，并在 Linux 加载原生媒体桥及运行两个真实 Worker 的冒烟检查。[SDK 0.1.2 正式发布](https://github.com/Aoidos-Games/aoidos-sdk/releases/tag/v0.1.2) · [Linux/macOS 发布归档](https://github.com/Aoidos-Games/aoidos-sdk/actions/runs/48863648127) · [Windows Vulkan 发布归档](https://github.com/Aoidos-Games/aoidos-sdk/actions/runs/48933955334)
