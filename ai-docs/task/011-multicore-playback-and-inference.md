@@ -1,6 +1,6 @@
 # 011 — 多核播放与推理调度
 
-- 状态：`in-progress`
+- 状态：`done`
 - 依赖：[005 原生媒体播放](005-native-media-playback-loop.md)、[006 双 Sidecar 推理](006-ai-models-and-sidecar-inference.md)
 
 ## 目标与范围
@@ -11,14 +11,14 @@
 
 1. 建立当前分支的桌面播放与无头批处理基准。
 2. 将主播放解复用与解码迁至后台任务，完成队列和会话代际的联调。
-3. 根据实测配置桌面与无头模式的默认线程预算。在各平台复验前两步的结果并记录差异。
+3. 将桌面 Sidecar 的任务重叠按可用逻辑 CPU 分档，保留无头处理的独立调度。用三平台 CI 验证功能，Linux 单独采集性能样本。
 
 ## 验收与验证
 
 - [x] Linux 软件解码模式下，1080p H.264 和高负载 HEVC/10 位 AV1 分别覆盖播放、暂停、连续 Seek 和换片。后台解码繁忙时 UI 仍能处理控制指令，恢复后仅呈现当前代际的帧和字幕。
 - [x] 在同机同片源和推理负载下，对照控制器刷新、Seek 首帧延迟、不同 PTS 的呈现帧数及软件时钟停滞。覆盖慢消费者和快速 Seek。
 - [x] 使用 2 与 8 个逻辑 CPU 对比无头批处理，记录 CPU 与 Vulkan 软件设备路径的输入、线程配置、耗时和输出摘要。
-- [ ] Windows、Linux、macOS 夜间矩阵通过原生控制器、暂停、Seek、换片、释放解码器和 Worker 重启。Linux 另通过实际 Slint 窗口冒烟。
+- [x] Windows、Linux、macOS 夜间矩阵通过原生控制器、暂停、Seek、换片、释放解码器和 Worker 重启。Linux 另通过实际 Slint 窗口冒烟。
 
 | 环境或命令 | 预期 | 实际结果 |
 | --- | --- | --- |
@@ -26,7 +26,8 @@
 | Linux `cargo test --locked -p echo-app --features native-media --lib native_ -- --ignored --test-threads=1` | 真实 SDK 播放 H.264、HEVC、10 位 AV1，暂停下连续 Seek、换片和字幕恢复 | 4 项通过。AV1 样片完整解码 48 帧和 94 个 PCM 块，EOF 后可重新 Seek。 |
 | Linux SDK 归档与模型下载 | 同目标去重、损坏缓存原子替换、断线续传与即时重试 | 并发探针只发起一次归档请求，损坏缓存重新下载。模型保留显式解锁，下载回归通过。 |
 | Linux 暂停后三连 Seek 与真实双语字幕 | 对照低核心数和并行调度，验证最新代际 | 4 个逻辑 CPU 串行调度 3.67 秒，8 个逻辑 CPU 允许并行 2.90 秒。4 核超过原生冒烟的 3 秒门槛，独立计时确认字幕最终恢复。 |
-| Linux `cargo quality`、桌面窗口冒烟 | 全仓质量门禁、软件及 wgpu 渲染路径 | 70 项工作区测试通过。实际窗口的软件渲染和 Mesa Vulkan wgpu 冒烟均通过。 |
+| Linux `cargo quality`、桌面窗口冒烟 | 全仓质量门禁、软件及 wgpu 渲染路径 | 71 项工作区测试通过。实际窗口的软件渲染和 Mesa Vulkan wgpu 冒烟均通过。 |
+| [三平台 nightly](https://github.com/Aoidos-Games/aoidos-echo/actions/runs/48964232185)、[日常 Linux CI](https://github.com/Aoidos-Games/aoidos-echo/actions/runs/48964155213) | SDK v0.1.3 的 13 个归档、原生播放和 Worker 生命周期、后台解码器释放 | `3b38d2e` 的 Linux、Windows、macOS 作业与 Miri 均通过。三平台实际执行两项原生播放集成测试和真实 Worker 生命周期测试，Linux 另通过三项 Xvfb 窗口冒烟。 |
 | Linux Miri 与依赖审计 | 检查纯 Rust 库及依赖约束 | 相同 nightly 与已构建 sysroot 上，38 项 Miri 测试及依赖审计通过。 |
 | Linux `taskset --cpu-list 0-1` 和 `0-7`，SDK v0.1.3 CPU 双语批处理 | 同一 14.225 秒片段，Whisper Small Q5_1、Silero 6.2.0、Hy-MT2 1.8B Q4_K_M，各运行两次 | 2 个逻辑 CPU 为 9.07–10.53 秒（RTF 0.64–0.74），8 个为 4.18–4.61 秒（RTF 0.29–0.32）。四份 SRT 的 SHA-256 一致。 |
 | 同片段，ASR CPU + LLM Vulkan 软件设备 | 以相同 CPU 配额运行，确认 Vulkan loader 可见 llvmpipe 与模型请求成功 | 2 个逻辑 CPU 为 9.44 秒（RTF 0.66），8 个为 4.17–4.86 秒（RTF 0.29–0.34）。与 CPU 组的 SRT 摘要相同。驱动为 Mesa lavapipe，硬件 GPU 吞吐留待实机。 |
@@ -67,6 +68,6 @@ cargo run --release --locked -p echo-app --example playback_benchmark \
 
 该入口衡量控制器循环、软件合成和软件时钟。记录控制调用、刷新间隔、最后一次 Seek 与整组 Seek 到首帧的 P95/P99。呈现帧数用于比较两种路径，软件时钟停滞是软输出的观察值。实际显示刷新与物理声卡欠载需用设备独立测量。
 
-## 结果与剩余项
+## 结果与适用范围
 
 桌面播放从独立线程收取媒体探测结果和解码数据，最多排队 16 帧视频与 32 块 PCM，后台只补足剩余容量。Seek 采用最新请求并跳过目标前的关键帧。关闭和换片立即放弃旧结果，正在执行的原生调用返回后释放其解码器。Slint 以单调时间计量实际刷新间隔，暂停、Seek 和首帧预览期间暂停累加。CPAL 用已播放采样推进音频主时钟，软件音频输出复用有界缓冲。SDK 锁定到正式 v0.1.3，保留 ABI 主版本 1。Kit 更新到 `6c10471`，桌面和无头读取器都消费式传递 PCM，SDK 归档复用 Kit 文件锁及校验，归档与模型共用一个 `sha2` 版本。桌面使用[逻辑 CPU 数](../architecture/performance/README.md#当前线程分工)控制两个 Sidecar 的任务重叠。SDK v0.1.3 内部线程参数由 SDK 固定，实际声卡欠载、显示器刷新与硬件 GPU 吞吐需要独立的实机性能测量。
