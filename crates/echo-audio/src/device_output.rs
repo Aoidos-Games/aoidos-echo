@@ -122,7 +122,7 @@ struct CallbackControls {
     muted: Arc<AtomicBool>,
     volume_bits: Arc<AtomicU64>,
     playback_rate_bits: Arc<AtomicU64>,
-    failed: Arc<AtomicBool>,
+    backend_failed: Arc<AtomicBool>,
     queued_samples: Arc<AtomicUsize>,
     played_frames: Arc<AtomicU64>,
 }
@@ -152,7 +152,7 @@ where
         held_fill: 0,
         rate_phase: 0.0,
     };
-    let callback_failed = controls.failed.clone();
+    let callback_failed = controls.backend_failed.clone();
     let mut consumer = consumer;
     device.build_output_stream::<T, _, _>(
         config,
@@ -257,7 +257,8 @@ pub struct DeviceAudioOutput {
     muted: Arc<AtomicBool>,
     volume_bits: Arc<AtomicU64>,
     playback_rate_bits: Arc<AtomicU64>,
-    failed: Arc<AtomicBool>,
+    backend_failed: Arc<AtomicBool>,
+    write_failed: Arc<AtomicBool>,
 }
 
 impl DeviceAudioOutput {
@@ -322,7 +323,8 @@ impl DeviceAudioOutput {
         let muted = Arc::new(AtomicBool::new(false));
         let volume_bits = Arc::new(AtomicU64::new(1.0_f64.to_bits()));
         let playback_rate_bits = Arc::new(AtomicU64::new(1.0_f64.to_bits()));
-        let failed = Arc::new(AtomicBool::new(false));
+        let backend_failed = Arc::new(AtomicBool::new(false));
+        let write_failed = Arc::new(AtomicBool::new(false));
 
         let controls = CallbackControls {
             generation: epoch.clone(),
@@ -331,7 +333,7 @@ impl DeviceAudioOutput {
             muted: muted.clone(),
             volume_bits: volume_bits.clone(),
             playback_rate_bits: playback_rate_bits.clone(),
-            failed: failed.clone(),
+            backend_failed: backend_failed.clone(),
             queued_samples: queued_samples.clone(),
             played_frames: played_frames.clone(),
         };
@@ -375,7 +377,8 @@ impl DeviceAudioOutput {
             muted,
             volume_bits,
             playback_rate_bits,
-            failed,
+            backend_failed,
+            write_failed,
         })
     }
 
@@ -444,7 +447,7 @@ impl DeviceAudioOutput {
         if pushed != output_len {
             self.queued_samples
                 .fetch_sub(output_len - pushed, Ordering::AcqRel);
-            self.failed.store(true, Ordering::Release);
+            self.write_failed.store(true, Ordering::Release);
             return 0;
         }
         self.resample_phase = (source_position - source_frames as f64).max(0.0);
@@ -501,7 +504,19 @@ impl DeviceAudioOutput {
 
     #[must_use]
     pub fn has_failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+        self.backend_failed.load(Ordering::Acquire) || self.write_failed.load(Ordering::Acquire)
+    }
+
+    /// 返回设备回调错误；该标志仅由 CPAL 错误回调写入。
+    #[must_use]
+    pub fn has_backend_failed(&self) -> bool {
+        self.backend_failed.load(Ordering::Acquire)
+    }
+
+    /// 返回生产端写入环形缓冲区失败；该标志不在实时回调中写入。
+    #[must_use]
+    pub fn has_write_failed(&self) -> bool {
+        self.write_failed.load(Ordering::Acquire)
     }
 
     /// 是否仍有等待设备播放的 PCM。

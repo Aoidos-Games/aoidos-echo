@@ -83,6 +83,7 @@ export component WelcomePanel inherits Rectangle {
     in property <bool> drop-supported: true;
     in property <bool> motion-enabled: false;
     in property <string> open-error;
+    in property <string> open-status;
     in property <string> welcome-title;
     in property <string> drop-label;
     in property <string> open-label;
@@ -222,6 +223,14 @@ export component WelcomePanel inherits Rectangle {
                     color: #d1d9e5d9;
                     font-size: EchoTheme.font-caption;
                     visible: root.drop-supported;
+                }
+
+                Text {
+                    width: 100%;
+                    text: root.open-status;
+                    color: #d1d9e5d9;
+                    font-size: EchoTheme.font-caption;
+                    visible: root.open-status != "";
                 }
 
                 Text {

@@ -3,7 +3,10 @@
 //! 同时服务 `aoidos-echo sub ...`（桌面二进制内置无头模式）与独立零 GUI 二进制 `aoidos-echo-cli`。
 //! 严禁在本 crate 引入 `slint`、`wgpu` 或任何窗口系统依赖。
 
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub use echo_inference::{
     AsrSegment, AsrSession, AsrWorkerConfig, InferenceError as CliError, LlmSession,
@@ -13,7 +16,7 @@ pub use echo_inference::{
 
 use echo_core::{SubtitleIndex, SubtitleSegment, resolve_non_overwriting_srt_path};
 use echo_inference::cache::{CacheKey, CacheSnapshot, SubtitleCache};
-use echo_ipc::{RetryPolicy, RetryWait, WorkerKind};
+use echo_ipc::{RetryPolicy, RetryWait, SidecarCancellation, WorkerKind};
 use echo_media::AsrAudioReader;
 use echo_models::{
     BatchTranslateConfig, ModelMirror, builtin_asr_presets, builtin_translation_presets,
@@ -51,11 +54,137 @@ pub struct SubJobSpec {
     pub llm_worker: Option<PathBuf>,
     pub asr_model: Option<PathBuf>,
     pub vad_model: Option<PathBuf>,
+    pub no_vad: bool,
     pub llm_model: Option<PathBuf>,
     pub source_language: String,
+    pub source_language_explicit: bool,
     pub target_language: String,
     pub cpu: bool,
     pub gpu_layers: Option<u32>,
+}
+
+/// 桌面「整片翻译」使用的结构化批处理选项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FullTranslationOptions {
+    pub input_video: PathBuf,
+    pub source_language: String,
+    pub target_language: String,
+    pub asr_model: Option<PathBuf>,
+    pub llm_model: Option<PathBuf>,
+    pub glossary: Option<PathBuf>,
+    pub vad_enabled: bool,
+}
+
+/// 整片翻译取消句柄；会立即终止当前正在握手或推理的 Sidecar。
+#[derive(Default)]
+pub struct FullTranslationCancellation {
+    cancelled: AtomicBool,
+    active_worker: Mutex<Option<(u64, SidecarCancellation)>>,
+    next_worker_id: AtomicU64,
+}
+
+impl FullTranslationCancellation {
+    /// 取消当前任务，并立即终止已注册的 Worker。
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let worker = match self.active_worker.lock() {
+            Ok(mut active) => active.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some((_, worker)) = worker {
+            worker.cancel();
+        }
+    }
+
+    /// 检查当前整片任务是否已取消。
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn register_worker(&self, worker: &SidecarCancellation) -> Option<u64> {
+        let mut active = match self.active_worker.lock() {
+            Ok(active) => active,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if self.is_cancelled() || active.is_some() {
+            drop(active);
+            worker.cancel();
+            return None;
+        }
+        let id = self.next_worker_id.fetch_add(1, Ordering::Relaxed);
+        *active = Some((id, worker.clone()));
+        Some(id)
+    }
+
+    fn clear_worker(&self, id: u64) {
+        let mut active = match self.active_worker.lock() {
+            Ok(active) => active,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if active
+            .as_ref()
+            .is_some_and(|(active_id, _)| *active_id == id)
+        {
+            active.take();
+        }
+    }
+}
+
+struct GuardedWorker<'a, S> {
+    session: S,
+    cancellation: Option<&'a FullTranslationCancellation>,
+    registration: Option<u64>,
+}
+
+impl<S> Deref for GuardedWorker<'_, S> {
+    type Target = S;
+
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
+
+impl<S> DerefMut for GuardedWorker<'_, S> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.session
+    }
+}
+
+impl<S> Drop for GuardedWorker<'_, S> {
+    fn drop(&mut self) {
+        if let (Some(cancellation), Some(registration)) = (self.cancellation, self.registration) {
+            cancellation.clear_worker(registration);
+        }
+    }
+}
+
+/// 复用共享批处理、缓存和批译上下文生成整片双语字幕，不发布 SRT 文件。
+/// 成功但无字幕时返回空向量；取消和推理失败通过错误返回。
+pub fn translate_full_video(
+    options: FullTranslationOptions,
+    cancelled: &FullTranslationCancellation,
+) -> Result<Vec<SubtitleSegment>, String> {
+    let output_srt = resolve_non_overwriting_srt_path(&options.input_video, |_| false);
+    let spec = SubJobSpec {
+        input_video: options.input_video,
+        input_srt: None,
+        glossary: options.glossary,
+        output_srt,
+        bilingual: true,
+        asr_worker: None,
+        llm_worker: None,
+        asr_model: options.asr_model,
+        vad_model: None,
+        no_vad: !options.vad_enabled,
+        llm_model: options.llm_model,
+        source_language: options.source_language,
+        source_language_explicit: true,
+        target_language: options.target_language,
+        cpu: false,
+        gpu_layers: None,
+    };
+    execute_sub_inner(spec, Some(cancelled), false, true).map(|(segments, _)| segments)
 }
 
 /// 解析命令行参数（不含 argv[0]），按真实文件系统检测 `.srt` 落盘冲突。
@@ -169,8 +298,10 @@ fn parse_sub_args(
     let mut glossary = None;
     let mut asr_model = None;
     let mut vad_model = None;
+    let mut no_vad = false;
     let mut llm_model = None;
     let mut source_language = "auto".to_owned();
+    let mut source_language_explicit = false;
     let mut target_language = "zh".to_owned();
     let mut cpu = false;
     let mut gpu_layers = None;
@@ -224,7 +355,14 @@ fn parse_sub_args(
                     }
                     _ => return Err(format!("内部参数解析错误：{flag}")),
                 }
+                if flag == "--source-language" {
+                    source_language_explicit = true;
+                }
                 idx += 2;
+            }
+            "--no-vad" => {
+                no_vad = true;
+                idx += 1;
             }
             "--cpu" => {
                 cpu = true;
@@ -256,8 +394,10 @@ fn parse_sub_args(
         llm_worker,
         asr_model,
         vad_model,
+        no_vad,
         llm_model,
         source_language,
+        source_language_explicit,
         target_language,
         cpu,
         gpu_layers,
@@ -316,6 +456,16 @@ pub fn execute(cmd: CliCommand) -> Result<String, String> {
 }
 
 fn execute_sub(spec: SubJobSpec) -> Result<String, String> {
+    execute_sub_inner(spec, None, true, false).map(|(_, message)| message)
+}
+
+fn execute_sub_inner(
+    spec: SubJobSpec,
+    cancelled: Option<&FullTranslationCancellation>,
+    publish: bool,
+    env_priority: bool,
+) -> Result<(Vec<SubtitleSegment>, String), String> {
+    check_cancelled(cancelled)?;
     let mut factory = WorkerFactory::discover().map_err(|err| err.to_string())?;
     let mut config = factory.config().clone();
     if let Some(path) = spec.asr_worker {
@@ -324,40 +474,69 @@ fn execute_sub(spec: SubJobSpec) -> Result<String, String> {
     if let Some(path) = spec.llm_worker {
         config.llm.binary = Some(path);
     }
-    if let Some(path) = spec.asr_model {
+    if let Some(path) = spec.asr_model
+        && (!env_priority || std::env::var_os("AOIDOS_ASR_MODEL").is_none())
+    {
         config.asr.model = path;
     }
     if let Some(path) = spec.vad_model {
         config.asr.vad_model = Some(path);
     }
-    if let Some(path) = spec.llm_model {
+    if spec.no_vad && (!env_priority || std::env::var_os("AOIDOS_ASR_VAD_MODE").is_none()) {
+        config.asr.vad_enabled = false;
+    }
+    if let Some(path) = spec.llm_model
+        && (!env_priority || std::env::var_os("AOIDOS_LLM_MODEL").is_none())
+    {
         config.llm.model = path;
     }
-    if spec.source_language != "auto" {
-        config.asr.source_language = SourceLanguage::Code(spec.source_language.clone());
+    if spec.source_language_explicit
+        && (!env_priority || std::env::var_os("AOIDOS_ASR_SOURCE_LANGUAGE").is_none())
+    {
+        config.asr.source_language = if spec.source_language == "auto" {
+            SourceLanguage::Auto
+        } else {
+            SourceLanguage::Code(spec.source_language.clone())
+        };
     }
     config.asr.cpu |= spec.cpu;
     if spec.gpu_layers.is_some() {
         config.llm.gpu_layers = spec.gpu_layers;
     }
     let effective_source_language = config.asr.source_language.as_str().to_owned();
+    let target_language = if env_priority {
+        std::env::var("AOIDOS_TARGET_LANGUAGE").unwrap_or_else(|_| spec.target_language.clone())
+    } else {
+        spec.target_language.clone()
+    };
     factory = WorkerFactory::new(config);
 
-    let glossary = match spec.glossary.as_deref() {
+    let glossary_path = if env_priority {
+        std::env::var_os("AOIDOS_GLOSSARY")
+            .map(PathBuf::from)
+            .or(spec.glossary)
+    } else {
+        spec.glossary
+    };
+    let glossary = match glossary_path.as_deref() {
         Some(path) => load_glossary(path).map_err(|err| err.to_string())?,
         None => Default::default(),
     };
 
     let translate = spec.bilingual || spec.input_srt.is_some();
-    let target = translate.then_some(spec.target_language.as_str());
+    let target = translate.then_some(target_language.as_str());
     let (mut cache, mut snapshot) = match (|| {
-        let key = CacheKey::for_job(
+        let mut key = CacheKey::for_job(
             &spec.input_video,
             factory.config(),
             target,
             &glossary,
             spec.input_srt.as_deref(),
         )?;
+        // 桌面全片任务的译文依赖顺序上下文，实时片段使用独立的缓存身份。
+        if !publish {
+            key.profile.insert_str(0, "full-video-order-v1:");
+        }
         let database = SubtitleCache::open_default()?;
         let snapshot = database.load(&key, 1)?;
         Ok::<_, CliError>(((database, key), snapshot))
@@ -369,7 +548,7 @@ fn execute_sub(spec: SubJobSpec) -> Result<String, String> {
         }
     };
 
-    let mut segments = if snapshot.finished {
+    let mut segments = if snapshot.finished && !snapshot.completed.is_empty() {
         snapshot.segments
     } else if let Some(srt_path) = spec.input_srt.as_deref() {
         let input = std::fs::read_to_string(srt_path)
@@ -390,10 +569,16 @@ fn execute_sub(spec: SubJobSpec) -> Result<String, String> {
             .map_err(|err| format!("打开媒体音轨失败：{err}"))?;
         let mut asr = None;
         let mut combined = std::mem::take(&mut snapshot.segments);
+        let mut had_pcm = false;
         while let Some(batch) = reader
             .next_batch()
             .map_err(|err| format!("解码音频失败：{err}"))?
         {
+            check_cancelled(cancelled)?;
+            if batch.samples.is_empty() {
+                continue;
+            }
+            had_pcm = true;
             let start = batch.start_ms;
             let end = batch.end_ms();
             if snapshot.covers(start, end) {
@@ -401,8 +586,9 @@ fn execute_sub(spec: SubJobSpec) -> Result<String, String> {
             }
             let recognized = supervise(
                 &mut asr,
-                || factory.spawn_asr(),
+                || spawn_asr_guarded(&factory, cancelled),
                 |session| session.transcribe_at(start, &batch.samples),
+                cancelled,
             )?;
             let mut window: Vec<_> = recognized
                 .into_iter()
@@ -424,6 +610,13 @@ fn execute_sub(spec: SubJobSpec) -> Result<String, String> {
             });
             combined.extend(window);
         }
+        if !had_pcm {
+            return Err("媒体没有可用的 PCM 音频数据或音轨；未保存完成状态，也未生成空字幕".into());
+        }
+        if let Some(mut worker) = asr.take() {
+            let _ = worker.shutdown();
+        }
+        check_cancelled(cancelled)?;
         checkpoint(&mut cache, SubtitleCache::mark_complete);
         checkpoint(&mut cache, |database, key| {
             // 另一个进程可能先完成任务，使用数据库中的最终字幕版本。
@@ -446,17 +639,19 @@ fn execute_sub(spec: SubJobSpec) -> Result<String, String> {
             &segments,
             &BatchTranslateConfig::default(),
             |lines, context, _glossary| {
+                check_cancelled(cancelled)?;
                 let request = TranslationRequest {
                     source_language: effective_source_language.clone(),
-                    target_language: spec.target_language.clone(),
+                    target_language: target_language.clone(),
                     lines: lines.iter().map(|line| (*line).to_owned()).collect(),
                     context: context.iter().map(|line| (*line).to_owned()).collect(),
                     glossary: glossary.clone(),
                 };
                 supervise(
                     &mut llm,
-                    || factory.spawn_llm(),
+                    || spawn_llm_guarded(&factory, cancelled),
                     |session| session.translate_lines(request.clone()),
+                    cancelled,
                 )
             },
             |batch| {
@@ -466,16 +661,30 @@ fn execute_sub(spec: SubJobSpec) -> Result<String, String> {
             },
         )
         .map_err(|err| format!("字幕批译失败：{err}"))?;
+        if let Some(mut worker) = llm.take() {
+            let _ = worker.shutdown();
+        }
+        check_cancelled(cancelled)?;
         segments = report.segments;
     }
 
+    if segments.is_empty() {
+        return Ok((
+            segments,
+            "音频已处理完成，但未检测到可生成字幕的语音；没有导出空 SRT".into(),
+        ));
+    }
+    if !publish {
+        return Ok((segments, String::new()));
+    }
+
     let mut index = SubtitleIndex::new();
-    for segment in segments {
-        let _ = index.insert(segment);
+    for segment in &segments {
+        let _ = index.insert(segment.clone());
     }
     let subtitle = index.export_srt(spec.bilingual);
     match publish_srt_without_replace(&spec.input_video, &subtitle) {
-        Ok(path) => Ok(format!("字幕已生成：{}", path.display())),
+        Ok(path) => Ok((segments, format!("字幕已生成：{}", path.display()))),
         Err(err)
             if cache.is_some()
                 && matches!(
@@ -483,9 +692,17 @@ fn execute_sub(spec: SubJobSpec) -> Result<String, String> {
                     std::io::ErrorKind::ReadOnlyFilesystem | std::io::ErrorKind::PermissionDenied
                 ) =>
         {
-            Ok("字幕已保存在本地缓存".into())
+            Ok((segments, "字幕已保存在本地缓存".into()))
         }
         Err(err) => Err(format!("发布 SRT 失败：{err}")),
+    }
+}
+
+fn check_cancelled(cancelled: Option<&FullTranslationCancellation>) -> Result<(), String> {
+    if cancelled.is_some_and(FullTranslationCancellation::is_cancelled) {
+        Err("整片翻译已取消".into())
+    } else {
+        Ok(())
     }
 }
 
@@ -522,14 +739,82 @@ fn checkpoint(
     }
 }
 
+fn spawn_asr_guarded<'a>(
+    factory: &WorkerFactory,
+    cancellation: Option<&'a FullTranslationCancellation>,
+) -> Result<GuardedWorker<'a, AsrSession>, CliError> {
+    if let Some(cancellation) = cancellation {
+        let mut registration = None;
+        let result = factory.spawn_asr_controlled(|worker| {
+            registration = cancellation.register_worker(worker);
+            registration.is_some()
+        });
+        match result {
+            Ok(session) => Ok(GuardedWorker {
+                session,
+                cancellation: Some(cancellation),
+                registration,
+            }),
+            Err(error) => {
+                if let Some(registration) = registration {
+                    cancellation.clear_worker(registration);
+                }
+                Err(error)
+            }
+        }
+    } else {
+        factory.spawn_asr().map(|session| GuardedWorker {
+            session,
+            cancellation: None,
+            registration: None,
+        })
+    }
+}
+
+fn spawn_llm_guarded<'a>(
+    factory: &WorkerFactory,
+    cancellation: Option<&'a FullTranslationCancellation>,
+) -> Result<GuardedWorker<'a, LlmSession>, CliError> {
+    if let Some(cancellation) = cancellation {
+        let mut registration = None;
+        let result = factory.spawn_llm_controlled(|worker| {
+            registration = cancellation.register_worker(worker);
+            registration.is_some()
+        });
+        match result {
+            Ok(session) => Ok(GuardedWorker {
+                session,
+                cancellation: Some(cancellation),
+                registration,
+            }),
+            Err(error) => {
+                if let Some(registration) = registration {
+                    cancellation.clear_worker(registration);
+                }
+                Err(error)
+            }
+        }
+    } else {
+        factory.spawn_llm().map(|session| GuardedWorker {
+            session,
+            cancellation: None,
+            registration: None,
+        })
+    }
+}
+
 fn supervise<S, T>(
     session: &mut Option<S>,
     mut spawn: impl FnMut() -> Result<S, CliError>,
     mut run: impl FnMut(&mut S) -> Result<T, CliError>,
+    cancellation: Option<&FullTranslationCancellation>,
 ) -> Result<T, String> {
     let policy = RetryPolicy::default();
     let mut retry = 1;
     loop {
+        if cancellation.is_some_and(FullTranslationCancellation::is_cancelled) {
+            return Err("整片翻译已取消".into());
+        }
         let result = match session {
             Some(worker) => run(worker),
             None => spawn().and_then(|worker| run(session.insert(worker))),
@@ -538,8 +823,12 @@ fn supervise<S, T>(
             Ok(output) => return Ok(output),
             Err(error) => {
                 *session = None;
-                if policy.wait_before_retry(retry, || false) != RetryWait::Ready {
-                    return Err(error.to_string());
+                match policy.wait_before_retry(retry, || {
+                    cancellation.is_some_and(FullTranslationCancellation::is_cancelled)
+                }) {
+                    RetryWait::Ready => {}
+                    RetryWait::Cancelled => return Err("整片翻译已取消".into()),
+                    RetryWait::Exhausted => return Err(error.to_string()),
                 }
                 retry += 1;
             }
@@ -549,7 +838,7 @@ fn supervise<S, T>(
 
 #[must_use]
 pub const fn usage() -> &'static str {
-    "用法：aoidos-echo-cli <sub <video> [--srt <input.srt>] [--glossary <json>] [--bilingual|--mono] [--asr-worker <path>] [--llm-worker <path>] [--asr-model <path>] [--vad-model <path>] [--llm-model <path>] [--source-language <code|auto>] [--target-language <code>] [--cpu] [--gpu-layers <integer>] | models [download <id> [--mirror hf|hf-mirror|modelscope|<http(s)-base-or-template>] [--dir <path>]] | --version | --help>"
+    "用法：aoidos-echo-cli <sub <video> [--srt <input.srt>] [--glossary <json>] [--bilingual|--mono] [--asr-worker <path>] [--llm-worker <path>] [--asr-model <path>] [--vad-model <path>] [--no-vad] [--llm-model <path>] [--source-language <code|auto>] [--target-language <code>] [--cpu] [--gpu-layers <integer>] | models [download <id> [--mirror hf|hf-mirror|modelscope|<http(s)-base-or-template>] [--dir <path>]] | --version | --help>"
 }
 
 #[cfg(test)]
@@ -614,6 +903,51 @@ mod tests {
         assert!(spec.cpu);
         assert_eq!(spec.gpu_layers, Some(0));
         assert!(parse_args(["sub", "movie.mkv", "--gpu-layers", "-1"]).is_err());
+    }
+
+    #[test]
+    fn parses_no_vad_and_explicit_auto_language() {
+        let parsed = parse_args_with(
+            ["sub", "movie.mkv", "--no-vad", "--source-language", "auto"],
+            |_| false,
+        );
+        let spec = match parsed {
+            Ok(CliCommand::Sub(spec)) => spec,
+            other => panic!("预期解析为 Sub 任务，实际：{other:?}"),
+        };
+        assert!(spec.no_vad);
+        assert!(spec.source_language_explicit);
+        assert_eq!(spec.source_language, "auto");
+    }
+
+    #[test]
+    fn cancellation_is_reported_at_batch_boundaries() {
+        let cancelled = FullTranslationCancellation::default();
+        assert!(check_cancelled(Some(&cancelled)).is_ok());
+        cancelled.cancel();
+        assert!(cancelled.is_cancelled());
+        assert_eq!(
+            check_cancelled(Some(&cancelled)),
+            Err("整片翻译已取消".to_owned())
+        );
+    }
+
+    #[test]
+    fn cancellation_prevents_worker_spawn_and_retry() {
+        let cancelled = FullTranslationCancellation::default();
+        cancelled.cancel();
+        let spawn_calls = std::cell::Cell::new(0);
+        let result = supervise(
+            &mut None::<()>,
+            || {
+                spawn_calls.set(spawn_calls.get() + 1);
+                Err(CliError::new("should not spawn"))
+            },
+            |_| Ok(()),
+            Some(&cancelled),
+        );
+        assert_eq!(result, Err("整片翻译已取消".into()));
+        assert_eq!(spawn_calls.get(), 0, "取消后不得创建或重试 Worker");
     }
 
     #[cfg(not(miri))]

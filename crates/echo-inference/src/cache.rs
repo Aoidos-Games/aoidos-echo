@@ -64,7 +64,7 @@ impl CacheKey {
     ) -> Result<Self, InferenceError> {
         let media = fingerprint(input)?;
         let mut profile = blake3::Hasher::new();
-        add(&mut profile, b"aoidos-subtitle-profile-v1");
+        add(&mut profile, b"aoidos-subtitle-profile-v2");
         add(&mut profile, config.asr.source_language.as_str().as_bytes());
         add(&mut profile, &[u8::from(config.asr.cpu)]);
         if let Some(path) = external_srt {
@@ -73,11 +73,13 @@ impl CacheKey {
         } else {
             add(&mut profile, b"asr");
             add_fingerprint(&mut profile, &fingerprint(&config.asr.model)?);
-            if let Some(path) = &config.asr.vad_model {
-                add(&mut profile, b"vad");
+            if !config.asr.vad_enabled {
+                add(&mut profile, b"vad-disabled");
+            } else if let Some(path) = &config.asr.vad_model {
+                add(&mut profile, b"vad-explicit-model");
                 add_fingerprint(&mut profile, &fingerprint(path)?);
             } else {
-                add(&mut profile, b"no-vad");
+                add(&mut profile, b"vad-sdk-default");
             }
         }
         if let Some(language) = target_language {
@@ -585,6 +587,7 @@ mod tests {
                 binary: None,
                 model: asr.clone(),
                 vad_model: None,
+                vad_enabled: true,
                 source_language: SourceLanguage::Auto,
                 cpu: false,
             },
@@ -596,6 +599,22 @@ mod tests {
         };
         let glossary = BTreeMap::new();
         let original = CacheKey::for_job(&media, &config, Some("zh"), &glossary, None)?;
+        let mut vad_off = config.clone();
+        vad_off.asr.vad_enabled = false;
+        assert_ne!(
+            original,
+            CacheKey::for_job(&media, &vad_off, Some("zh"), &glossary, None)?,
+            "关闭 VAD 必须使用独立缓存身份"
+        );
+        let explicit_vad = dir.path().join("vad");
+        std::fs::write(&explicit_vad, b"vad model").map_err(storage_error)?;
+        let mut explicit_vad_config = config.clone();
+        explicit_vad_config.asr.vad_model = Some(explicit_vad);
+        assert_ne!(
+            original,
+            CacheKey::for_job(&media, &explicit_vad_config, Some("zh"), &glossary, None)?,
+            "显式 VAD 模型必须与 SDK 默认 VAD 隔离"
+        );
         assert_ne!(
             original,
             CacheKey::for_job(&media, &config, Some("en"), &glossary, None)?

@@ -6,7 +6,10 @@ use echo_models::{HardwareProfile, ModelRecommendation, ModelTier};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ModelCenterSummary {
     pub hardware: String,
-    pub recommendation: String,
+    pub backend: String,
+    pub recommendation_tier: String,
+    pub asr_recommendation: String,
+    pub translation_recommendation: String,
     pub cache_bytes: u64,
     pub partial_download_bytes: u64,
     pub cuda_plugin_available: bool,
@@ -58,13 +61,11 @@ impl ModelCenterSummary {
             .to_owned()
         };
         Self {
-            hardware: format!("{memory} · {}", backend_summary(profile, locale)),
-            recommendation: format!(
-                "{}: {} + {}",
-                tier_name(recommendation.tier, locale),
-                recommendation.asr.id,
-                recommendation.llm.id
-            ),
+            hardware: memory,
+            backend: backend_summary(profile, locale).to_owned(),
+            recommendation_tier: tier_name(recommendation.tier, locale).to_owned(),
+            asr_recommendation: recommendation.asr.id.clone(),
+            translation_recommendation: recommendation.llm.id.clone(),
             cache_bytes,
             partial_download_bytes,
             cuda_plugin_available: echo_models::cuda_plugin_dir().is_some(),

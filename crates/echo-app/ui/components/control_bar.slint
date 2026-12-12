@@ -80,6 +80,9 @@ export component EchoControlBar inherits Rectangle {
     in property <bool> subtitle-hover-pause: false;
     in property <bool> subtitle-backdrop: true;
     in property <bool> full-screen: false;
+    in property <bool> full-translation-running: false;
+    in property <string> full-translation-label;
+    in property <string> full-translation-running-label;
     in property <[string]> primary-subtitle-lines: [];
     in property <[string]> secondary-subtitle-lines: [];
     property <string> hover-time-label: "00:00:00";
@@ -115,6 +118,7 @@ export component EchoControlBar inherits Rectangle {
     callback toggle-subtitle-backdrop();
     callback dismiss-playback-popup();
     callback copy-subtitle(string);
+    callback translate-full-video();
     callback format-timeline-time(float) -> string;
 
     changed shown-seconds => { if root.timeline-hovered { root.hover-time-label = root.format-timeline-time(root.shown-seconds); } }
@@ -474,12 +478,10 @@ export component EchoControlBar inherits Rectangle {
                     }
                 }
                 EchoIconButton {
-                    enabled: root.active && (root.primary-subtitle-lines.length > 0 || root.secondary-subtitle-lines.length > 0);
-                    icon-name: "copy"; hint: root.labels.copy;
-                    clicked => {
-                        if root.primary-subtitle-lines.length > 0 { root.copy-subtitle(root.primary-subtitle-lines[0]); }
-                        else if root.secondary-subtitle-lines.length > 0 { root.copy-subtitle(root.secondary-subtitle-lines[0]); }
-                    }
+                    enabled: root.active && !root.full-translation-running;
+                    icon-name: "translate";
+                    hint: root.full-translation-running ? root.full-translation-running-label : root.full-translation-label;
+                    clicked => { if root.active && !root.full-translation-running { root.translate-full-video(); } }
                 }
                 EchoIconButton { enabled: root.active; icon-name: root.full-screen ? "fullscreen-exit" : "fullscreen"; hint: root.fullscreen-label; clicked => { root.toggle-fullscreen(); } }
             }

@@ -46,6 +46,7 @@ pub(crate) fn refresh(window: &EchoMainWindow, controller: &PlayerController) {
         .map(|track| match track {
             SubtitleTrack::Automatic => labels.automatic.clone(),
             SubtitleTrack::Live => labels.live.clone(),
+            SubtitleTrack::FullTranslation => labels.full_translation.clone(),
             SubtitleTrack::ExternalSrt => labels.srt.clone(),
             SubtitleTrack::ExternalAss => labels.ass.clone(),
             SubtitleTrack::Off => labels.off.clone(),
@@ -110,5 +111,6 @@ pub(crate) fn set_labels(window: &EchoMainWindow, labels: &UiStrings) {
         no_audio: labels.tracks_no_audio.as_str().into(),
         software: labels.tracks_software.as_str().into(),
         inactive: labels.tracks_inactive.as_str().into(),
+        full_translation: labels.tracks_full_translation.as_str().into(),
     });
 }

@@ -35,7 +35,7 @@ struct SeekRequest {
 }
 
 enum Event {
-    Opened(MediaInfo, Option<String>),
+    Opened(MediaInfo),
     Decoded(u64, Result<DecodedPlayback, MediaError>),
     OpenFailed(MediaError),
 }
@@ -48,7 +48,6 @@ pub(crate) struct BackgroundPlayback {
     in_flight: bool,
     opening: bool,
     info: MediaInfo,
-    fallback_reason: Option<String>,
 }
 
 impl BackgroundPlayback {
@@ -71,16 +70,11 @@ impl BackgroundPlayback {
             in_flight: false,
             opening: true,
             info: MediaInfo::default(),
-            fallback_reason: None,
         })
     }
 
     pub fn info(&self) -> &MediaInfo {
         &self.info
-    }
-
-    pub fn fallback_reason(&self) -> Option<&str> {
-        self.fallback_reason.as_deref()
     }
 
     pub const fn is_opening(&self) -> bool {
@@ -97,9 +91,8 @@ impl BackgroundPlayback {
 
     pub fn receive(&mut self) -> Result<Option<DecodedPlayback>, MediaError> {
         match self.events.try_recv() {
-            Ok(Event::Opened(info, fallback_reason)) => {
+            Ok(Event::Opened(info)) => {
                 self.info = info;
-                self.fallback_reason = fallback_reason;
                 self.opening = false;
                 Ok(None)
             }
@@ -155,10 +148,7 @@ fn run_worker(
         }
     };
     if events
-        .try_send(Event::Opened(
-            pipeline.info().clone(),
-            pipeline.fallback_reason().map(str::to_owned),
-        ))
+        .try_send(Event::Opened(pipeline.info().clone()))
         .is_err()
     {
         return;

@@ -10,20 +10,22 @@
   - ASR 响应的时间戳相对于当前 PCM 窗口，宿主换算到媒体时间轴。`TranslateBatch` 带上最近三句原文和 JSON 术语表，返回行数漂移时逐句重试。
 - **Seek 抢占与异常恢复**：
   - 桌面端用后台线程独立解码和重采样 AI 音轨，最多保留一个待消费的 PCM 批次。播放线程按主时钟请求预读并轮询结果。无头批处理顺序解码同一套 16 kHz PCM 窗口。
-  - 打开视频或 Seek 会建立新的代际，清空旧预读窗口。推理线程尽可能发送 `CancelJob` 帧，终止仍在等待同步结果的 Worker。PCM 批次、原文识别与翻译回填均检查代际。
+  - 打开视频或 Seek 会建立新的代际，清空旧预读窗口。推理线程尽可能发送 `CancelJob` 帧，终止仍在等待同步结果的 Worker。PCM 批次、原文识别与翻译回填均检查代际。桌面有效推理设置变化时替换当前 AI 会话，并从现有播放位置开始识别。
   - 同一请求期限覆盖管道写入和应答。会话握手后发送有期限的 Ping/Pong，空闲后恢复请求前再次检查。Worker 异常退出或超时时销毁旧会话，按指数退避重启并重试当前窗口，最多重启三次。Seek 可以中断等待和旧代任务。达到上限后，桌面继续播放并显示 AI 受限，CLI 保留已完成进度并报告错误。模型初始化失败支持 CPU 回退。
 - `echo-inference` 保存桌面与 CLI 共用的模型和 Worker 路径解析、握手、推理响应映射及翻译兜底策略。
 
 ## 运行离线推理
 
-开发环境先运行 `cargo xtask fetch-sdk --package media`、`cargo xtask fetch-sdk --package asr-worker` 和 `cargo xtask fetch-sdk --package llm-worker`。设置 `AOIDOS_SDK_DIR` 为解压目标目录（例如 `.toolchain/sdk/linux-x64`），并将媒体产物的 `lib/` 加到系统动态库搜索路径。构建时用 `AOIDOS_SDK_MEDIA_LIB_DIR` 指向包含桥接库和 libass 的目录。
+开发环境先运行 `cargo xtask fetch-sdk --package media`、`cargo xtask fetch-sdk --package asr-worker` 和 `cargo xtask fetch-sdk --package llm-worker`。`cargo echo` 会配置当前平台已安装的 SDK。直接通过 `cargo run --features native-media` 启动时，设置 `AOIDOS_SDK_DIR` 为解压目标目录（例如 `.toolchain/sdk/linux-x64`），设置 `AOIDOS_SDK_MEDIA_LIB_DIR` 为媒体包的 `lib/` 目录，并将媒体动态库目录加入系统搜索路径（Windows 使用 `bin/`，Linux 和 macOS 使用 `lib/`）。
 
 使用 `cargo echo-cli models` 查看档位与模型 ID，再用 `cargo echo-cli models download <id>` 安装 ASR 和翻译模型。也可通过 `--asr-model`、`--llm-model` 指定本地权重。
 
+ASR 默认使用 Silero 语音活动检测。歌曲等带伴奏的片源可在桌面设置关闭检测，也可使用 `AOIDOS_ASR_VAD_MODE=off` 或无头 `sub --no-vad`。关闭时直接识别媒体音轨，可能产生更多误识别。宿主检查 ASR Worker 的 `ControlHello.vad_enabled` 确认设置生效。SDK v0.1.3 仅支持默认启用。
+
 ```bash
-cargo run -p echo-cli-bin --features native-media -- sub movie.mkv --bilingual --target-language zh
-cargo run -p echo-cli-bin --features native-media -- sub movie.mkv --srt original.srt --mono --target-language zh
-cargo run -p echo-app --features native-media -- movie.mkv
+cargo echo sub movie.mkv --bilingual --target-language zh
+cargo echo sub movie.mkv --srt original.srt --mono --target-language zh
+cargo echo -- movie.mkv
 ```
 
 `--srt` 直接翻译外部字幕。视频的 `--mono` 仅保存原文，外挂字幕的 `--mono` 保存译文。字幕原子发布为 `movie.srt`，已占用时依次采用 `movie.aoidos.srt`、`movie.aoidos.2.srt` 等文件名。CLI 的 `--glossary` 与桌面端的 `AOIDOS_GLOSSARY` 接受源词至目标词的 JSON 对象。
@@ -34,16 +36,18 @@ Linux x64 可在桌面设置中安装锁定的 CUDA 插件，也可运行 `cargo
 
 桌面端按播放时间预读并按代际回填实时字幕。无头 CLI 按源顺序处理完整音轨或外挂字幕。两条路径共用 PCM 窗口、Sidecar 会话、批译规则和字幕缓存。
 
+桌面全片翻译入口复用无头批处理，在后台依次识别与翻译当前视频的音轨。播放可继续进行，完整结果替换逐步字幕，可按媒体时间轴定位。同一媒体与有效推理配置再次发起时复用全片缓存。全片译文使用独立缓存身份，保留按原始顺序取得的上下文。
+
 ### 快速文件指纹与 SQLite（WAL）持久化
 
-- 媒体使用 `BLAKE3(file_size + head_64KiB + tail_64KiB)` 快速指纹。外部 SRT 使用完整内容摘要；推理配置还纳入模型及 VAD 指纹、语言与术语表。
+- 媒体使用 `BLAKE3(file_size + head_64KiB + tail_64KiB)` 快速指纹。外部 SRT 使用完整内容摘要。媒体推理配置纳入模型、VAD 模式及显式 VAD 权重指纹、语言与术语表。旧策略的已完成窗口与新策略隔离。
 - `echo-inference` 在系统缓存目录维护 WAL 数据库。 `media_fingerprints` 保存媒体指纹，`subtitle_jobs` 保存音轨、配置身份及全片识别完成标记，`completed_windows` 保存完成的毫秒闭区间，`subtitle_segments` 按时间索引保存原文和译文。一次识别的字幕和完成区间在同一事务提交。静音窗口也可标记已识别。
 - 二次打开使用当前代际回填字幕索引。CLI 跳过已完成窗口和已译行，全片识别完成时可跳过音轨解码。桌面在后台读取和写入缓存。
 
 ### 两种工作流模式
 
-1. **边播边算模式（Live Progressive，默认）**：以当前播放 PTS 为锚点优先计算 `[PTS, PTS + 30s]`；算力充裕且允许后台续算时静默推进整片；若最近音频块实时率（RTF）连续高于 `0.85`，界面轻提示用户可一键转入全片批处理队列。
-2. **全片 / 队列批处理模式（Batch / Queue）**：关闭视频硬解与 `wgpu` 渲染，将全部显存让渡给 AI Worker；先在 CPU 上跑完通片 Silero VAD 获取全局精确语音段边界，再批量送入 GPU 做 ASR 与带上下文翻译（支持跨句合并与可选二遍润色）。
+1. **边播边算模式（Live Progressive，默认）**：以当前播放 PTS 为锚点优先计算前方窗口，按代际显示新字幕，并将有效识别和翻译持久化。
+2. **全片批处理模式（Batch）**：桌面按钮在后台使用独立解码流程顺序处理音轨。无头 CLI 可顺序处理音轨或外挂字幕并发布 SRT。两者的识别均按 PCM 窗口调用 Worker。
 
 ### 同目录 `.srt` 自动落盘策略
 
