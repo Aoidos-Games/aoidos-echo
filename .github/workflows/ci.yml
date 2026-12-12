@@ -31,8 +31,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Linux GUI dev libraries for Slint
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev
+      - name: Install Linux GUI and SDK runtime dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev libva2 libva-drm2
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master

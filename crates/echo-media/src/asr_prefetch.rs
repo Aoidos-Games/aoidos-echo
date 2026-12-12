@@ -266,17 +266,26 @@ fn wait_for_target_advance(control: &Control, generation: u64, target_ms: i64) {
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex as SyncMutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::SyntheticMediaDecoder;
     use aoidos_media::{MediaInfo, VideoFrame};
 
-    struct SlowDecoder {
-        inner: SyntheticMediaDecoder,
-        calls: Arc<AtomicUsize>,
-        delay: Duration,
+    struct DecodeGate {
+        state: SyncMutex<GateState>,
+        changed: Condvar,
+    }
+
+    #[derive(Default)]
+    struct GateState {
+        started: bool,
+        released: bool,
+    }
+
+    struct GatedDecoder {
+        gate: Arc<DecodeGate>,
+        block_first_read: bool,
+        next_pts_ms: Option<i64>,
     }
 
     struct SparseDecoder {
@@ -311,42 +320,89 @@ mod tests {
         }
     }
 
-    impl MediaDecoder for SlowDecoder {
+    impl MediaDecoder for GatedDecoder {
         fn info(&self) -> &MediaInfo {
-            self.inner.info()
+            static INFO: MediaInfo = MediaInfo {
+                duration: None,
+                video_streams: Vec::new(),
+                audio_streams: Vec::new(),
+                subtitle_streams: Vec::new(),
+            };
+            &INFO
         }
 
         fn role(&self) -> DemuxRole {
-            self.inner.role()
+            DemuxRole::AiPrefetch
         }
 
         fn next_video_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
-            self.inner.next_video_frame()
+            Ok(None)
         }
 
         fn next_audio_chunk(&mut self) -> Result<Option<AudioPcmChunk>, MediaError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            thread::sleep(self.delay);
-            self.inner.next_audio_chunk()
+            if self.block_first_read {
+                self.block_first_read = false;
+                let Ok(mut state) = self.gate.state.lock() else {
+                    return Err(MediaError::DecodeFailed("测试解码门锁异常".into()));
+                };
+                state.started = true;
+                self.gate.changed.notify_one();
+                let (_state, result) = self
+                    .gate
+                    .changed
+                    .wait_timeout_while(state, Duration::from_secs(5), |state| !state.released)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if result.timed_out() {
+                    return Err(MediaError::DecodeFailed("测试解码门未及时释放".into()));
+                }
+            }
+            Ok(self.next_pts_ms.take().map(|next_pts_ms| AudioPcmChunk {
+                pts: Pts::from_millis(next_pts_ms),
+                sample_rate: 16_000,
+                channels: 1,
+                samples: vec![0.0; 160_000],
+            }))
         }
 
         fn seek(&mut self, target: Pts) -> Result<(), MediaError> {
-            self.inner.seek(target)
+            self.next_pts_ms = Some(target.as_millis());
+            Ok(())
         }
     }
 
-    fn test_worker(delay: Duration) -> (BackgroundAsrPrefetch, Arc<AtomicUsize>) {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let factory_calls = Arc::clone(&calls);
+    fn test_worker() -> (BackgroundAsrPrefetch, Arc<DecodeGate>) {
+        let gate = Arc::new(DecodeGate {
+            state: SyncMutex::new(GateState::default()),
+            changed: Condvar::new(),
+        });
+        let factory_gate = Arc::clone(&gate);
         let prefetch = spawn(PathBuf::from("mock"), 1, move |_| {
-            Ok(Box::new(SlowDecoder {
-                inner: SyntheticMediaDecoder::new(DemuxRole::AiPrefetch, 8, 8, 30_000),
-                calls: Arc::clone(&factory_calls),
-                delay,
+            Ok(Box::new(GatedDecoder {
+                gate: Arc::clone(&factory_gate),
+                block_first_read: true,
+                next_pts_ms: Some(0),
             }) as Box<dyn MediaDecoder + Send>)
         })
         .unwrap_or_else(|error| panic!("测试解码线程应启动：{error}"));
-        (prefetch, calls)
+        (prefetch, gate)
+    }
+
+    fn wait_for_decode_to_start(gate: &DecodeGate) {
+        let Ok(state) = gate.state.lock() else {
+            panic!("测试解码门锁异常");
+        };
+        let (_state, result) = gate
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(5), |state| !state.started)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!result.timed_out(), "后台解码应进入可控阻塞点");
+    }
+
+    fn release_decode(gate: &DecodeGate) {
+        if let Ok(mut state) = gate.state.lock() {
+            state.released = true;
+            gate.changed.notify_one();
+        }
     }
 
     fn sparse_chunk(start_ms: i64, value: f32) -> AudioPcmChunk {
@@ -360,12 +416,16 @@ mod tests {
 
     #[test]
     fn poll_and_seek_do_not_wait_for_slow_decoder_and_seek_discards_old_generation() {
-        let (mut prefetch, calls) = test_worker(Duration::from_millis(2));
-        prefetch.seek(2, 15_000);
+        let (mut prefetch, gate) = test_worker();
+        wait_for_decode_to_start(&gate);
+
         let started = Instant::now();
         assert!(prefetch.poll(30_000).is_none());
+        prefetch.seek(2, 15_000);
         prefetch.seek(3, 18_000);
-        assert!(started.elapsed() < Duration::from_millis(30));
+        let elapsed = started.elapsed();
+        release_decode(&gate);
+        assert!(elapsed < Duration::from_secs(1), "预读控制等待了解码完成");
 
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut received = None;
@@ -379,21 +439,23 @@ mod tests {
         let Some(Ok(batch)) = received else {
             panic!("新代际应当收到有效 ASR 窗口");
         };
-        assert!(batch.start_ms >= 18_000);
-        assert!(calls.load(Ordering::SeqCst) > 0);
+        assert_eq!(batch.start_ms, 18_000);
     }
 
     #[test]
     fn drop_does_not_wait_for_a_decode_in_progress() {
-        let (prefetch, _) = test_worker(Duration::from_millis(250));
-        thread::sleep(Duration::from_millis(10));
+        let (prefetch, gate) = test_worker();
+        wait_for_decode_to_start(&gate);
         let mut prefetch = prefetch;
         let seek_started = Instant::now();
         prefetch.seek(2, 5_000);
-        assert!(seek_started.elapsed() < Duration::from_millis(30));
+        let seek_elapsed = seek_started.elapsed();
         let started = Instant::now();
         drop(prefetch);
-        assert!(started.elapsed() < Duration::from_millis(30));
+        let drop_elapsed = started.elapsed();
+        release_decode(&gate);
+        assert!(seek_elapsed < Duration::from_secs(1), "Seek 等待了解码完成");
+        assert!(drop_elapsed < Duration::from_secs(1), "释放等待了解码完成");
     }
 
     #[test]
