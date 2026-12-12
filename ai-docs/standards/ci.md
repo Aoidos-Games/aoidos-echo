@@ -1,13 +1,16 @@
 # 持续集成
 
-CI 复用[Cargo 工具链](toolchain.md)，共享 `sdk-lock.toml`、工具链版本（`rust-toolchain.toml`）与 `Cargo.lock`。
+工作流共用[工具链](toolchain.md)、`Cargo.lock` 和 `sdk-lock.toml`。日常门禁提供 Linux 快速反馈，定时诊断负责多平台与原生环境验收。
 
-| 工作流 / 触发 | 检查内容与实现状态 |
+| 工作流 | 触发与验收内容 |
 | --- | --- |
-| `ci.yml`（PR、主分支推送，**已落地**） | 顶层 `paths-ignore` 跳过纯 Markdown 与根目录 `LICENSE`。执行 `cargo format --check`、`cargo lint --check`、`cargo dependency-audit`、`cargo xtask verify-layering`、三平台（`ubuntu-24.04`、`windows-2025`、`macos-26`）`cargo test --locked --workspace` 与 Miri（覆盖 `echo-core`、`echo-ipc`、`echo-media`、`echo-audio`、`echo-render`、`echo-cli`、`echo-models`）。 |
-| `nightly.yml`（两周定时与手动触发，规划） | 三平台矩阵拉取锁定 `aoidos-sdk`，运行带原生 FFmpeg/`libass` 与真实 Sidecar 的端到端集成测试与覆盖率统计。 |
-| `release.yml`（标签与受控发布，规划） | 通过 `cargo xtask package` 生成 Windows MSI、Linux AppImage、macOS DMG（附带 `THIRD_PARTY_LICENSES/`）与 `SHA256SUMS`，在 checkout 外验证启动与降级路径后发布。 |
+| [CI](../../.github/workflows/ci.yml) | PR 与 `main` 的代码推送在 Ubuntu 执行格式、分层、Clippy、Git hooks、依赖审计、工作区和无头 CLI 检查。纯 Markdown 与根目录 `LICENSE` 改动跳过。 |
+| [Nightly diagnostics](../../.github/workflows/nightly.yml) | 每天上海时间 02:37 运行全量诊断，可手动选全量或单个平台。Linux、Windows 和 macOS 分别下载并校验本平台 SDK，执行真实后台播放、FFmpeg/`libass` 链接和双 Worker IPC 生命周期回归。Linux 额外校验 CUDA 归档，并运行 Xvfb 窗口冒烟和 Miri。 |
+| 发布流程（规划） | 通过 `cargo xtask package` 生成 Windows MSI、Linux AppImage、macOS DMG，附第三方许可证和 SHA-256。 |
 
-- **缓存策略**：`ci.yml` 使用 `Swatinem/rust-cache@v2` 缓存 Rust 依赖与构建产物，并对 `.toolchain/tools` 工具目录单独按 `runner.os` 与工具版本号缓存，减少 `cargo-deny` 重复构建。
-- **Linux 系统依赖**：`ubuntu-24.04` 作业在编译 `echo-app`（Slint `winit` + `FemtoVG`）前安装 `libfontconfig1-dev` 与 `libxkbcommon-dev`。
-- **文档快速路径与权限**：纯文档 PR 通过 `paths-ignore` 直接跳过重型构建作业；Workflow 默认只读权限，安全问题报告见 [SECURITY.md](../../SECURITY.md)。
+PR 如需验收可显式添加 `playback-acceptance` 标签。后续提交只重跑常规 Linux CI。需复验新提交时，可重新添加标签，或在默认分支登记该工作流后通过 Actions 手动选择 PR 工作分支和平台。
+
+- **系统依赖**。Ubuntu 使用[基础 APT 清单](../../.github/ci/linux-apt-packages.txt)。需要窗口测试时额外使用 [Xvfb 与 Mesa 清单](../../.github/ci/linux-desktop-apt-packages.txt)。APT 使用 Runner 默认签名源，缓存命中后仍校验并安装所需版本。
+- **缓存**。Cargo 缓存按检查用途和 Runner 分开。SDK 原始归档按平台及锁文件摘要缓存，每次通过 `cargo xtask fetch-sdk --cache-dir` 校验和安装。日常检查无需下载原生归档。
+- **验收口径**。三平台使用固定的合成媒体测试暂停、Seek、换片和释放后的重开。原生 Worker 检查握手、取消、退出和重启。Linux 窗口检查用 Xvfb 与 Mesa；控制器吞吐、物理音频设备和 GPU 性能的实测记入[任务 011](../task/011-multicore-playback-and-inference.md)。
+- **权限**。Workflow 默认只读。安全问题报告见 [SECURITY.md](../../SECURITY.md)。

@@ -31,19 +31,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Linux GUI and SDK runtime dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev libva2 libva-drm2
+      - uses: ./.github/actions/setup-linux-packages
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/setup-rust
         with:
-          toolchain: "1.100.1"
-          components: rustfmt, clippy
-
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ci-lint
+          cache-key: ci-lint
 
       - name: Cache xtask managed tools (cargo-deny)
         uses: actions/cache@v5
@@ -61,63 +53,11 @@ jobs:
       - name: Verify native Git hooks build
         run: cargo hooks check
 
-      - name: Verify released SDK archives via fetch-sdk
-        run: |
-          for target in linux-x64 macos-arm64 win-x64; do
-            for package in media ggml asr-worker llm-worker; do
-              cargo xtask fetch-sdk --target "$target" --package "$package"
-            done
-          done
-          cargo xtask fetch-sdk --target linux-x64 --package ggml-cuda
-
-      - name: Smoke-test Linux SDK workers and native media linkage
-        run: |
-          sdk_root="$PWD/.toolchain/sdk/linux-x64"
-          "$sdk_root/aoidos-sdk-asr-worker-linux-x64/bin/aoidos-asr-worker" --self-test
-          "$sdk_root/aoidos-sdk-llm-worker-linux-x64/bin/aoidos-llm-worker" --self-test
-          export AOIDOS_SDK_MEDIA_LIB_DIR="$sdk_root/aoidos-sdk-media-linux-x64/lib"
-          export LD_LIBRARY_PATH="$AOIDOS_SDK_MEDIA_LIB_DIR"
-          cargo test --locked -p echo-app --lib --features native-media
-
       - name: Check RustSec advisories, licenses and dependency policy
         run: cargo dependency-audit
 
   test:
-    name: Workspace tests (${{ matrix.runner }})
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, windows-2025, macos-26]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Install Linux GUI dev libraries for Slint
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ci-test-${{ matrix.runner }}
-
-      - name: Run workspace unit and doc tests
-        shell: bash
-        run: |
-          cargo test --workspace
-          cargo run --quiet -p echo-cli-bin -- --version
-          cargo run --quiet -p echo-cli-bin -- models
-
-  miri:
-    name: Miri UB check (ubuntu-24.04)
+    name: Workspace tests (ubuntu-24.04)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -125,16 +65,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
+      - uses: ./.github/actions/setup-linux-packages
 
-      - name: Cache Cargo dependencies for Miri
-        uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-rust
         with:
-          key: ci-miri
-          cache-on-failure: true
+          cache-key: ci-test-ubuntu-24.04
 
-      - name: Run Miri on pure Rust workspace crates
-        run: cargo ub-check
+      - name: Run workspace unit and doc tests
+        shell: bash
+        run: |
+          cargo test --locked --workspace
+          cargo run --locked --quiet -p echo-cli-bin -- --version
+          cargo run --locked --quiet -p echo-cli-bin -- models

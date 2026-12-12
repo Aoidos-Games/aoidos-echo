@@ -1,0 +1,102 @@
+name: Nightly diagnostics
+run-name: Nightly diagnostics (${{ inputs.mode || 'full' }})
+
+on:
+  schedule:
+    - cron: "37 18 * * *" # UTC 18:37 / 上海 02:37
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Platforms to validate
+        type: choice
+        default: full
+        options:
+          - full
+          - linux
+          - windows
+          - macos
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}-${{ github.event.label.name || inputs.mode || 'full' }}
+  cancel-in-progress: true
+
+jobs:
+  workspace:
+    name: Workspace and native playback (${{ matrix.platform }})
+    if: github.event_name != 'pull_request' || github.event.label.name == 'playback-acceptance'
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.mode && inputs.mode != 'full' && format('["{0}"]', inputs.mode) || '["linux","windows","macos"]') }}
+    runs-on: ${{ fromJSON('{"linux":"ubuntu-24.04","windows":"windows-2025","macos":"macos-26"}')[matrix.platform] }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-linux-packages
+        if: runner.os == 'Linux'
+        with:
+          desktop-smoke: "true"
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: nightly-workspace-${{ matrix.platform }}
+
+      - name: Run workspace unit and doc tests
+        run: cargo test --locked --workspace
+
+      - name: Cache locked SDK archives for the runner
+        uses: actions/cache@v5
+        with:
+          path: |
+            .toolchain/sdk-archives/*.tar.gz
+            .toolchain/sdk-archives/*.zip
+          key: sdk-archives-v2-${{ matrix.platform }}-${{ hashFiles('sdk-lock.toml') }}
+
+      - name: Verify SDK archives, worker IPC and native playback
+        shell: bash
+        env:
+          SDK_TARGET: ${{ fromJSON('{"linux":"linux-x64","windows":"win-x64","macos":"macos-arm64"}')[matrix.platform] }}
+        run: bash .github/ci/native-sdk-smoke.sh "$SDK_TARGET"
+
+      - name: Smoke-test Slint GPU import and software desktop fallback
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          export WGPU_BACKEND=vulkan
+          export LIBGL_ALWAYS_SOFTWARE=1
+          export SLINT_WGPU_CPU=1
+          env -u SLINT_BACKEND xvfb-run -a cargo test --locked -p echo-app --bin aoidos-echo desktop_slint_smoke -- --ignored --nocapture
+          SLINT_BACKEND=winit-software xvfb-run -a cargo test --locked -p echo-app --bin aoidos-echo desktop_slint_smoke -- --ignored --nocapture
+          env -u SLINT_BACKEND AOIDOS_TEST_GPU_FAILURE=1 xvfb-run -a cargo test --locked -p echo-app --bin aoidos-echo desktop_automatic_fallback_smoke -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/desktop-fallback.log"
+          grep -F 'wgpu 桌面后端启动失败，尝试软件后端' "$RUNNER_TEMP/desktop-fallback.log"
+
+  miri:
+    name: Miri UB check (ubuntu-24.04)
+    if: >-
+      (github.event_name != 'pull_request' || github.event.label.name == 'playback-acceptance') &&
+      (!inputs.mode || inputs.mode == 'full' || inputs.mode == 'linux')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-miri
+          cache-on-failure: "true"
+
+      - name: Run Miri on pure Rust workspace crates
+        run: cargo ub-check

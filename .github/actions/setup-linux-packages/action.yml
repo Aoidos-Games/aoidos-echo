@@ -1,0 +1,60 @@
+name: Set up Linux APT packages
+description: Installs Ubuntu CI packages and caches the resolved Debian archives.
+
+inputs:
+  desktop-smoke:
+    description: Install Xvfb and Mesa Vulkan for desktop rendering tests.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve APT package downloads
+      id: plan
+      shell: bash
+      env:
+        DESKTOP_SMOKE: ${{ inputs.desktop-smoke }}
+      run: |
+        set -euo pipefail
+        manifests=("$GITHUB_WORKSPACE/.github/ci/linux-apt-packages.txt")
+        if [[ "$DESKTOP_SMOKE" == true ]]; then
+          manifests+=("$GITHUB_WORKSPACE/.github/ci/linux-desktop-apt-packages.txt")
+        fi
+        config="$RUNNER_TEMP/aoidos-apt.conf"
+        packages_file="$RUNNER_TEMP/aoidos-apt-packages"
+        plan="$RUNNER_TEMP/aoidos-apt-plan"
+        planning_cache="$RUNNER_TEMP/aoidos-apt-planning-archives"
+        mkdir -p "$planning_cache"
+        cat > "$config" <<'APT_CONFIG'
+        Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";
+        Dir::Etc::sourceparts "-";
+        APT_CONFIG
+        sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' "${manifests[@]}" \
+          | LC_ALL=C sort -u > "$packages_file"
+        mapfile -t packages < "$packages_file"
+        sudo apt-get -c "$config" update
+        # 使用空的规划目录，即使 Runner 自带部分归档也能解析出完整缓存键。
+        sudo env LC_ALL=C apt-get -c "$config" -o "Dir::Cache::archives=$planning_cache" \
+          --print-uris --yes --no-install-recommends install "${packages[@]}" \
+          | awk '/^\047/ {print $2, $3, $4}' | LC_ALL=C sort > "$plan"
+        if [[ -s "$plan" ]]; then
+          version=$(sha256sum "$packages_file" "$plan" | cut -d ' ' -f 1 | sha256sum | cut -d ' ' -f 1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Cache Debian archives
+      if: steps.plan.outputs.version != ''
+      uses: actions/cache@v5
+      with:
+        path: ${{ runner.temp }}/aoidos-apt-archives/*.deb
+        key: apt-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.plan.outputs.version }}
+
+    - name: Install resolved APT packages
+      shell: bash
+      run: |
+        set -euo pipefail
+        archives="$RUNNER_TEMP/aoidos-apt-archives"
+        mkdir -p "$archives"
+        mapfile -t packages < "$RUNNER_TEMP/aoidos-apt-packages"
+        sudo apt-get -c "$RUNNER_TEMP/aoidos-apt.conf" -o "Dir::Cache::archives=$archives" \
+          install -y --no-install-recommends "${packages[@]}"

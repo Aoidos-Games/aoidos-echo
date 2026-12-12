@@ -1,0 +1,5 @@
+# Xvfb + Mesa 软件 Vulkan 桌面纹理导入验证
+xvfb
+xauth
+libvulkan1
+mesa-vulkan-drivers
