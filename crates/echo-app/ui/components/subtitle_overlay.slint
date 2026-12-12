@@ -1,52 +1,113 @@
-// 悬浮双语字幕叠层：译文主行在上、原文副行在下，附带轻量暗色半透明背板。
+// 可换行、可复制的双语字幕叠层，按 libass 垂直范围选择避让位置。
 
 import { EchoTheme } from "../tokens.slint";
 
 export component EchoSubtitleOverlay inherits Rectangle {
-    in property <string> primary-subtitle: "";
-    in property <string> secondary-subtitle: "";
+    in property <[string]> primary-subtitle-lines: [];
+    in property <[string]> secondary-subtitle-lines: [];
     in property <bool> controls-visible: true;
+    in property <bool> subtitle-backdrop: true;
+    in property <float> ass-top: 1;
+    in property <float> ass-bottom: 1;
+    in property <float> video-aspect: 0;
+    in property <string> copy-label: "Copy subtitle";
+    callback copy-subtitle(string);
+    callback subtitle-hovered();
+
+    property <bool> has-subtitles: root.primary-subtitle-lines.length > 0 || root.secondary-subtitle-lines.length > 0;
+    property <length> video-display-height: root.video-aspect > 0
+        ? min(root.height, root.width / root.video-aspect) : root.height;
+    property <length> video-display-width: root.video-aspect > 0
+        ? root.video-display-height * root.video-aspect : root.width;
+    property <length> video-display-top: (root.height - root.video-display-height) / 2;
+    property <length> ass-display-top: root.video-display-top + root.ass-top * root.video-display-height;
+    property <length> ass-display-bottom: root.video-display-top + root.ass-bottom * root.video-display-height;
+    property <length> top-limit: root.controls-visible ? EchoTheme.topbar-height + EchoTheme.space-sm : EchoTheme.space-md;
+    property <length> bottom-limit: max(root.top-limit, root.height - (root.controls-visible
+        ? EchoTheme.controlbar-height + EchoTheme.space-xxs : EchoTheme.subtitle-bottom-padding));
 
     background: transparent;
 
-    if root.primary-subtitle != "" || root.secondary-subtitle != "" : VerticalLayout {
-        alignment: end;
-        padding-bottom: root.controls-visible
-            ? EchoTheme.controlbar-height + EchoTheme.space-xxs * 2
-            : EchoTheme.subtitle-bottom-padding;
-        padding-left: EchoTheme.subtitle-horizontal-padding;
-        padding-right: EchoTheme.subtitle-horizontal-padding;
+    if root.has-subtitles : Rectangle {
+        property <length> natural-height: min(subtitle-content.preferred-height + 2 * EchoTheme.space-md,
+            root.bottom-limit - root.top-limit);
+        property <length> upper-bottom: clamp(root.ass-display-top - EchoTheme.space-md, root.top-limit, root.bottom-limit);
+        property <length> lower-top: clamp(root.ass-display-bottom + EchoTheme.space-md, root.top-limit, root.bottom-limit);
+        property <length> upper-space: self.upper-bottom - root.top-limit;
+        property <length> lower-space: root.bottom-limit - self.lower-top;
+        property <bool> overlaps-ass: root.ass-bottom > root.ass-top
+            && root.bottom-limit - self.natural-height < self.lower-top && root.bottom-limit > self.upper-bottom;
+        property <bool> use-upper-space: self.overlaps-ass && self.upper-space >= self.lower-space
+            && self.upper-space > 2 * EchoTheme.space-md;
+        property <bool> use-lower-space: self.overlaps-ass && !self.use-upper-space
+            && self.lower-space > 2 * EchoTheme.space-md;
 
-        HorizontalLayout {
-            alignment: center;
+        x: (parent.width - self.width) / 2;
+        y: (self.use-upper-space ? self.upper-bottom : root.bottom-limit) - self.height;
+        width: max(0px, min(parent.width - 2 * EchoTheme.subtitle-horizontal-padding,
+            min(900px, max(280px, root.video-display-width - 2 * EchoTheme.subtitle-horizontal-padding))));
+        height: min(self.natural-height, self.use-upper-space ? self.upper-space
+            : self.use-lower-space ? self.lower-space : self.natural-height);
+        clip: true;
+        border-radius: EchoTheme.radius-lg;
+        background: root.subtitle-backdrop ? EchoTheme.surface-subtitle : transparent;
+        border-width: root.subtitle-backdrop ? 1px : 0px;
+        border-color: EchoTheme.border-soft;
 
-            Rectangle {
-                border-radius: EchoTheme.radius-lg;
-                background: EchoTheme.surface-subtitle;
+        subtitle-content := VerticalLayout {
+            x: 12px;
+            y: 10px;
+            width: parent.width - 24px;
+            spacing: EchoTheme.space-xxs;
 
-                VerticalLayout {
-                    padding-top: EchoTheme.space-sm + EchoTheme.space-xxs / 2;
-                    padding-bottom: EchoTheme.space-sm + EchoTheme.space-xxs / 2;
-                    padding-left: EchoTheme.subtitle-card-padding-x;
-                    padding-right: EchoTheme.subtitle-card-padding-x;
-                    spacing: EchoTheme.space-xxs;
-
-                    if root.primary-subtitle != "" : Text {
-                        text: root.primary-subtitle;
-                        color: EchoTheme.text-primary;
-                        font-size: EchoTheme.font-subtitle-primary;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        wrap: word-wrap;
-                    }
-
-                    if root.secondary-subtitle != "" : Text {
-                        text: root.secondary-subtitle;
-                        color: EchoTheme.text-secondary;
-                        font-size: EchoTheme.font-subtitle-secondary;
-                        horizontal-alignment: center;
-                        wrap: word-wrap;
-                    }
+            for line in root.primary-subtitle-lines : Rectangle {
+                width: parent.width;
+                height: primary-line-text.preferred-height;
+                background: primary-hit.has-hover ? #8de3d11c : transparent;
+                primary-line-text := Text {
+                    x: 0; y: 0; width: parent.width; height: parent.height;
+                    text: line;
+                    color: primary-hit.has-hover ? EchoTheme.accent-ready : EchoTheme.text-primary;
+                    stroke: root.subtitle-backdrop ? transparent : #080b11bf;
+                    stroke-width: 2px;
+                    font-size: EchoTheme.font-subtitle-primary;
+                    font-weight: 650;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    overflow: elide;
+                }
+                primary-hit := TouchArea {
+                    width: parent.width; height: parent.height;
+                    accessible-role: button; accessible-label: root.copy-label;
+                    accessible-action-default => { root.copy-subtitle(line); }
+                    changed has-hover => { if self.has-hover { root.subtitle-hovered(); } }
+                    clicked => { root.copy-subtitle(line); }
+                }
+            }
+            for line in root.secondary-subtitle-lines : Rectangle {
+                width: parent.width;
+                height: secondary-line-text.preferred-height;
+                background: secondary-hit.has-hover ? #91b9ff18 : transparent;
+                secondary-line-text := Text {
+                    x: 0; y: 0; width: parent.width; height: parent.height;
+                    text: line;
+                    color: secondary-hit.has-hover ? EchoTheme.text-primary : EchoTheme.text-secondary;
+                    stroke: root.subtitle-backdrop ? transparent : #080b11bf;
+                    stroke-width: 2px;
+                    font-size: EchoTheme.font-subtitle-secondary;
+                    font-weight: 500;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    overflow: elide;
+                }
+                secondary-hit := TouchArea {
+                    width: parent.width; height: parent.height;
+                    accessible-role: button; accessible-label: root.copy-label;
+                    accessible-action-default => { root.copy-subtitle(line); }
+                    changed has-hover => { if self.has-hover { root.subtitle-hovered(); } }
+                    clicked => { root.copy-subtitle(line); }
                 }
             }
         }

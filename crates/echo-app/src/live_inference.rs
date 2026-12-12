@@ -7,11 +7,11 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendE
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use echo_core::{AudioMasterClock, SubtitleSegment};
+use echo_core::SubtitleSegment;
 use echo_inference::cache::{CacheKey, CacheSnapshot, SubtitleCache};
 use echo_inference::{
-    AsrSegment, AsrSession, InferenceError, LlmSession, TranslationRequest, WorkerFactory,
-    load_glossary,
+    AsrSegment, AsrSession, InferenceError, LlmSession, SourceLanguage, TranslationRequest,
+    WorkerFactory, load_glossary,
 };
 use echo_ipc::{RetryPolicy, RetryWait, SidecarCancellation};
 use echo_media::{AsrAudioBatch, BackgroundAsrPrefetch};
@@ -38,6 +38,11 @@ enum CacheCommand {
     CompleteAndPublish(Vec<SubtitleSegment>, PathBuf),
 }
 
+struct SavedWindow {
+    range: (i64, i64),
+    committed: bool,
+}
+
 struct CacheBootstrap {
     key: CacheKey,
     snapshot: CacheSnapshot,
@@ -46,6 +51,7 @@ struct CacheBootstrap {
 pub(crate) struct CacheBridge {
     ready: Receiver<Result<CacheBootstrap, InferenceError>>,
     commands: SyncSender<CacheCommand>,
+    saved_windows: Receiver<SavedWindow>,
     failed: Arc<std::sync::atomic::AtomicBool>,
     done: Receiver<()>,
 }
@@ -74,6 +80,7 @@ impl CacheBridge {
         let (ready_tx, ready) = mpsc::channel();
         let (commands, command_rx) = mpsc::sync_channel::<CacheCommand>(64);
         let (done_tx, done) = mpsc::channel();
+        let (saved_tx, saved_windows) = mpsc::channel();
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_failed = Arc::clone(&failed);
         let thread_status = Arc::clone(&status);
@@ -113,7 +120,12 @@ impl CacheBridge {
                 while let Ok(command) = command_rx.recv() {
                     let result = match command {
                         CacheCommand::SaveWindow(start, end, segments) => {
-                            cache.save_window(&cache_key, start, end, &segments)
+                            let result = cache.save_window(&cache_key, start, end, &segments);
+                            let _ = saved_tx.send(SavedWindow {
+                                range: (start, end),
+                                committed: result.is_ok(),
+                            });
+                            result
                         }
                         CacheCommand::SaveTranslations(segments) => {
                             cache.save_translations(&cache_key, &segments)
@@ -173,6 +185,7 @@ impl CacheBridge {
         Some(Self {
             ready,
             commands,
+            saved_windows,
             failed,
             done,
         })
@@ -208,6 +221,7 @@ impl CacheBridge {
         let Self {
             ready,
             commands,
+            saved_windows: _,
             failed: _,
             done,
         } = self;
@@ -465,9 +479,11 @@ pub(crate) struct LiveInference {
     cache: Option<CacheBridge>,
     cache_loaded: bool,
     cached_completed: Vec<(i64, i64)>,
+    cache_pending: Vec<(i64, i64)>,
     cached_segments: Vec<SubtitleSegment>,
     restored: VecDeque<SubtitleSegment>,
     asr_window: Option<(u64, i64, i64)>,
+    llm_window: Option<(u64, i64, i64)>,
     cache_finished_at_load: bool,
     sequential_from_zero: bool,
     export_queued: bool,
@@ -482,6 +498,7 @@ impl LiveInference {
         seek_ms: i64,
         asr_model_override: Option<PathBuf>,
         llm_model_override: Option<PathBuf>,
+        subtitle_languages: Option<(&str, &str)>,
     ) -> Result<Self, String> {
         let discovered = WorkerFactory::discover().map_err(|error| error.to_string())?;
         let mut config = discovered.config().clone();
@@ -495,6 +512,14 @@ impl LiveInference {
             && let Some(path) = llm_model_override
         {
             config.llm.model = path;
+        }
+        let (source, target) = subtitle_languages.unwrap_or(("auto", "zh"));
+        if std::env::var_os("AOIDOS_ASR_SOURCE_LANGUAGE").is_none() {
+            config.asr.source_language = if source == "auto" {
+                SourceLanguage::Auto
+            } else {
+                SourceLanguage::Code(source.to_owned())
+            };
         }
         let factory = WorkerFactory::new(config);
         if !factory.config().asr.model.is_file() {
@@ -511,7 +536,7 @@ impl LiveInference {
         let config = factory.config().clone();
         let source_language = config.asr.source_language.as_str().to_owned();
         let target_language =
-            std::env::var("AOIDOS_TARGET_LANGUAGE").unwrap_or_else(|_| "zh".into());
+            std::env::var("AOIDOS_TARGET_LANGUAGE").unwrap_or_else(|_| target.to_owned());
         let glossary = std::env::var_os("AOIDOS_GLOSSARY")
             .and_then(|path| {
                 load_glossary(Path::new(&path))
@@ -608,9 +633,11 @@ impl LiveInference {
             cache,
             cache_loaded: false,
             cached_completed: Vec::new(),
+            cache_pending: Vec::new(),
             cached_segments: Vec::new(),
             restored: VecDeque::new(),
             asr_window: None,
+            llm_window: None,
             cache_finished_at_load: false,
             sequential_from_zero: seek_ms == 0,
             export_queued: false,
@@ -635,6 +662,7 @@ impl LiveInference {
         self.translations.clear();
         self.context.clear();
         self.asr_window = None;
+        self.llm_window = None;
         self.restored.clear();
         if self.cache_loaded {
             self.restore_cached_for_generation(generation, seek_ms);
@@ -652,6 +680,7 @@ impl LiveInference {
         match cache.ready.try_recv() {
             Ok(Ok(bootstrap)) => {
                 self.cached_completed = bootstrap.snapshot.completed;
+                normalize_ranges(&mut self.cached_completed);
                 self.cached_segments = bootstrap.snapshot.segments;
                 self.cache_finished_at_load = bootstrap.snapshot.finished;
                 self.cache_loaded = true;
@@ -687,20 +716,52 @@ impl LiveInference {
         })
     }
 
+    /// 返回已加载或已确认写入 SQLite 的识别窗口范围。
+    pub(crate) fn timeline_ranges(&self) -> &[(i64, i64)] {
+        &self.cached_completed
+    }
+
+    /// 返回当前会话实际运行中的 ASR 与翻译窗口。
+    pub(crate) fn timeline_work(&self) -> [Option<(i64, i64)>; 2] {
+        let active = |window: Option<(u64, i64, i64)>| {
+            window
+                .filter(|(generation, _, _)| *generation == self.generation)
+                .map(|(_, start, end)| (start, end))
+        };
+        [active(self.asr_window), active(self.llm_window)]
+    }
+
     pub(crate) fn take_cache_bridge(&mut self) -> Option<CacheBridge> {
         self.cache.take()
     }
 
     pub(crate) fn step(
         &mut self,
-        clock: &AudioMasterClock,
+        subtitle_pts_ms: i64,
         prefetch_target_ms: i64,
     ) -> (Vec<SubtitleSegment>, Vec<SubtitleSegment>, Vec<(i64, i64)>) {
         self.poll_cache_ready();
+        if let Some(cache) = &self.cache {
+            let mut changed = false;
+            for saved in cache.saved_windows.try_iter() {
+                self.cache_pending.retain(|range| *range != saved.range);
+                if saved.committed {
+                    self.cached_completed.push(saved.range);
+                    changed = true;
+                }
+            }
+            if changed {
+                normalize_ranges(&mut self.cached_completed);
+            }
+        }
         let mut original = Vec::new();
         let mut replaced_windows = Vec::new();
         original.extend(self.restored.drain(..));
-        if let Some(segments) = current_reply(&mut self.asr, self.generation) {
+        let asr_reply = current_reply(&mut self.asr, self.generation);
+        if !self.asr.busy && asr_reply.is_none() {
+            self.asr_window = None;
+        }
+        if let Some(segments) = asr_reply {
             let completed_window = self
                 .asr_window
                 .take()
@@ -737,7 +798,7 @@ impl LiveInference {
                         })
                         .collect();
                     if cache.save_window(start_ms, end_ms, cached_window) {
-                        self.cached_completed.push((start_ms, end_ms));
+                        self.cache_pending.push((start_ms, end_ms));
                     } else {
                         set_status(
                             &self.status,
@@ -758,14 +819,18 @@ impl LiveInference {
                         .filter(|segment| segment.translated_text.is_none()),
                 );
                 self.translations
-                    .retain(|segment| segment.end_ms > clock.pts_ms());
+                    .retain(|segment| segment.end_ms > subtitle_pts_ms);
                 // 优先翻译当前及最近即将出现的字幕，识别独立继续。
                 self.translations.truncate(64);
             }
         }
         let mut translated = Vec::new();
         if let Some(llm) = &mut self.llm {
-            translated = current_reply(llm, self.generation)
+            let translation_reply = current_reply(llm, self.generation);
+            if !llm.busy {
+                self.llm_window = None;
+            }
+            translated = translation_reply
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|translation| {
@@ -791,7 +856,7 @@ impl LiveInference {
             if !llm.busy
                 && (self.parallel_workers || !self.asr.busy)
                 && let Some(segments) =
-                    take_current_translation_batch(&mut self.translations, clock.pts_ms())
+                    take_current_translation_batch(&mut self.translations, subtitle_pts_ms)
             {
                 let lines: Vec<_> = segments.iter().map(|seg| seg.source_text.clone()).collect();
                 let mut request = TranslationRequest::new(
@@ -805,7 +870,13 @@ impl LiveInference {
                 while self.context.len() > 3 {
                     self.context.pop_front();
                 }
-                llm.submit(self.generation, Translation { request, segments });
+                let start_ms = segments.iter().map(|segment| segment.start_ms).min();
+                let end_ms = segments.iter().map(|segment| segment.end_ms).max();
+                if llm.submit(self.generation, Translation { request, segments })
+                    && let (Some(start_ms), Some(end_ms)) = (start_ms, end_ms)
+                {
+                    self.llm_window = Some((self.generation, start_ms, end_ms));
+                }
             }
         }
         let translation_busy = self.llm.as_ref().is_some_and(|llm| llm.busy);
@@ -818,7 +889,11 @@ impl LiveInference {
                 Ok(batch) => {
                     let start_ms = batch.start_ms;
                     let end_ms = batch.end_ms();
-                    let is_cached = ranges_cover(&self.cached_completed, start_ms, end_ms);
+                    let is_cached = ranges_cover(
+                        self.cached_completed.iter().chain(&self.cache_pending),
+                        start_ms,
+                        end_ms,
+                    );
                     if !self.cache_finished_at_load
                         && !is_cached
                         && self.asr.submit(self.generation, batch)
@@ -894,11 +969,31 @@ fn merge_cached_segments(target: &mut Vec<SubtitleSegment>, incoming: &[Subtitle
     }
 }
 
-fn ranges_cover(ranges: &[(i64, i64)], start_ms: i64, end_ms: i64) -> bool {
+fn normalize_ranges(ranges: &mut Vec<(i64, i64)>) {
+    ranges.retain(|(start, end)| *start >= 0 && *end >= *start);
+    ranges.sort_unstable();
+    let mut merged = 0;
+    for index in 0..ranges.len() {
+        let (start, end) = ranges[index];
+        if merged > 0 && start <= ranges[merged - 1].1.saturating_add(1) {
+            ranges[merged - 1].1 = ranges[merged - 1].1.max(end);
+        } else {
+            ranges[merged] = (start, end);
+            merged += 1;
+        }
+    }
+    ranges.truncate(merged);
+}
+
+fn ranges_cover<'a>(
+    ranges: impl Iterator<Item = &'a (i64, i64)>,
+    start_ms: i64,
+    end_ms: i64,
+) -> bool {
     if start_ms < 0 || end_ms < start_ms {
         return false;
     }
-    let mut ranges = ranges.to_vec();
+    let mut ranges: Vec<_> = ranges.copied().collect();
     ranges.sort_unstable();
     let mut next = start_ms;
     for (start, end) in ranges {
@@ -991,6 +1086,15 @@ mod tests {
     use echo_ipc::{SidecarClient, WorkerKind};
 
     use super::*;
+
+    #[test]
+    fn cached_timeline_merges_adjacent_closed_windows_and_keeps_gaps() {
+        let mut ranges = vec![(110, 220), (40, 100), (10, 39), (20, 35), (5, 2)];
+        normalize_ranges(&mut ranges);
+        assert_eq!(ranges, [(10, 100), (110, 220)]);
+        assert!(!ranges_cover(ranges.iter(), 20, 120));
+        assert!(ranges_cover(ranges.iter().chain(&[(101, 109)]), 20, 120));
+    }
 
     struct Session(SidecarClient, SidecarCancellation);
 
@@ -1115,5 +1219,22 @@ mod tests {
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].source_text, "当前字幕");
         assert!(translations.is_empty());
+    }
+
+    #[test]
+    fn delayed_subtitle_time_keeps_pre_seek_cue_eligible_for_translation() {
+        let mut translations = VecDeque::from([SubtitleSegment {
+            start_ms: 100,
+            end_ms: 300,
+            source_text: "延后显示的字幕".into(),
+            translated_text: None,
+            generation: 1,
+        }]);
+
+        // 播放时钟已到 550 ms，但 +300 ms 延迟下字幕时间仍为 250 ms。
+        let Some(batch) = take_current_translation_batch(&mut translations, 250) else {
+            panic!("延后字幕尚未过期，仍应进入翻译");
+        };
+        assert_eq!(batch[0].source_text, "延后显示的字幕");
     }
 }

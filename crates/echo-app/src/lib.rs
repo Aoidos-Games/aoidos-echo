@@ -84,13 +84,16 @@ pub struct PlayerController {
     preview_pending: bool,
     playback_error: Option<String>,
     inference_status: Option<String>,
+    subtitle_offset_ms: i64,
     asr_model_override: Option<PathBuf>,
     llm_model_override: Option<PathBuf>,
+    subtitle_languages: Option<(&'static str, &'static str)>,
     subtitles: SubtitleIndex,
     file_subtitles: Vec<SubtitleSegment>,
     live_inference: Option<LiveInference>,
     retired_cache_writers: Vec<CacheFlushHandle>,
     current_video: Option<PathBuf>,
+    ass_vertical_bounds: Option<(f32, f32)>,
 }
 
 impl Default for PlayerController {
@@ -121,13 +124,16 @@ impl PlayerController {
             preview_pending: false,
             playback_error: None,
             inference_status: None,
+            subtitle_offset_ms: 0,
             asr_model_override: None,
             llm_model_override: None,
+            subtitle_languages: None,
             subtitles: SubtitleIndex::new(),
             file_subtitles: Vec::new(),
             live_inference: None,
             retired_cache_writers: Vec::new(),
             current_video: None,
+            ass_vertical_bounds: None,
         }
     }
 
@@ -150,6 +156,11 @@ impl PlayerController {
         self.llm_model_override = llm;
     }
 
+    /// 为下次打开的媒体设置原声识别语言与翻译目标语言。
+    pub fn set_subtitle_languages(&mut self, source: &'static str, target: &'static str) {
+        self.subtitle_languages = Some((source, target));
+    }
+
     /// 即使暂停，也需要接收打开结果或呈现 Seek 后的首帧。
     #[must_use]
     pub fn needs_playback_preview(&self) -> bool {
@@ -157,16 +168,10 @@ impl PlayerController {
     }
 
     pub fn open_video(&mut self, path: PathBuf) {
-        self.pipeline = None;
-        self.opening_video = None;
-        self.preview_pending = false;
-        self.retire_live_inference();
+        self.subtitle_offset_ms = 0;
+        self.release_playback();
         self.playback_error = None;
         self.inference_status = None;
-        #[cfg(feature = "device-output")]
-        {
-            self.device_audio = None;
-        }
         let srt_candidate = path.with_extension("srt");
         let gen_id = self.clock.seek(0);
         self.audio_seek_floor = Pts::from_millis(0);
@@ -256,6 +261,7 @@ impl PlayerController {
                 self.clock.pts_ms(),
                 self.asr_model_override.clone(),
                 self.llm_model_override.clone(),
+                self.subtitle_languages,
             ) {
                 Ok(inference) => self.live_inference = Some(inference),
                 Err(error) => {
@@ -279,20 +285,42 @@ impl PlayerController {
         self.playback_error.as_deref()
     }
 
+    /// 关闭当前媒体并停止音视频与实时字幕，保留播放器偏好和待写入的字幕缓存。
+    pub fn close_video(&mut self) {
+        self.release_playback();
+        self.clock.stop();
+        let generation = self.clock.seek(0);
+        self.audio_seek_floor = Pts::from_millis(0);
+        self.audio_frames_queued = 0;
+        self.audio.reset_for_seek(0);
+        self.current_video = None;
+        self.playback_error = None;
+        self.inference_status = None;
+        self.subtitle_offset_ms = 0;
+        self.file_subtitles.clear();
+        self.reset_subtitles(generation);
+        self.overlay = SubtitleOverlayEngine::null();
+    }
+
     fn fail_playback(&mut self, error: MediaError) -> String {
         let message = format!("播放失败：{error}");
         self.clock.stop();
+        self.release_playback();
+        self.audio.reset_for_seek(self.clock.pts_ms());
+        self.playback_error = Some(message.clone());
+        message
+    }
+
+    fn release_playback(&mut self) {
         self.pipeline = None;
         self.opening_video = None;
         self.preview_pending = false;
+        self.ass_vertical_bounds = None;
         self.retire_live_inference();
         #[cfg(feature = "device-output")]
         {
             self.device_audio = None;
         }
-        self.audio.reset_for_seek(self.clock.pts_ms());
-        self.playback_error = Some(message.clone());
-        message
     }
 
     fn retire_live_inference(&mut self) {
@@ -388,6 +416,44 @@ impl PlayerController {
         self.clock.pts_ms()
     }
 
+    /// 返回字幕相对播放时钟的毫秒偏移；正值延后字幕，负值提前字幕。
+    #[must_use]
+    pub const fn subtitle_offset_ms(&self) -> i64 {
+        self.subtitle_offset_ms
+    }
+
+    /// 设置字幕相对播放时钟的毫秒偏移。
+    ///
+    /// Seek 后更改偏移无法补回此前未推理或不可用的字幕，需再次 Seek 触发对应位置预读。
+    pub fn set_subtitle_offset_ms(&mut self, offset_ms: i64) {
+        self.subtitle_offset_ms = offset_ms;
+    }
+
+    /// 当前媒体时长；媒体尚未打开或容器未提供时长时返回 `None`。
+    #[must_use]
+    pub fn duration_ms(&self) -> Option<i64> {
+        self.pipeline
+            .as_ref()?
+            .info()
+            .duration
+            .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+    }
+
+    /// 返回当前音量，范围为 `[0.0, 1.0]`。
+    #[must_use]
+    pub fn volume(&self) -> f32 {
+        self.audio.volume()
+    }
+
+    /// 设置音量并同步到当前系统音频输出。
+    pub fn set_volume(&mut self, volume: f32) {
+        self.audio.set_volume(volume);
+        #[cfg(feature = "device-output")]
+        if let Some(output) = &self.device_audio {
+            output.set_volume(self.audio.volume());
+        }
+    }
+
     #[must_use]
     pub const fn playback_rate(&self) -> f32 {
         self.clock.playback_rate()
@@ -464,6 +530,7 @@ impl PlayerController {
 
         // 按音频主时钟丢弃过期帧并合成命中的帧，终止性解码错误直接释放管线。
         let mut result = Ok(None);
+        let mut late_preview_fallback = None;
         let mut pump_retries = 0_u8;
         loop {
             let Some(front) = pipe.peek_video_frame() else {
@@ -480,7 +547,10 @@ impl PlayerController {
             };
             match evaluate_frame_sync(front.pts, &self.clock, VIDEO_SYNC_TOLERANCE_MS) {
                 FrameSyncDecision::DropLate => {
-                    let _ = pipe.pop_video_frame();
+                    let dropped = pipe.pop_video_frame();
+                    if self.preview_pending {
+                        late_preview_fallback = dropped;
+                    }
                 }
                 FrameSyncDecision::PresentNow => {
                     if let Some(frame) = pipe.pop_video_frame() {
@@ -503,6 +573,12 @@ impl PlayerController {
         }
 
         if pipe.video_finished() {
+            if self.preview_pending
+                && result.as_ref().is_ok_and(Option::is_none)
+                && let Some(frame) = late_preview_fallback
+            {
+                result = self.compose_frame(&frame, &[], &mut compose).map(Some);
+            }
             self.preview_pending = false;
         }
         self.pipeline = Some(pipe);
@@ -625,7 +701,9 @@ impl PlayerController {
     pub fn poll_live_subtitles(&mut self) {
         if let Some(inference) = &mut self.live_inference {
             let target_ms = self.demux_config.prefetch_target_ms(&self.clock);
-            let (original, translated, replaced_windows) = inference.step(&self.clock, target_ms);
+            let subtitle_pts_ms = subtitle_query_pts(self.clock.pts_ms(), self.subtitle_offset_ms);
+            let (original, translated, replaced_windows) =
+                inference.step(subtitle_pts_ms, target_ms);
             for (start_ms, end_ms) in replaced_windows {
                 self.subtitles.remove_start_range(start_ms, end_ms);
             }
@@ -700,11 +778,13 @@ impl PlayerController {
         }
         let clamped = target_ms.max(0);
         let gen_id = self.clock.seek(clamped);
+        self.ass_vertical_bounds = None;
         self.audio_seek_floor = Pts::from_millis(clamped);
         self.audio_frames_queued = 0;
         self.reset_subtitles(gen_id);
         if let Some(inference) = &mut self.live_inference {
-            inference.seek(gen_id, clamped);
+            let inference_target = inference_seek_target(clamped, self.subtitle_offset_ms);
+            inference.seek(gen_id, inference_target);
         }
         self.audio.reset_for_seek(clamped);
         #[cfg(feature = "device-output")]
@@ -744,6 +824,35 @@ impl PlayerController {
         self.subtitles.active_at(self.clock.pts_ms())
     }
 
+    /// 按偏移后的媒体位置查询字幕；正偏移表示字幕延后显示。
+    #[must_use]
+    pub fn active_subtitles_at(&self, offset_ms: i64) -> Vec<&SubtitleSegment> {
+        self.subtitles
+            .active_at(subtitle_query_pts(self.clock.pts_ms(), offset_ms))
+    }
+
+    /// 返回已加载或已确认写入字幕缓存的识别窗口。
+    #[must_use]
+    pub fn timeline_ranges(&self) -> &[(i64, i64)] {
+        self.live_inference
+            .as_ref()
+            .map_or(&[], LiveInference::timeline_ranges)
+    }
+
+    /// 返回当前代际实际执行中的 ASR 与翻译窗口，顺序为 `[ASR, LLM]`。
+    #[must_use]
+    pub fn timeline_work(&self) -> [Option<(i64, i64)>; 2] {
+        self.live_inference
+            .as_ref()
+            .map_or([None, None], LiveInference::timeline_work)
+    }
+
+    /// 返回最近合成帧中 ASS 位图覆盖画布的归一化垂直范围。
+    #[must_use]
+    pub const fn ass_vertical_bounds(&self) -> Option<(f32, f32)> {
+        self.ass_vertical_bounds
+    }
+
     /// 按音频主时钟同步并合成一帧视频 + ASS 特效字幕。
     pub fn try_present_video_frame(
         &mut self,
@@ -772,7 +881,12 @@ impl PlayerController {
         if let Ok(extra) = self.overlay.render_at(frame.pts.as_millis()) {
             combined.extend(extra);
         }
-        compose(&mut self.composer, frame, &combined)
+        let result = compose(&mut self.composer, frame, &combined);
+        self.ass_vertical_bounds = result
+            .as_ref()
+            .ok()
+            .and_then(|_| ass_vertical_bounds(&combined, frame.width, frame.height));
+        result
     }
 
     /// 返回组合根关联的两个独立 Sidecar 可执行文件名。
@@ -785,12 +899,44 @@ impl PlayerController {
     }
 }
 
-// 以源 PCM 的采样帧为单位操作，缓冲区填满时保留当前块以便续写。
+fn subtitle_query_pts(playback_pts_ms: i64, offset_ms: i64) -> i64 {
+    playback_pts_ms.saturating_sub(offset_ms)
+}
+
+fn inference_seek_target(playback_target_ms: i64, offset_ms: i64) -> i64 {
+    playback_target_ms.saturating_sub(offset_ms.max(0)).max(0)
+}
+
+fn ass_vertical_bounds(slices: &[RgbaBitmapSlice], width: u32, height: u32) -> Option<(f32, f32)> {
+    if slices.is_empty() || width == 0 || height == 0 {
+        return None;
+    }
+    let canvas_width = width as f32;
+    let canvas_height = height as f32;
+    let mut top = canvas_height;
+    let mut bottom = 0.0_f32;
+    for slice in slices {
+        if slice.width == 0 || slice.height == 0 {
+            continue;
+        }
+        let slice_left = (slice.x as f32).clamp(0.0, canvas_width);
+        let slice_right = ((slice.x as f32) + slice.width as f32).clamp(0.0, canvas_width);
+        let slice_top = (slice.y as f32).clamp(0.0, canvas_height);
+        let slice_bottom = ((slice.y as f32) + slice.height as f32).clamp(0.0, canvas_height);
+        if slice_right > slice_left && slice_bottom > slice_top {
+            top = top.min(slice_top);
+            bottom = bottom.max(slice_bottom);
+        }
+    }
+    (bottom > top).then_some((top / canvas_height, bottom / canvas_height))
+}
+
 fn seek_playback_pipeline(pipe: &mut PlaybackPipeline, target: Pts) -> Result<(), MediaError> {
     let floor = Pts::from_millis(target.as_millis().saturating_sub(VIDEO_SYNC_TOLERANCE_MS));
     pipe.seek_with_video_floor(target, floor)
 }
 
+// 以源 PCM 的采样帧为单位操作，缓冲区填满时保留当前块以便续写。
 fn queue_timed_audio(
     chunk: &AudioPcmChunk,
     origin: Pts,
@@ -862,6 +1008,62 @@ mod tests {
         player.set_model_paths(None, None);
         assert_eq!(player.asr_model_override, None);
         assert_eq!(player.llm_model_override, None);
+    }
+
+    #[test]
+    fn subtitle_offsets_are_signed_delays_and_volume_is_clamped() {
+        let mut player = PlayerController::new();
+        player.push_subtitle(SubtitleSegment {
+            start_ms: 0,
+            end_ms: 100,
+            source_text: "edge".into(),
+            translated_text: None,
+            generation: player.clock.generation(),
+        });
+        player.clock.advance_to(50);
+
+        assert_eq!(player.active_subtitles().len(), 1);
+        assert!(player.active_subtitles_at(100).is_empty());
+        assert_eq!(player.active_subtitles_at(-10).len(), 1);
+
+        player.set_subtitle_offset_ms(300);
+        assert_eq!(player.subtitle_offset_ms(), 300);
+        assert_eq!(subtitle_query_pts(550, player.subtitle_offset_ms()), 250);
+        assert_eq!(inference_seek_target(200, player.subtitle_offset_ms()), 0);
+        assert_eq!(inference_seek_target(550, player.subtitle_offset_ms()), 250);
+        assert_eq!(inference_seek_target(550, -300), 550);
+
+        player.set_volume(1.5);
+        assert_eq!(player.volume(), 1.0);
+        player.set_volume(f32::NAN);
+        assert_eq!(player.volume(), 1.0);
+
+        player.open_video(PathBuf::from("subtitle-offset-reset-test.mkv"));
+        assert_eq!(player.subtitle_offset_ms(), 0);
+    }
+
+    #[test]
+    fn ass_vertical_bounds_normalize_visible_slice_union() {
+        let slices = [
+            RgbaBitmapSlice {
+                x: -3,
+                y: 80,
+                width: 10,
+                height: 20,
+                stride: 40,
+                rgba: vec![],
+            },
+            RgbaBitmapSlice {
+                x: 2,
+                y: 200,
+                width: 10,
+                height: 20,
+                stride: 40,
+                rgba: vec![],
+            },
+        ];
+        assert_eq!(ass_vertical_bounds(&slices, 100, 100), Some((0.8, 1.0)));
+        assert_eq!(ass_vertical_bounds(&slices, 0, 100), None);
     }
 
     #[test]

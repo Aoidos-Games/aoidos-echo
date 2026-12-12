@@ -8,6 +8,9 @@ export component EchoIconButton inherits Rectangle {
     in property <string> hint;
     in property <bool> enabled: true;
     in property <bool> primary: false;
+    in property <color> icon-color: root.enabled
+        ? (root.primary ? EchoTheme.icon-on-accent : EchoTheme.icon-foreground)
+        : EchoTheme.icon-disabled;
     callback clicked();
 
     width: EchoTheme.control-size;
@@ -25,6 +28,7 @@ export component EchoIconButton inherits Rectangle {
 
     EchoIcon {
         name: root.icon-name;
+        tint: root.icon-color;
         width: EchoTheme.icon-size;
         height: EchoTheme.icon-size;
     }

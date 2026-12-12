@@ -181,6 +181,7 @@ const SEEK_AUDIO_READS_PER_BATCH: usize = 64;
 #[derive(Default)]
 pub(crate) struct SeekPreroll {
     video_floor: Option<Pts>,
+    video_fallback: Option<VideoFrame>,
     audio_floor: Option<Pts>,
 }
 
@@ -188,6 +189,7 @@ impl SeekPreroll {
     pub(crate) fn new(target: Pts, video_floor: Option<Pts>) -> Self {
         Self {
             video_floor,
+            video_fallback: None,
             audio_floor: video_floor.map(|_| target),
         }
     }
@@ -472,18 +474,29 @@ impl PlaybackPipeline {
                 break;
             }
             match decoder.next_video_frame()? {
-                Some(frame) if preroll.video_floor.is_some_and(|floor| frame.pts < floor) => {}
+                Some(frame) if preroll.video_floor.is_some_and(|floor| frame.pts < floor) => {
+                    // 保留最近一帧定位下界之前的图像，以便稀疏视频到达 EOF 时预览。
+                    preroll.video_fallback = Some(frame);
+                }
                 Some(frame) => {
                     self.active_backend = frame.backend;
                     self.video_queue.push_back(frame);
                     stats.video_frames_queued += 1;
                     if preroll.video_floor.take().is_some() {
                         // 立即交付定位后的首帧，后续批次再填充播放队列。
+                        preroll.video_fallback = None;
                         return Ok(stats);
                     }
                 }
                 None => {
                     self.video_eof = true;
+                    if preroll.video_floor.take().is_some()
+                        && let Some(frame) = preroll.video_fallback.take()
+                    {
+                        self.active_backend = frame.backend;
+                        self.video_queue.push_back(frame);
+                        stats.video_frames_queued += 1;
+                    }
                 }
             }
         }
@@ -631,6 +644,33 @@ impl PlaybackPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seek_preroll_delivers_last_frame_when_no_frame_reaches_eof_floor() {
+        let decoder = SyntheticMediaDecoder::new(DemuxRole::Playback, 8, 8, 1_000);
+        let mut pipeline =
+            PlaybackPipeline::from_decoders(Box::new(decoder), None, DualDemuxConfig::default());
+        let mut preroll = SeekPreroll::new(Pts::from_millis(999), Some(Pts::from_millis(999)));
+
+        let stats = match pipeline.read_until(
+            ReadCapacity {
+                video: 16,
+                audio: 32,
+            },
+            &mut preroll,
+            || true,
+        ) {
+            Ok(stats) => stats,
+            Err(error) => panic!("定位前滚应完成：{error}"),
+        };
+
+        assert_eq!(stats.video_frames_queued, 1);
+        assert_eq!(
+            pipeline.peek_video_frame().map(|frame| frame.pts),
+            Some(Pts::from_millis(990))
+        );
+        assert!(pipeline.video_eof);
+    }
 
     #[cfg(not(miri))]
     mod background {

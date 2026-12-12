@@ -4,6 +4,9 @@ export global EchoTheme {
     out property <color> canvas-bg: #090c12;
     out property <color> surface-topbar: #111722;
     out property <color> surface-controls: #10151ff2;
+    out property <color> subtitle-cache-color: #8de3d1;
+    out property <color> subtitle-recognition-color: #91b9ff;
+    out property <color> subtitle-translation-color: #e8b873;
     out property <color> surface-subtitle: #080b11d9;
     out property <color> surface-card: #141b27;
     out property <color> surface-card-raised: #192231;
@@ -17,6 +20,9 @@ export global EchoTheme {
     out property <color> text-primary: #f6f7fb;
     out property <color> text-body: #e4e9f1;
     out property <color> text-secondary: #b6c0ce;
+    out property <color> icon-foreground: text-body;
+    out property <color> icon-on-accent: accent-dark;
+    out property <color> icon-disabled: #8993a180;
     out property <length> radius-xs: 5px;
     out property <length> radius-sm: 8px;
     out property <length> radius-md: 13px;
@@ -51,9 +57,9 @@ export global EchoTheme {
     out property <length> primary-control-height: 42px;
     out property <length> topbar-title-max-width: 220px;
     out property <length> mark-size: 24px;
-    out property <duration> topbar-hide-delay: 2000ms;
-    out property <length> controlbar-height: 76px;
-    out property <length> controlbar-surface-height: primary-control-height + 2 * space-sm;
+    out property <duration> topbar-hide-delay: 2500ms;
+    out property <length> controlbar-height: 112px;
+    out property <length> controlbar-surface-height: 96px;
     out property <length> icon-size: 19px;
     out property <length> play-button-width: 44px;
     out property <length> rate-button-width: 55px;
@@ -82,5 +88,5 @@ export global EchoTheme {
     out property <length> subtitle-bottom-padding: 28px;
     out property <length> subtitle-card-padding-x: 18px;
     out property <duration> motion-fast: 150ms;
-    out property <duration> motion-normal: 240ms;
+    out property <duration> motion-normal: 180ms;
 }

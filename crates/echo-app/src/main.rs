@@ -15,20 +15,21 @@ use slint::winit_030::WinitWindowAccessor as _;
 use slint::{ComponentHandle as _, ModelRc, Timer, TimerMode, VecModel};
 
 mod desktop_render;
+mod playback_ui;
 mod recent_history;
 mod settings;
 mod window_chrome;
 
 use desktop_render::DesktopRenderer;
 use recent_history::RecentHistory;
-use settings::{AppSettings, ModelEntry, ModelManager, SettingsState};
+use settings::{
+    AppSettings, ModelEntry, ModelManager, SUBTITLE_LANGUAGES, SettingsState, TRADITIONAL_CHINESE,
+};
 
 #[allow(unsafe_code, clippy::unwrap_used, clippy::expect_used)]
 mod ui {
     slint::include_modules!();
 }
-
-const RATE_PRESETS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
 
 fn main() -> ExitCode {
     match resolve_launch_mode(env::args().skip(1)) {
@@ -106,7 +107,6 @@ fn run_desktop_gui(
     let controller = PlayerController::new();
     let controller = Rc::new(RefCell::new(controller));
     let playback_tick = Rc::new(PlaybackTick::default());
-    let rate_idx = Rc::new(RefCell::new(1_usize));
     let settings = Rc::new(RefCell::new(SettingsState::load()));
     let models = Rc::new(RefCell::new(ModelManager::new()));
     window.set_auto_hide_controls(settings.borrow().current.auto_hide);
@@ -114,11 +114,42 @@ fn run_desktop_gui(
     let history = Rc::new(RefCell::new(RecentHistory::load()));
 
     apply_locale(&window, settings.borrow().current.locale);
+    update_subtitle_language_settings(&window, &settings.borrow().current);
     update_recent_media(&window, &history.borrow());
-    bind_media_selection(&window, &selection, &history);
+    let osd = Rc::new(Timer::default());
+    bind_media_selection(&window, &selection, &history, &osd);
     let wait_for_gpu = DesktopRenderer::automatic_gpu_requested();
 
     bind_settings(&window, &settings, &models);
+    playback_ui::bind(&window, &controller, &osd);
+
+    {
+        let controller = Rc::clone(&controller);
+        let selection = Rc::clone(&selection);
+        let settings = Rc::clone(&settings);
+        let playback_tick = Rc::clone(&playback_tick);
+        let weak = window.as_weak();
+        window.on_back_to_welcome(move || {
+            if let Some(window) = weak.upgrade()
+                && window.get_has_media()
+            {
+                selection.borrow_mut().take();
+                let mut controller = controller.borrow_mut();
+                controller.close_video();
+                playback_tick.rebase_for(Instant::now(), &controller);
+                window.set_has_media(false);
+                window.set_is_playing(false);
+                window.set_inference_degraded(false);
+                window.set_open_error("".into());
+                playback_ui::clear_media(&window);
+                apply_locale(&window, settings.borrow().current.locale);
+                if window.window().is_fullscreen() {
+                    window.window().set_fullscreen(false);
+                }
+                window.invoke_reveal_controls();
+            }
+        });
+    }
 
     {
         let ctrl = Rc::clone(&controller);
@@ -130,9 +161,7 @@ fn run_desktop_gui(
             playback_tick.rebase_for(Instant::now(), &c);
             if let Some(w) = weak.upgrade() {
                 w.set_is_playing(c.state() == PlaybackState::Playing);
-                if w.get_is_playing() {
-                    w.invoke_reveal_controls();
-                }
+                w.invoke_reveal_controls();
             }
         });
     }
@@ -143,11 +172,13 @@ fn run_desktop_gui(
         let renderer = renderer.clone();
         let playback_tick = Rc::clone(&playback_tick);
         let settings = Rc::clone(&settings);
-        window.on_seek_relative(move |delta_ms| {
+        let seek = Rc::new(move |target_ms: i64| {
             {
-                let mut c = ctrl.borrow_mut();
-                let next = c.pts_ms().saturating_add(i64::from(delta_ms)).max(0);
-                let _ = c.seek_ms(next);
+                let mut controller = ctrl.borrow_mut();
+                if controller.pts_ms() == target_ms {
+                    return;
+                }
+                controller.seek_ms(target_ms);
             }
             if let Some(w) = weak.upgrade()
                 && let Err(error) = sync_ui_frame(&ctrl, &renderer, &w, 0)
@@ -156,37 +187,26 @@ fn run_desktop_gui(
             }
             playback_tick.rebase_for(Instant::now(), &ctrl.borrow());
         });
-    }
-
-    {
-        let ctrl = Rc::clone(&controller);
-        let idx_cell = Rc::clone(&rate_idx);
-        let weak = window.as_weak();
-        window.on_cycle_rate(move || {
-            let rate = {
-                let mut idx = idx_cell.borrow_mut();
-                *idx = (*idx + 1) % RATE_PRESETS.len();
-                RATE_PRESETS[*idx]
-            };
-            ctrl.borrow_mut().set_playback_rate(rate);
-            if let Some(w) = weak.upgrade() {
-                w.set_rate_label(format!("{rate:.2}x").into());
+        let target_controller = Rc::clone(&controller);
+        window.on_seek_relative({
+            let seek = Rc::clone(&seek);
+            move |delta_ms| {
+                let target = {
+                    let c = target_controller.borrow();
+                    let target = c.pts_ms().saturating_add(i64::from(delta_ms));
+                    playback_ui::seek_target(target, c.duration_ms())
+                };
+                seek(target);
             }
         });
-    }
-
-    {
-        let ctrl = Rc::clone(&controller);
-        let weak = window.as_weak();
-        window.on_toggle_mute(move || {
-            let next = {
-                let mut c = ctrl.borrow_mut();
-                let target = !c.is_muted();
-                c.set_muted(target);
-                target
-            };
-            if let Some(w) = weak.upgrade() {
-                w.set_is_muted(next);
+        let target_controller = Rc::clone(&controller);
+        window.on_seek_to(move |fraction| {
+            let duration = target_controller.borrow().duration_ms();
+            if let Some(duration) = duration
+                && fraction.is_finite()
+            {
+                let target = (f64::from(fraction.clamp(0.0, 1.0)) * duration as f64).round() as i64;
+                seek(playback_ui::seek_target(target, Some(duration)));
             }
         });
     }
@@ -203,6 +223,7 @@ fn run_desktop_gui(
         let history = Rc::clone(&history);
         let mut first_frame = None;
         let mut shown_status = None;
+        let mut timeline = playback_ui::Timeline::default();
         frame_timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
             if let Some(w) = weak.upgrade() {
                 if wait_for_gpu
@@ -232,10 +253,19 @@ fn run_desktop_gui(
                 if let Some(path) = selection.borrow_mut().take() {
                     match std::path::absolute(path) {
                         Ok(path) if path.is_file() => {
-                            let (asr, llm) = settings.borrow().current.model_paths();
-                            ctrl.borrow_mut().set_model_paths(asr, llm);
-                            start_playback(&ctrl, &w, &path, settings.borrow().current.locale);
+                            let settings = settings.borrow();
+                            let (asr, llm) = settings.current.model_paths();
+                            {
+                                let mut controller = ctrl.borrow_mut();
+                                controller.set_model_paths(asr, llm);
+                                controller.set_subtitle_languages(
+                                    settings.current.source_language,
+                                    settings.current.target_language,
+                                );
+                            }
+                            start_playback(&ctrl, &w, &path, settings.current.locale);
                             shown_status = None;
+                            timeline = playback_ui::Timeline::default();
                             first_frame = Some(path);
                             playback_tick.rebase_for(Instant::now(), &ctrl.borrow());
                         }
@@ -312,9 +342,10 @@ fn run_desktop_gui(
                 } else if !playing {
                     let mut controller = ctrl.borrow_mut();
                     controller.poll_live_subtitles();
-                    sync_ui_subtitles(&controller, &w);
+                    playback_ui::sync_subtitles(&controller, &w);
                 }
                 if w.get_has_media() {
+                    timeline.refresh(&ctrl.borrow(), &w);
                     let status = (
                         settings.borrow().current.locale,
                         ctrl.borrow().inference_status().is_some(),
@@ -393,9 +424,10 @@ fn bind_media_selection(
     window: &ui::EchoMainWindow,
     selection: &Rc<RefCell<Option<PathBuf>>>,
     history: &Rc<RefCell<RecentHistory>>,
+    osd: &Rc<Timer>,
 ) {
     let from_drop = Rc::clone(selection);
-    window_chrome::bind(window, move |path| {
+    window_chrome::bind(window, Rc::clone(osd), move |path| {
         from_drop.replace(Some(path));
     });
 
@@ -501,9 +533,7 @@ fn start_playback(
     window.set_media_title(strings.no_media_title.into());
     window.set_status_badge(strings.settings_ai_idle.into());
     window.set_inference_degraded(false);
-    window.set_video_frame(slint::Image::default());
-    window.set_primary_subtitle("".into());
-    window.set_secondary_subtitle("".into());
+    playback_ui::clear_media(window);
     window.set_is_playing(controller.state() == PlaybackState::Playing);
 }
 
@@ -520,14 +550,13 @@ fn show_playback_error(
     }
     window.set_has_media(false);
     window.set_is_playing(false);
+    window.invoke_reveal_controls();
     let strings = UiStrings::for_locale(locale);
     window.set_media_title(strings.no_media_title.into());
     window.set_open_error(strings.video_unavailable.into());
     window.set_status_badge(strings.settings_ai_idle.into());
     window.set_inference_degraded(false);
-    window.set_video_frame(slint::Image::default());
-    window.set_primary_subtitle("".into());
-    window.set_secondary_subtitle("".into());
+    playback_ui::clear_media(window);
 }
 
 fn sync_ui_frame(
@@ -545,24 +574,20 @@ fn sync_ui_frame(
     }
     let presented = image.is_some();
     if let Some(image) = image {
+        let size = image.size();
+        if size.height > 0 {
+            window.set_video_aspect(size.width as f32 / size.height as f32);
+        }
         window.set_video_frame(image);
     }
-    window.set_current_time_label(format_hms(c.pts_ms()).into());
-    window.set_is_playing(c.state() == PlaybackState::Playing);
-    sync_ui_subtitles(&c, window);
+    playback_ui::sync_position(&c, window);
+    let playing = c.state() == PlaybackState::Playing;
+    if playing != window.get_is_playing() {
+        window.set_is_playing(playing);
+        window.invoke_reveal_controls();
+    }
+    playback_ui::sync_subtitles(&c, window);
     Ok(presented)
-}
-
-fn sync_ui_subtitles(controller: &PlayerController, window: &ui::EchoMainWindow) {
-    let active = controller.active_subtitles();
-    let (primary, secondary) = active.first().map_or(("", ""), |segment| {
-        segment.translated_text.as_deref().map_or_else(
-            || (segment.source_text.as_str(), ""),
-            |translation| (translation, segment.source_text.as_str()),
-        )
-    });
-    window.set_primary_subtitle(primary.into());
-    window.set_secondary_subtitle(secondary.into());
 }
 
 fn bind_settings(
@@ -578,6 +603,7 @@ fn bind_settings(
             if let Some(window) = weak.upgrade() {
                 update_model_rows(&window, &models.borrow(), &settings.borrow().current);
                 window.set_settings_open(true);
+                window.invoke_reveal_controls();
             }
         });
     }
@@ -606,6 +632,27 @@ fn bind_settings(
             }
         });
     }
+    let select_language = |target: bool| {
+        let weak = window.as_weak();
+        let settings = Rc::clone(settings);
+        move |index: i32| {
+            if let Ok(index) = usize::try_from(index)
+                && let Some((code, _)) = subtitle_language_options(target).nth(index)
+                && let Some(window) = weak.upgrade()
+            {
+                let mut next = settings.borrow().current.clone();
+                if target {
+                    next.target_language = code;
+                } else {
+                    next.source_language = code;
+                }
+                save_settings(&window, &settings, next);
+            }
+        }
+    };
+    window.on_select_source_language(select_language(false));
+    window.on_select_target_language(select_language(true));
+
     {
         let weak = window.as_weak();
         let settings = Rc::clone(settings);
@@ -686,6 +733,7 @@ fn save_settings(
     let result = settings.update(next);
     window.set_auto_hide_controls(settings.current.auto_hide);
     apply_locale(window, settings.current.locale);
+    update_subtitle_language_settings(window, &settings.current);
     let message = match result {
         Ok(()) => String::new(),
         Err(error) => {
@@ -694,6 +742,38 @@ fn save_settings(
         }
     };
     window.set_settings_message(message.into());
+}
+
+fn subtitle_language_options(target: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
+    (!target)
+        .then_some(("auto", ""))
+        .into_iter()
+        .chain(SUBTITLE_LANGUAGES.iter().copied())
+        .chain(target.then_some(TRADITIONAL_CHINESE))
+}
+
+fn update_subtitle_language_settings(window: &ui::EchoMainWindow, settings: &AppSettings) {
+    let strings = UiStrings::for_locale(settings.locale);
+    let options = |target| {
+        let names: Vec<slint::SharedString> = subtitle_language_options(target)
+            .map(|(code, name)| match (target, code) {
+                (false, "auto") => strings.settings_detect_language.as_str().into(),
+                (true, "zh") => "简体中文".into(),
+                _ => name.into(),
+            })
+            .collect();
+        ModelRc::new(VecModel::from(names))
+    };
+    let index = |target, selected| {
+        subtitle_language_options(target)
+            .position(|(code, _)| code == selected)
+            .and_then(|index| i32::try_from(index).ok())
+            .unwrap_or_default()
+    };
+    window.set_source_languages(options(false));
+    window.set_target_languages(options(true));
+    window.set_source_language_index(index(false, settings.source_language));
+    window.set_target_language_index(index(true, settings.target_language));
 }
 
 fn update_model_rows(window: &ui::EchoMainWindow, models: &ModelManager, settings: &AppSettings) {
@@ -733,6 +813,7 @@ fn update_model_rows(window: &ui::EchoMainWindow, models: &ModelManager, setting
 
 fn apply_locale(window: &ui::EchoMainWindow, locale: Locale) {
     let s = UiStrings::for_locale(locale);
+    playback_ui::apply_labels(window, &s);
     if !window.get_has_media() {
         window.set_media_title(s.no_media_title.into());
     }
@@ -752,6 +833,7 @@ fn apply_locale(window: &ui::EchoMainWindow, locale: Locale) {
     window.set_minimize_label(s.btn_window_minimize.into());
     window.set_maximize_label(s.btn_window_maximize.into());
     window.set_close_label(s.btn_window_close.into());
+    window.set_back_label(s.btn_back_to_welcome.into());
     window.set_drop_label(s.drop_label.into());
     window.set_recent_label(s.recent_label.into());
     window.set_state_playing_label(s.state_playing.into());
@@ -767,9 +849,14 @@ fn apply_locale(window: &ui::EchoMainWindow, locale: Locale) {
         Locale::ZhHans => 1,
         Locale::ZhHant => 2,
     });
-    let model_hint = if ["AOIDOS_ASR_MODEL", "AOIDOS_LLM_MODEL"]
-        .iter()
-        .any(|name| env::var_os(name).is_some())
+    let model_hint = if [
+        "AOIDOS_ASR_MODEL",
+        "AOIDOS_LLM_MODEL",
+        "AOIDOS_ASR_SOURCE_LANGUAGE",
+        "AOIDOS_TARGET_LANGUAGE",
+    ]
+    .iter()
+    .any(|name| env::var_os(name).is_some())
     {
         format!("{} {}", s.settings_next_video, s.settings_model_override)
     } else {
@@ -779,6 +866,9 @@ fn apply_locale(window: &ui::EchoMainWindow, locale: Locale) {
         title: s.settings_title.into(),
         general: s.settings_general.into(),
         offline_ai: s.settings_offline_ai.into(),
+        subtitle_languages: s.settings_subtitle_languages.into(),
+        source_language: s.settings_source_language.into(),
+        target_language: s.settings_target_language.into(),
         enabled: s.settings_enabled.into(),
         disabled: s.settings_disabled.into(),
         auto_hide: s.settings_auto_hide.into(),
@@ -794,14 +884,6 @@ fn apply_locale(window: &ui::EchoMainWindow, locale: Locale) {
         next_video: model_hint.into(),
         unavailable: s.settings_unavailable.into(),
     });
-}
-
-fn format_hms(ms: i64) -> String {
-    let total_secs = ms.max(0) / 1_000;
-    let secs = total_secs % 60;
-    let mins = (total_secs / 60) % 60;
-    let hours = total_secs / 3_600;
-    format!("{hours:02}:{mins:02}:{secs:02}")
 }
 
 #[cfg(test)]
@@ -935,6 +1017,30 @@ mod desktop_smoke_tests {
         let controller = Rc::new(RefCell::new(PlayerController::new()));
         window.set_is_playing(true);
         window.set_has_media(true);
+        super::apply_locale(&window, super::Locale::En);
+        window.set_timeline_ranges(ModelRc::new(VecModel::from(vec![
+            ui::TimelineRange {
+                start: 0.05,
+                end: 0.25,
+                kind: 0,
+            },
+            ui::TimelineRange {
+                start: 0.30,
+                end: 0.55,
+                kind: 1,
+            },
+            ui::TimelineRange {
+                start: 0.65,
+                end: 0.90,
+                kind: 2,
+            },
+        ])));
+        let theme = window.global::<ui::EchoTheme>();
+        let progress_colors = [
+            theme.get_subtitle_cache_color(),
+            theme.get_subtitle_recognition_color(),
+            theme.get_subtitle_translation_color(),
+        ];
         let completed = Rc::new(Cell::new(false));
         let completed_for_timer = Rc::clone(&completed);
         let renderer_for_timer = renderer.clone();
@@ -956,7 +1062,21 @@ mod desktop_smoke_tests {
                     let height = snapshot.height() as usize;
                     let index = ((height / 2) * width + width / 4) * 4;
                     let pixel = &snapshot.as_bytes()[index..index + 4];
-                    if pixel[0] > 20 && pixel[1] > 30 && pixel[2] > 50 {
+                    // 三个独立区段应在字幕轨的同一行出现，而不是只画出图例色标。
+                    let has_progress_track = (height * 3 / 4..height).any(|y| {
+                        [width / 6, width * 2 / 5, width * 3 / 4]
+                            .into_iter()
+                            .zip(progress_colors)
+                            .all(|(x, color)| {
+                                let i = (y * width + x) * 4;
+                                let expected = [color.red(), color.green(), color.blue()];
+                                snapshot.as_bytes()[i..i + 3]
+                                    .iter()
+                                    .zip(expected)
+                                    .all(|(&actual, channel)| actual.abs_diff(channel) <= 3)
+                            })
+                    });
+                    if pixel[0] > 20 && pixel[1] > 30 && pixel[2] > 50 && has_progress_track {
                         completed_for_timer.set(true);
                         let _ = slint::quit_event_loop();
                     }
@@ -975,7 +1095,10 @@ mod desktop_smoke_tests {
             }
         });
         window.run()?;
-        assert!(completed.get(), "未通过指定桌面后端合成并导入画面");
+        assert!(
+            completed.get(),
+            "未通过指定桌面后端呈现合成画面和字幕进度轨"
+        );
         Ok(())
     }
 
