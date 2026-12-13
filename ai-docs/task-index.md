@@ -39,3 +39,4 @@
 | 015 | [桌面真实视频导入与离线 AI 字幕](task/015-desktop-video-import-and-live-ai-subtitles.md) | `implemented` | 006 | 真实文件播放、媒体打开失败反馈、首次 AI 配置与双语字幕端到端验收 |
 | 016 | [离线 AI 使用全流程评审与修复](task/016-offline-ai-workflow-review.md) | `implemented` | 006、007、015 | 评审并修复模型、设置、采音、推理、缓存与字幕交付的用户路径 |
 | 017 | [桌面全片翻译与缓存复用](task/017-full-video-translation.md) | `implemented` | 006、007、015 | 全片翻译入口、完整结果切换与重复点击复用 |
+| 018 | [统一委派职责与独立评审条件](task/018-review-routing.md) | `done` | 无 | 区分验证与评审，明确子代理权限和豁免依据 |
