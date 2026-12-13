@@ -16,7 +16,7 @@
 - 发现重复内容时，先核对并合并到权威文档，删掉重复段落，其他位置保留必要的摘要并链接到原处。遇到相互冲突的描述，先依据实现、已记录的决策或上游文档核实，再同步受影响的引用。
 - 文档长到难以定位或维护时，按主题或契约拆成专题页。原入口保留简短总览和索引，同时更新所有受影响的相对链接。
 - 新任务使用 `ai-docs/task/NNN-kebab-case.md` 并登记在索引，采用下一个未使用的编号。任务记录受影响的契约、成功与失败路径、已运行的检查和结果。
-- 代码任务中能独立实施的模块应并行分工。主代理先定接口、验收和文件归属，再按[验证与评审](ai-docs/standards/validation-and-review.md#独立评审流程)委派实现、集成、分领域检查和独立终审；各阶段模型与推理强度约定以该规范为准。
+- 主代理先确定接口契约、验收标准和文件归属，再按互不重叠的文件范围委派批量迁移或独立修复。按[独立评审流程](ai-docs/standards/validation-and-review.md#独立评审流程)选择相关领域并执行只读检查和独立终审。豁免须在任务中记录适用条件和验证结果。
 - 第一方 Rust、Slint 与 WGSL 的解释性注释与文档注释用中文，命令、类型、API 和路径保留原标识符。具体写法见[注释规范](ai-docs/standards/comments.md)。
 - 严守主进程与 Sidecar 进程隔离边界：禁止在主进程静态链接 `ggml`、`whisper.cpp` 或 `llama.cpp`；所有 AI 推理与动态后端加载隔离在 `aoidos-asr-worker` 与 `aoidos-llm-worker` 两个独立子进程中，通过 `stdin`/`stdout` 长度前缀二进制帧协议（`echo-ipc`）通信，`stderr` 专用于 JSON Lines 日志。
 - 新增或升级依赖时按[依赖管理](ai-docs/standards/dependencies.md)核对标准库、`aoidos-kit`、已有依赖与 GPLv3 许可兼容性。原生 SDK 获取、格式化、静态检查与测试统一复用[工具链](ai-docs/standards/toolchain.md)的 Cargo 入口。
