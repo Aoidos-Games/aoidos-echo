@@ -41,3 +41,4 @@
 | 017 | [桌面全片翻译与缓存复用](task/017-full-video-translation.md) | `implemented` | 006、007、015 | 全片翻译入口、完整结果切换与重复点击复用 |
 | 018 | [统一委派职责与独立评审条件](task/018-review-routing.md) | `done` | 无 | 区分验证与评审，明确子代理权限和豁免依据 |
 | 019 | [SDK v1 组件安装与 Kit 分级测试](task/019-sdk-v1-and-layered-tests.md) | `implemented` | 001、018 | 运行时组合安装、缓存时间基准迁移与 L1/L2 测试 |
+| 020 | [复用 Kit 的后台启动与文件锁](task/020-platform-reuse.md) | `implemented` | 019 | 复用进程、非阻塞锁、字幕换行和宿主打包接口 |

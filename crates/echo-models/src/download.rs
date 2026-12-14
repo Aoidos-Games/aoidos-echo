@@ -343,15 +343,7 @@ fn transfer(
         if offset != 0 {
             curl.arg("--continue-at").arg(offset.to_string());
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            curl.creation_flags(0x0800_0000);
-        }
-        let mut child = curl
-            .arg("--url")
-            .arg(url)
-            .spawn()
+        let mut child = aoidos_platform::spawn_background(curl.arg("--url").arg(url))
             .map_err(|err| io::Error::new(err.kind(), format!("无法运行系统 curl：{err}")))?;
         let limit = (size - offset).saturating_add(1);
         // 由持锁进程写入，主进程被终止后 curl 无法再改变暂存文件。

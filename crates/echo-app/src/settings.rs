@@ -1,13 +1,14 @@
 //! 桌面设置的独立持久化与模型下载管理。
 
 use std::cell::OnceCell;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use aoidos_platform::FileLock;
 use echo_core::Locale;
 use echo_models::{
     DownloadControl, DownloadProgress, ModelMirror, ModelSpec, builtin_asr_presets,
@@ -98,14 +99,15 @@ impl AppSettings {
     fn save_changes_to(&self, previous: &Self, path: &Path) -> Result<Self, String> {
         let directory = settings_directory(path)?;
         std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path.with_extension("lock"))
-            .map_err(|error| error.to_string())?;
-        lock.try_lock().map_err(|error| error.to_string())?;
+        let _lock =
+            FileLock::acquire(&path.with_extension("lock"), Duration::ZERO).map_err(|error| {
+                match error.kind() {
+                    std::io::ErrorKind::TimedOut if error.raw_os_error().is_none() => {
+                        "其他实例正在保存设置，请稍后重试".to_owned()
+                    }
+                    _ => error.to_string(),
+                }
+            })?;
 
         let mut merged = Self::load_from(path);
         if self.locale != previous.locale {
@@ -735,6 +737,14 @@ mod tests {
             vad_enabled: false,
             ..previous.clone()
         };
+        let lock = FileLock::acquire(&path.with_extension("lock"), Duration::ZERO)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            playback.save_changes_to(&previous, &path),
+            Err("其他实例正在保存设置，请稍后重试".to_owned())
+        );
+        assert_eq!(AppSettings::load_from(&path), locale);
+        drop(lock);
         let saved = playback.save_changes_to(&previous, &path)?;
         assert_eq!(saved.locale, Locale::ZhHant, "保留其他实例保存的语言");
         assert_eq!(saved.source_language, "ja", "保留其他实例保存的声源语言");

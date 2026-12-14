@@ -128,6 +128,27 @@ fn pauses_during_transfer_and_resume_uses_http_range_from_saved_bytes()
 }
 
 #[test]
+fn download_lock_rejects_directories_and_distinguishes_contention()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new("lock")?;
+    let path = fixture.part().with_extension("lock");
+    fs::create_dir_all(&path)?;
+    assert!(
+        matches!(try_model_download_lock(&path),Err(error) if error.kind()==io::ErrorKind::InvalidInput)
+    );
+    fs::remove_dir(&path)?;
+    let held = aoidos_platform::FileLock::acquire(&path, Duration::ZERO)?;
+    let mirror = ModelMirror::CustomBaseUrl("http://127.0.0.1:1".into());
+    assert!(matches!(
+        download_model(&fixture.spec, &mirror, &fixture.dir),
+        Err(DownloadError::Busy)
+    ));
+    drop(held);
+    assert!(try_model_download_lock(&path)?.is_some());
+    Ok(())
+}
+
+#[test]
 fn resumes_interrupted_model_and_reuses_verified_target() -> Result<(), Box<dyn std::error::Error>>
 {
     let fixture = Fixture::new("resume")?;

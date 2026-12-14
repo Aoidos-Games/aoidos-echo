@@ -1,9 +1,12 @@
 //! 桌面术语表读写。文件内容与命令行及 Sidecar 的 JSON 词条格式一致。
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use aoidos_platform::FileLock;
 
 const MAX_GLOSSARY_BYTES: usize = 64 * 1024;
 type Terms = BTreeMap<String, String>;
@@ -120,15 +123,16 @@ impl GlossaryStore {
     ) -> Result<(), String> {
         let path = self.store_path()?;
         fs::create_dir_all(parent_directory(path)).map_err(|error| error.to_string())?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path.with_extension("lock"))
-            .map_err(|error| error.to_string())?;
+        let _lock =
+            FileLock::acquire(&path.with_extension("lock"), Duration::ZERO).map_err(|error| {
+                match error.kind() {
+                    std::io::ErrorKind::TimedOut if error.raw_os_error().is_none() => {
+                        "其他实例正在保存术语表，请稍后重试".to_owned()
+                    }
+                    _ => error.to_string(),
+                }
+            })?;
         // 锁内读取最新快照，避免其他实例已保存的不相关词条被覆盖。
-        lock.try_lock().map_err(|error| error.to_string())?;
         let mut terms = read_store(path).map_err(|error| error.to_string())?;
         change(&mut terms)?;
         write_terms(path, &terms).map_err(|error| error.to_string())?;
@@ -347,8 +351,20 @@ mod tests {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
         let path = settings_file(directory.path());
         let mut first = GlossaryStore::load_at(Some(path.clone()));
-        let mut second = GlossaryStore::load_at(Some(path));
+        let mut second = GlossaryStore::load_at(Some(path.clone()));
         first.save_term(None, "A", "甲")?;
+        let lock = FileLock::acquire(&path.with_extension("lock"), Duration::ZERO)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            second.save_term(None, "B", "乙"),
+            Err("其他实例正在保存术语表，请稍后重试".to_owned())
+        );
+        assert!(second.terms().is_empty(), "保存失败时保留当前实例的快照");
+        assert_eq!(
+            read_store(&path).map_err(|error| error.to_string())?,
+            *first.terms()
+        );
+        drop(lock);
         second.save_term(None, "B", "乙")?;
         first.save_term(Some("A"), "A", "壹")?;
         second.reload()?;
