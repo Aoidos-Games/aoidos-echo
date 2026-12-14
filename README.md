@@ -14,8 +14,13 @@ cargo echo -- movie.mkv     # 启动桌面播放器并打开本地视频
 cargo echo models           # 查看显存分级推荐与专用翻译模型预设
 cargo echo-cli models download whisper-small-q5_1  # 下载指定模型，重跑同一命令可续传
 cargo echo-cli --version    # 运行独立零 GUI 无头二进制
+cargo test-plan             # 查看 L1 直接变更包和 L2 下游包
+cargo verify-changed        # 按级验证本地变更
+cargo test-rust echo-ipc    # 按包运行锁定测试
 cargo quality               # 格式、分层、Clippy、全量单测与 Git hooks 验证
 ```
+
+从 SDK v0.1.x 升级时，请重新安装媒体和两个 Worker。SDK v1.0.0 按组件发布，原有包名仍可用于[组合安装](ai-docs/standards/dependencies.md#aoidos-sdk-预编译产物消费约定)。
 
 使用 `native-media` 构建时，两个 CLI 入口均可对视频生成双语字幕。先按[原生 SDK 与模型配置](ai-docs/architecture/ai-pipeline/README.md#运行离线推理)安装媒体库、独立 Worker 和模型。
 

@@ -1,6 +1,6 @@
 # 014 — 依次发布 aoidos-sdk 与 aoidos-echo v1.0.0
 
-- 状态：`planned`
+- 状态：`in-progress`
 - 依赖：[005](005-native-media-playback-loop.md)、[006](006-ai-models-and-sidecar-inference.md)、[016](016-offline-ai-workflow-review.md) 的 SDK 能力与发布验收
 
 ## 目标与范围
@@ -18,7 +18,7 @@
 
 ## 验收与验证
 
-- [ ] 官方版本清单的 ABI 主版本为 1，锁定的三平台包与 CUDA 包摘要全部一致。
+- [x] 官方版本清单的 ABI 主版本为 1，锁定的三平台包与 CUDA 包摘要全部一致。
 - [ ] 三平台重新安装 SDK 后，原生媒体播放、ASS、双 Sidecar 握手与 CLI 检查通过。
 - [ ] 实际样片验证 AV1/AAC 播放、重复快进后的音频、语音识别、设置热切换及全片翻译缓存。记录 SDK 归档和平台，样片留在本地。
 - [ ] macOS arm64 包记录实际部署版本，启动验证覆盖声明的最低系统版本，或明确记录实测环境缺口。
@@ -26,10 +26,10 @@
 
 | 环境或命令 | 预期 | 实际结果 |
 | --- | --- | --- |
-| `cargo xtask fetch-sdk`、`cargo quality` | 安装正式 SDK，全仓门禁通过 | 待 SDK 发布 |
+| `cargo xtask fetch-sdk`、`cargo quality` | 安装正式 SDK，全仓门禁通过 | 见[任务 019](019-sdk-v1-and-layered-tests.md) |
 | 三平台 Nightly 原生检查 | 播放、定位与 Worker IPC 正常 | 待执行 |
 | macOS arm64 原生包与 Mach-O 检查 | 安装包声明与所带二进制兼容 | 待执行 |
 
 ## 结果与剩余项
 
-当前先合并 [016](016-offline-ai-workflow-review.md) 中不要求发布新 SDK 的 Echo 修复，保持 v0.1.3 锁定。本任务等待 SDK 正式发布与归档验收。内嵌音频和字幕轨 API 的验收继续由 [010](010-slint-drawers-model-center-and-packaging.md) 跟踪。
+SDK v1.0.0 已发布。Echo 已按[任务 019](019-sdk-v1-and-layered-tests.md)切换组件锁，仍待三端验收与 Echo 发布。内嵌音频和字幕轨 API 的验收继续由 [010](010-slint-drawers-model-center-and-packaging.md) 跟踪。

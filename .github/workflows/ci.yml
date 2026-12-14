@@ -15,6 +15,8 @@ permissions:
   contents: read
 
 env:
+  CARGO_HOME: ${{ github.workspace }}/.toolchain/cargo
+  RUSTUP_HOME: ${{ github.workspace }}/.toolchain/rustup
   CARGO_INCREMENTAL: "0"
 
 concurrency:
@@ -22,58 +24,152 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  format-and-lint:
-    name: Format, layering, clippy and audit (ubuntu-24.04)
+  scope:
+    name: Resolve test scope
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
+    outputs:
+      docs_only: ${{ steps.plan.outputs.docs_only }}
+      packages: ${{ steps.plan.outputs.packages }}
+      packages_l1: ${{ steps.plan.outputs.packages_l1 }}
+      packages_l2: ${{ steps.plan.outputs.packages_l2 }}
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
-
-      - uses: ./.github/actions/setup-linux-packages
-
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: ci-lint
-
-      - name: Cache xtask managed tools (cargo-deny)
-        uses: actions/cache@v5
-        with:
-          path: .toolchain/tools
-          key: xtask-tools-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: xtask-tools-${{ runner.os }}-
-
-      - name: Check Rust formatting
-        run: cargo format --check
-
-      - name: Check workspace layering and Clippy
-        run: cargo lint --check
-
-      - name: Verify native Git hooks build
-        run: cargo hooks check
-
-      - name: Check RustSec advisories, licenses and dependency policy
-        run: cargo dependency-audit
-
-  test:
-    name: Workspace tests (ubuntu-24.04)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/setup-linux-packages
-
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: ci-test-ubuntu-24.04
-
-      - name: Run workspace unit and doc tests
+          profile: ci-check
+      - id: plan
         shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          cargo test --locked --workspace
+          set -euo pipefail
+          paths="$RUNNER_TEMP/changed-paths"
+          if [[ -n "$BASE_SHA" ]] && git -c core.quotePath=false diff --no-renames --name-only "$BASE_SHA...HEAD" -- > "$paths"; then
+            cargo test-plan --ci < "$paths" >> "$GITHUB_OUTPUT"
+          else
+            cargo test-plan --ci --force-full >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish scope summary
+        env:
+          FULL: ${{ steps.plan.outputs.full_scope }}
+          L1: ${{ steps.plan.outputs.packages_l1 }}
+          L2: ${{ steps.plan.outputs.packages_l2 }}
+        run: |
+          printf 'Full workspace: %s\n\n- L1: %s\n- L2: %s\n' "$FULL" "$L1" "$L2" >> "$GITHUB_STEP_SUMMARY"
+
+  format-and-lint:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
+    name: Format, layering, hooks, audit and CLI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: rust
+        uses: ./.github/actions/setup-rust
+        with:
+          components: rustfmt
+          profile: ci-check
+      - id: deny
+        uses: Aoidos-Games/aoidos-kit/.github/actions/cargo-tool-cache@3f533369b355716f67163d22db8f3137b558adc5
+        with:
+          tool: cargo-deny
+      - run: cargo format --check
+      - run: cargo lint layering --check
+      - run: cargo hooks check
+      - run: cargo dependency-audit
+      - name: Smoke-test headless CLI
+        run: |
           cargo run --locked --quiet -p echo-cli-bin -- --version
           cargo run --locked --quiet -p echo-cli-bin -- models
+      - uses: Aoidos-Games/aoidos-kit/.github/actions/cargo-tool-cache@3f533369b355716f67163d22db8f3137b558adc5
+        with:
+          tool: cargo-deny
+          mode: save
+          cache-hit: ${{ steps.deny.outputs.cache-hit }}
+      - uses: Aoidos-Games/aoidos-kit/.github/actions/rust-deps-cache@3f533369b355716f67163d22db8f3137b558adc5
+        with:
+          profile: ci-check
+          mode: save
+          cache-hit: ${{ steps.rust.outputs.cache-hit }}
+
+  clippy:
+    needs: scope
+    if: needs.scope.outputs.packages != '[]'
+    name: Clippy (${{ matrix.package }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.scope.outputs.packages) }}
+    steps:
+      - *checkout
+      - &linux
+        uses: ./.github/actions/setup-linux-packages
+        if: matrix.package == 'echo-app' || matrix.package == 'echo-audio'
+      - id: rust
+        uses: ./.github/actions/setup-rust
+        with:
+          components: clippy
+          profile: ci-clippy
+      - env:
+          PACKAGE: ${{ matrix.package }}
+        run: cargo lint clippy --package "$PACKAGE" --check
+      - if: matrix.package == 'echo-app'
+        uses: Aoidos-Games/aoidos-kit/.github/actions/rust-deps-cache@3f533369b355716f67163d22db8f3137b558adc5
+        with:
+          profile: ci-clippy
+          mode: save
+          cache-hit: ${{ steps.rust.outputs.cache-hit }}
+
+  test-l1:
+    needs: scope
+    if: needs.scope.outputs.packages_l1 != '[]'
+    name: Test L1 (${{ matrix.package }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.scope.outputs.packages_l1) }}
+    steps: &test-steps
+      - *checkout
+      - *linux
+      - id: rust
+        uses: ./.github/actions/setup-rust
+        with:
+          profile: ci-test
+      - env:
+          PACKAGE: ${{ matrix.package }}
+        run: cargo test-rust "$PACKAGE"
+      - if: matrix.package == 'echo-app'
+        uses: Aoidos-Games/aoidos-kit/.github/actions/rust-deps-cache@3f533369b355716f67163d22db8f3137b558adc5
+        with:
+          profile: ci-test
+          mode: save
+          cache-hit: ${{ steps.rust.outputs.cache-hit }}
+          save-downloads: "true"
+          downloads-hit: ${{ steps.rust.outputs.downloads-hit }}
+
+  test-l2:
+    needs: [scope, test-l1]
+    if: >-
+      !cancelled() && needs.scope.result == 'success'
+      && needs.scope.outputs.packages_l2 != '[]'
+      && (needs.test-l1.result == 'success' || needs.test-l1.result == 'skipped')
+    name: Test L2 (${{ matrix.package }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.scope.outputs.packages_l2) }}
+    steps: *test-steps

@@ -10,7 +10,7 @@ tests/
 ```
 
 - 独立用例拥有自己的临时目录和状态；涉及临时目录或 Sidecar 子进程的测试必须使用 RAII `Drop` 守卫与唯一计数命名，避免提前返回或 panic 残留脏目录或孤儿进程。
-- **Miri 隔离门控**：`echo-core`、`echo-ipc` 与 `xtask` 规划纳入 `cargo ub-check`（Miri）。凡触发宿主 syscall（`Path::canonicalize`、子进程、真实文件锁、环境变量写入）的单测须标注 `#[cfg(not(miri))]`，并同步门控仅由其使用的 `use` 导入。
+- **Miri 隔离门控**：`cargo ub-check` 的检查范围见[工具链](toolchain.md)。凡触发宿主 syscall（`Path::canonicalize`、子进程、真实文件锁、环境变量写入）的单测须标注 `#[cfg(not(miri))]`，并同步门控专用辅助函数与导入。真实文件和网络用例保留在常规测试中。
 
 ## 断言质量与行为覆盖
 

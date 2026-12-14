@@ -1,56 +1,151 @@
-# aoidos-sdk 预编译产物锁定清单（由 cargo xtask fetch-sdk 校验并消费）
-# 对应 Release：https://github.com/Aoidos-Games/aoidos-sdk/releases/tag/v0.1.3
-sdk_version = "0.1.3"
+# https://github.com/Aoidos-Games/aoidos-sdk/releases/tag/v1.0.0
+sdk_version = "1.0.0"
 abi_major = 1
-
-[media.linux-x64]
-filename = "aoidos-sdk-media-linux-x64.tar.gz"
-sha256 = "ed3f1c2081ec4ce20631dd5ecede5f9d7f01c3f3d03831e494bba3182cb0612d"
-
-[media.macos-arm64]
-filename = "aoidos-sdk-media-macos-arm64.tar.gz"
-sha256 = "259ed64210e6ad561b0c33ed002da472e414a588b226dd96557a897202cf5111"
-
-[media.win-x64]
-filename = "aoidos-sdk-media-win-x64.zip"
-sha256 = "14a436d05ba04eba4bb3a87446e88338be576e94790366c0b3e3be19866acb88"
-
-[ggml.linux-x64]
-filename = "aoidos-sdk-ggml-linux-x64.tar.gz"
-sha256 = "daf64a4a3fab896b5f51df02ec3a26263905f285f76a1a9dd4fcf8b93ba9ab4c"
-
-[ggml.macos-arm64]
-filename = "aoidos-sdk-ggml-macos-arm64.tar.gz"
-sha256 = "d7c128cbaff50e2d279079420d7e8eca4d7965693338dfc884dc431f133452d4"
-
-[ggml.win-x64]
-filename = "aoidos-sdk-ggml-win-x64.zip"
-sha256 = "f21e8042bde31d5a7c4e748113809488fcdc569e2d876b690be591ced0df95c9"
 
 [asr-worker.linux-x64]
 filename = "aoidos-sdk-asr-worker-linux-x64.tar.gz"
-sha256 = "b38990df35e3d4daa62ac57fd9a33685246743910b225e78ed7cf03cb87530b1"
+sha256 = "2e3c6aabec5f028485bedd823dc4f95df8d3aab75e46e3de1cccd7fee1bd4393"
 
-[asr-worker.macos-arm64]
-filename = "aoidos-sdk-asr-worker-macos-arm64.tar.gz"
-sha256 = "f7a77a6b56a118c85cedae7f7c88ff6bf161610966a4fb8fd0fff46baab280c3"
+[media.linux-x64.ffmpeg]
+filename = "aoidos-sdk-ffmpeg-linux-x64.tar.gz"
+sha256 = "57667fb6be4ac43b645e49e84d65c0300662cb11b7eee816f1f014187eee2173"
 
-[asr-worker.win-x64]
-filename = "aoidos-sdk-asr-worker-win-x64.zip"
-sha256 = "35af12713d7e4f6ee9ec3ff0b3cb13aa4c0a699fb5d0f6f776c9c2e6d47ebade"
+[media.linux-x64.freetype]
+filename = "aoidos-sdk-freetype-linux-x64.tar.gz"
+sha256 = "7f510813d3730342e3573f48ccdf2017fa98f43eb3104d5c174f6d1513fa14a1"
 
-[llm-worker.linux-x64]
-filename = "aoidos-sdk-llm-worker-linux-x64.tar.gz"
-sha256 = "cd429c027f9f588fb8e8b7e1f4cd39ca9d1527e01cea826683705bf7b41d70e8"
+[media.linux-x64.fribidi]
+filename = "aoidos-sdk-fribidi-linux-x64.tar.gz"
+sha256 = "37a4d0375e2815b8000e2796a78796bc75f373c01d71bfe893453ecb4d8706ad"
 
-[llm-worker.macos-arm64]
-filename = "aoidos-sdk-llm-worker-macos-arm64.tar.gz"
-sha256 = "3cd84ad1c6d22abe822ecbc8c41bb91a66a3d2ef194a3adf1710a5220fe25f90"
-
-[llm-worker.win-x64]
-filename = "aoidos-sdk-llm-worker-win-x64.zip"
-sha256 = "e141276de856c73edbf96f38a843735e70041da891d23cfbfe8ea101cce04de9"
+[ggml.linux-x64]
+filename = "aoidos-sdk-ggml-linux-x64.tar.gz"
+sha256 = "cbb0128279fc55b132201a2f6c9ef03f3f9acb6591558300ab620e856b2923ab"
 
 [ggml-cuda.linux-x64]
 filename = "aoidos-sdk-ggml-cuda-linux-x64.tar.gz"
-sha256 = "5de1f43cbd165b7c0efcfcf58ddd5ec29b2823cd3e4cac1b95f7ad2739658402"
+sha256 = "0ab770f7f666f1811dd6e663d897b687002b81115ad8265a366f4dd3461653f4"
+
+[media.linux-x64.harfbuzz]
+filename = "aoidos-sdk-harfbuzz-linux-x64.tar.gz"
+sha256 = "08ed98de009e69befa974d44258e813e815eeed48638f379ee351c3bc58ed8cd"
+
+[media.linux-x64.libass]
+filename = "aoidos-sdk-libass-linux-x64.tar.gz"
+sha256 = "fe8473b8614a6cb39a2a8a198cb7693ab1a6a50f262e10aee9e210bb82297bd4"
+
+[llama-cpp.linux-x64]
+filename = "aoidos-sdk-llama-cpp-linux-x64.tar.gz"
+sha256 = "cc5aa52875d6b9d6cf7e296ba09a35344e0eeab9c50133fccc2033c57b202f7d"
+
+[llm-worker.linux-x64]
+filename = "aoidos-sdk-llm-worker-linux-x64.tar.gz"
+sha256 = "a87c1d455e522f0b63b11e949048cdf6394a22256d9fb0a9060dc3f5829daa59"
+
+[media.linux-x64.media-bridge]
+filename = "aoidos-sdk-media-bridge-linux-x64.tar.gz"
+sha256 = "630bdaf04b5fe981298c3304ae3248be336d27b4eed71b4ecb824a1536ec94b0"
+
+[silero-vad.linux-x64]
+filename = "aoidos-sdk-silero-vad-linux-x64.tar.gz"
+sha256 = "4251f9d21a41de94d0c31840233985455301b699beb6f4edd3a4efdfb853e41b"
+
+[whisper-cpp.linux-x64]
+filename = "aoidos-sdk-whisper-cpp-linux-x64.tar.gz"
+sha256 = "f892038a2ef9272d6bc69025ba7f6d7d50d078c6f0c6d49fb887dc3c0699294a"
+
+[asr-worker.macos-arm64]
+filename = "aoidos-sdk-asr-worker-macos-arm64.tar.gz"
+sha256 = "77af8913cb3336f660488de8ec045fd57f74da9ac9c9d2a7a8d3a5bcb8079590"
+
+[media.macos-arm64.ffmpeg]
+filename = "aoidos-sdk-ffmpeg-macos-arm64.tar.gz"
+sha256 = "1ca8994c116b97cd82c1f376590aee6e38c5c0ba2cf5cff88bfbc65925dc51ef"
+
+[media.macos-arm64.freetype]
+filename = "aoidos-sdk-freetype-macos-arm64.tar.gz"
+sha256 = "0442f9d54536bff0c3c4ccad7e74f9cc3de6d90597d54ffc8b9936b3607e140b"
+
+[media.macos-arm64.fribidi]
+filename = "aoidos-sdk-fribidi-macos-arm64.tar.gz"
+sha256 = "e48c6c4f0a5da9b51ee86ef917c7d6ef4d0bc41c63fa7754483326f789ae3949"
+
+[ggml.macos-arm64]
+filename = "aoidos-sdk-ggml-macos-arm64.tar.gz"
+sha256 = "3d9c97100c703f2b8f4162983236949c0fce451a021158279698a2ef54b06c9f"
+
+[media.macos-arm64.harfbuzz]
+filename = "aoidos-sdk-harfbuzz-macos-arm64.tar.gz"
+sha256 = "e6c717e374cf729db268580feb39560ac6d562eeeeeb1e8e5004b428fdff3de2"
+
+[media.macos-arm64.libass]
+filename = "aoidos-sdk-libass-macos-arm64.tar.gz"
+sha256 = "2f34d3f0b63de35608df89988c1632cabee90c5d97511bed12aa5c8d5dbcb2b3"
+
+[llama-cpp.macos-arm64]
+filename = "aoidos-sdk-llama-cpp-macos-arm64.tar.gz"
+sha256 = "ae61db1e3da0505492299291c6cef1e915c577a6479709c47bee93037fdee2b3"
+
+[llm-worker.macos-arm64]
+filename = "aoidos-sdk-llm-worker-macos-arm64.tar.gz"
+sha256 = "fa2e174d30eea88721b75a7d1e893446bdb0ceb71917a5c07fd7ec117c37bda0"
+
+[media.macos-arm64.media-bridge]
+filename = "aoidos-sdk-media-bridge-macos-arm64.tar.gz"
+sha256 = "62f93d42b3bfa7310e1339827e54ca5debd08de3542261ccb784bcc37d21da96"
+
+[silero-vad.macos-arm64]
+filename = "aoidos-sdk-silero-vad-macos-arm64.tar.gz"
+sha256 = "04038ebaa99e8a217b01de1a4bb2e375b190280b991d755bea95dc89afc551d4"
+
+[whisper-cpp.macos-arm64]
+filename = "aoidos-sdk-whisper-cpp-macos-arm64.tar.gz"
+sha256 = "4b0660619f96dfdf0df16acc6446646f2d3cdc5353cce9216061c222aa9a5866"
+
+[asr-worker.win-x64]
+filename = "aoidos-sdk-asr-worker-win-x64.zip"
+sha256 = "f608d617a3ba07fa2f581a4082eddee35181a80bf4572ca212120f792bcdefab"
+
+[media.win-x64.ffmpeg]
+filename = "aoidos-sdk-ffmpeg-win-x64.zip"
+sha256 = "f36a22ec7a2b2cbceb6a384bd75a79ad017443a6c929bf8dbeae40d5b993a0f4"
+
+[media.win-x64.freetype]
+filename = "aoidos-sdk-freetype-win-x64.zip"
+sha256 = "8c2c64ef1fc5b99f4affa25b30cc34a776ba021fc5f4b3c76a714452e9202f72"
+
+[media.win-x64.fribidi]
+filename = "aoidos-sdk-fribidi-win-x64.zip"
+sha256 = "0fae62b23604dfdfe8f22cb55a10dafe5932cb84b400a039c59864e92ec90598"
+
+[ggml.win-x64]
+filename = "aoidos-sdk-ggml-win-x64.zip"
+sha256 = "26a465b01950c05ab2ab29dc8d96c3e8d040740dc81318ca9dc74a90dafb6563"
+
+[media.win-x64.harfbuzz]
+filename = "aoidos-sdk-harfbuzz-win-x64.zip"
+sha256 = "b94493b6624d16078667f5beb6bb9d5a48541d1fbc7fdd4e9459041200df40da"
+
+[media.win-x64.libass]
+filename = "aoidos-sdk-libass-win-x64.zip"
+sha256 = "bae015d5ffaec357e5eb84b7ffcb71dba22acda9a2182c8531147d512c1b16b4"
+
+[llama-cpp.win-x64]
+filename = "aoidos-sdk-llama-cpp-win-x64.zip"
+sha256 = "04a8097deeb915c42831f46a8c9fbe8db4a82c0cdbf14b4e8e5a69b49235ba4f"
+
+[llm-worker.win-x64]
+filename = "aoidos-sdk-llm-worker-win-x64.zip"
+sha256 = "5618f2c5e1dde89f4fd7818df273ca4baf2f0d122418862cd555bcc35540e51f"
+
+[media.win-x64.media-bridge]
+filename = "aoidos-sdk-media-bridge-win-x64.zip"
+sha256 = "84e4818db4976a58520afdba30cae7433d565cee5c74df74582046e22f05eb15"
+
+[silero-vad.win-x64]
+filename = "aoidos-sdk-silero-vad-win-x64.zip"
+sha256 = "f4fb6050be897f3d6d477b9586c25318aee38d0747b95d8e8c742720ab11d1d2"
+
+[whisper-cpp.win-x64]
+filename = "aoidos-sdk-whisper-cpp-win-x64.zip"
+sha256 = "4956748a9bbb580f543cd914a48f42dc4ba32e3e17b165debf8b8d051b342382"
