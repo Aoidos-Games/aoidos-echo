@@ -763,6 +763,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn rejects_truncated_managed_model_but_accepts_custom_file() -> Result<(), InferenceError> {
         let directory =
             tempfile::tempdir().map_err(|error| InferenceError::new(error.to_string()))?;

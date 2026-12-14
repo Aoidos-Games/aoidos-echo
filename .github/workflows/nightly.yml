@@ -22,6 +22,8 @@ permissions:
   contents: read
 
 env:
+  CARGO_HOME: ${{ github.workspace }}/.toolchain/cargo
+  RUSTUP_HOME: ${{ github.workspace }}/.toolchain/rustup
   CARGO_INCREMENTAL: "0"
 
 concurrency:
@@ -48,12 +50,13 @@ jobs:
         with:
           desktop-smoke: "true"
 
-      - uses: ./.github/actions/setup-rust
+      - id: rust
+        uses: ./.github/actions/setup-rust
         with:
-          cache-key: nightly-workspace-${{ matrix.platform }}
+          profile: nightly
 
       - name: Run workspace unit and doc tests
-        run: cargo test --locked --workspace
+        run: cargo test-rust --workspace
 
       - name: Cache locked SDK archives for the runner
         uses: actions/cache@v5
@@ -82,6 +85,14 @@ jobs:
           env -u SLINT_BACKEND AOIDOS_TEST_GPU_FAILURE=1 xvfb-run -a cargo test --locked -p echo-app --bin aoidos-echo desktop_automatic_fallback_smoke -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/desktop-fallback.log"
           grep -F 'wgpu 桌面后端启动失败，尝试软件后端' "$RUNNER_TEMP/desktop-fallback.log"
 
+      - uses: Aoidos-Games/aoidos-kit/.github/actions/rust-deps-cache@3f533369b355716f67163d22db8f3137b558adc5
+        with:
+          profile: nightly
+          mode: save
+          cache-hit: ${{ steps.rust.outputs.cache-hit }}
+          save-downloads: "true"
+          downloads-hit: ${{ steps.rust.outputs.downloads-hit }}
+
   miri:
     name: Miri UB check (ubuntu-24.04)
     if: >-
@@ -95,9 +106,6 @@ jobs:
           persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: ci-miri
-          cache-on-failure: "true"
 
       - name: Run Miri on pure Rust workspace crates
         run: cargo ub-check

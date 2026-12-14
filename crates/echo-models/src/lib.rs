@@ -936,6 +936,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn cache_size_counts_regular_files_without_following_links() -> io::Result<()> {
         let dir = test_directory("cache-size")?;
         fs::write(dir.join("model.bin"), b"123456")?;
@@ -946,6 +947,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(miri))]
     fn test_directory(label: &str) -> io::Result<PathBuf> {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

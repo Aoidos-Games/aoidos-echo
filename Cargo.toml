@@ -23,9 +23,9 @@ repository = "https://github.com/Aoidos-Games/aoidos-echo"
 
 [workspace.dependencies]
 blake3 = { version = "1.8.9", features = ["pure"] }
-aoidos-platform = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "6c104716a54823c30ac54a31d78c3cff9ee44ad0" }
-aoidos-media = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "6c104716a54823c30ac54a31d78c3cff9ee44ad0" }
-aoidos-xtask = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "6c104716a54823c30ac54a31d78c3cff9ee44ad0" }
+aoidos-platform = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "3f533369b355716f67163d22db8f3137b558adc5" }
+aoidos-media = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "3f533369b355716f67163d22db8f3137b558adc5" }
+aoidos-xtask = { git = "https://github.com/Aoidos-Games/aoidos-kit", rev = "3f533369b355716f67163d22db8f3137b558adc5" }
 
 [workspace.lints.rust]
 # aoidos-echo 永久保持纯安全 Rust、零裸 FFI；所有媒体纯 C FFI 收口在 aoidos-kit::aoidos-media

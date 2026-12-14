@@ -11,7 +11,8 @@ use aoidos_xtask::{Result, command};
 pub(crate) fn run(project: &Project, args: impl Iterator<Item = OsString>) -> Result {
     let mut args = args.peekable();
     args.next_if(|arg| arg == "--");
-    let mut cargo = project.cargo();
+    // macOS 系统 Shell 包装脚本会清除 DYLD_*，直接使用启动 xtask 的 Cargo。
+    let mut cargo = project.command(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cargo
         .current_dir(env::current_dir()?)
         .args(["run", "--locked", "--package", "echo-app"]);
@@ -67,6 +68,15 @@ impl DesktopSdk {
             std::path::absolute,
         )?;
         let media = root.join(format!("aoidos-sdk-media-{}", target.as_str()));
+        // 旧版组合包目录同名，但媒体时间原点不同，不能写入新版缓存。
+        if env::var_os("AOIDOS_SDK_DIR").is_none()
+            && env::var_os("AOIDOS_SDK_MEDIA_LIB_DIR").is_none()
+            && !crate::fetch_sdk::matches_lock(&media)
+        {
+            return Err(
+                "托管媒体 SDK 缺失或已过期，请运行 cargo xtask fetch-sdk --package media".into(),
+            );
+        }
         let link = env::var_os("AOIDOS_SDK_MEDIA_LIB_DIR")
             .map_or_else(|| Ok(media.join("lib")), std::path::absolute)?;
         let (runtime, loader_path, link_files, runtime_files) = match target {

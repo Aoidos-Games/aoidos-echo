@@ -22,7 +22,9 @@
 ## `aoidos-sdk` 预编译产物消费约定
 
 - `aoidos-echo` 不在主仓库内从源码编译 FFmpeg、`ggml`、`whisper.cpp` 或 `llama.cpp`。
-- 开发者与 CI 在仓库根目录维护 `sdk-lock.toml`（锁定 Release 版本、ABI 主版本与各平台 SHA-256），通过 `cargo xtask fetch-sdk` 拉取并校验 `aoidos-sdk-media-<target>`、`aoidos-sdk-ggml-<target>`、`aoidos-sdk-asr-worker-<target>` 与 `aoidos-sdk-llm-worker-<target>`。
+- [SDK v1.0.0](https://github.com/Aoidos-Games/aoidos-sdk/releases/tag/v1.0.0) 的 ABI 主版本为 1。`sdk-lock.toml` 按平台锁定运行时归档名与 SHA-256。更新时核对 `manifest.json` 中的依赖、`SHA256SUMS` 与归档。Kit 的 Cargo 依赖和共享 Actions 使用同一提交。
+- `cargo xtask fetch-sdk --package media` 合并 FFmpeg（内含 dav1d）、media-bridge、libass、HarfBuzz、FreeType 和 FriBidi。`asr-worker` 同时安装 whisper-cpp、silero-vad，`llm-worker` 同时安装 llama-cpp。每组在暂存目录完成校验与合并后替换相应的 `aoidos-sdk-<组名>-<target>`。冲突或校验失败保留现有安装。
+- 两种引擎需要不同 ABI 的 ggml，各自随引擎安装。独立 `ggml` 用于单独验证，发行包中不重复收录。`ggml-cuda` 是 Linux x64 翻译引擎的可选插件。打包前检查三个运行目录的锁文件快照，锁变更后需重新安装。
 - SDK 产物解压至仓库本地 `.toolchain/sdk/`（已被 `.gitignore` 忽略），不在 Git 中提交二进制大文件。
 
 ## 依赖准入原则

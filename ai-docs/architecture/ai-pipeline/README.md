@@ -20,7 +20,7 @@
 
 使用 `cargo echo-cli models` 查看档位与模型 ID，再用 `cargo echo-cli models download <id>` 安装 ASR 和翻译模型。也可通过 `--asr-model`、`--llm-model` 指定本地权重。
 
-ASR 默认使用 Silero 语音活动检测。歌曲等带伴奏的片源可在桌面设置关闭检测，也可使用 `AOIDOS_ASR_VAD_MODE=off` 或无头 `sub --no-vad`。关闭时直接识别媒体音轨，可能产生更多误识别。宿主检查 ASR Worker 的 `ControlHello.vad_enabled` 确认设置生效。SDK v0.1.3 仅支持默认启用。
+ASR 默认使用 Silero 语音活动检测。歌曲等带伴奏的片源可在桌面设置关闭检测，也可使用 `AOIDOS_ASR_VAD_MODE=off` 或无头 `sub --no-vad`。关闭时直接识别媒体音轨，可能产生更多误识别。宿主检查 ASR Worker 的 `ControlHello.vad_enabled` 确认设置生效。
 
 ```bash
 cargo echo sub movie.mkv --bilingual --target-language zh
@@ -30,7 +30,7 @@ cargo echo -- movie.mkv
 
 `--srt` 直接翻译外部字幕。视频的 `--mono` 仅保存原文，外挂字幕的 `--mono` 保存译文。字幕原子发布为 `movie.srt`，已占用时依次采用 `movie.aoidos.srt`、`movie.aoidos.2.srt` 等文件名。CLI 的 `--glossary` 与桌面端的 `AOIDOS_GLOSSARY` 接受源词至目标词的 JSON 对象。
 
-Linux x64 可在桌面设置中安装锁定的 CUDA 插件，也可运行 `cargo xtask fetch-sdk --package ggml-cuda` 后，将 `AOIDOS_GGML_PLUGIN_DIR` 指向插件包的 `lib/`。SDK v0.1.3 的显式插件目录由翻译 Worker 读取。插件与 `aoidos-llm-worker` 的 GGML 版本配套。通过 `--gpu-layers` 或 `AOIDOS_LLM_GPU_LAYERS` 控制翻译 GPU 卸载，设为 0 时在 CPU 上推理。
+Linux x64 可在桌面设置中安装锁定的 CUDA 插件，也可运行 `cargo xtask fetch-sdk --package ggml-cuda` 后，将 `AOIDOS_GGML_PLUGIN_DIR` 指向插件包的 `lib/`。SDK v1.0.0 的显式插件目录由翻译 Worker 读取。插件与 `aoidos-llm-worker` 的 GGML 版本配套。通过 `--gpu-layers` 或 `AOIDOS_LLM_GPU_LAYERS` 控制翻译 GPU 卸载，设为 0 时在 CPU 上推理。
 
 ## 混合字幕调度器、SQLite 缓存与 `.srt` 自动落盘
 
@@ -40,7 +40,7 @@ Linux x64 可在桌面设置中安装锁定的 CUDA 插件，也可运行 `cargo
 
 ### 快速文件指纹与 SQLite（WAL）持久化
 
-- 媒体使用 `BLAKE3(file_size + head_64KiB + tail_64KiB)` 快速指纹。外部 SRT 使用完整内容摘要。媒体推理配置纳入模型、VAD 模式及显式 VAD 权重指纹、语言与术语表。旧策略的已完成窗口与新策略隔离。
+- 媒体使用 `BLAKE3(file_size + head_64KiB + tail_64KiB)` 快速指纹。外部 SRT 使用完整内容摘要。媒体推理配置纳入模型、VAD 模式及显式 VAD 权重指纹、语言与术语表。SDK v1 按容器起点计算音视频时间，升级后旧音轨识别字幕和完成区间需重新生成。外挂 SRT 沿用原缓存身份。
 - `echo-inference` 在系统缓存目录维护 WAL 数据库。 `media_fingerprints` 保存媒体指纹，`subtitle_jobs` 保存音轨、配置身份及全片识别完成标记，`completed_windows` 保存完成的毫秒闭区间，`subtitle_segments` 按时间索引保存原文和译文。一次识别的字幕和完成区间在同一事务提交。静音窗口也可标记已识别。
 - 二次打开使用当前代际回填字幕索引。CLI 跳过已完成窗口和已译行，全片识别完成时可跳过音轨解码。桌面在后台读取和写入缓存。
 

@@ -17,7 +17,7 @@ for package in "${packages[@]}"; do
   cargo run --locked --quiet -p xtask -- fetch-sdk --target "$target" --package "$package" --cache-dir .toolchain/sdk-archives
 done
 
-# 先验证 Worker 能从各自的归档目录独立启动。
+# 先验证 Worker 能从各自的组件安装目录独立启动。
 export AOIDOS_TEST_ASR_WORKER="$sdk_root/aoidos-sdk-asr-worker-$target/bin/aoidos-asr-worker$worker_ext"
 export AOIDOS_TEST_LLM_WORKER="$sdk_root/aoidos-sdk-llm-worker-$target/bin/aoidos-llm-worker$worker_ext"
 "$AOIDOS_TEST_ASR_WORKER" --self-test
@@ -25,11 +25,14 @@ export AOIDOS_TEST_LLM_WORKER="$sdk_root/aoidos-sdk-llm-worker-$target/bin/aoido
 
 export AOIDOS_SDK_DIR="$sdk_root"
 export AOIDOS_SDK_MEDIA_LIB_DIR="$media_dir/lib"
+cargo_bin=cargo
 case "$target" in
   linux-x64)
     export LD_LIBRARY_PATH="$AOIDOS_SDK_MEDIA_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     ;;
   macos-arm64)
+    # 直接调用工具链二进制，避免系统 Shell 包装脚本清除 DYLD_*。
+    cargo_bin="$(rustup which cargo)"
     export DYLD_LIBRARY_PATH="$AOIDOS_SDK_MEDIA_LIB_DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
     ;;
   win-x64)
@@ -42,5 +45,5 @@ case "$target" in
     ;;
 esac
 
-cargo test --locked -p echo-ipc --test sdk_workers -- --ignored --test-threads=1
-cargo test --locked -p echo-app --lib --test native_playback --features native-media -- --test-threads=1
+"$cargo_bin" test --locked -p echo-ipc --test sdk_workers -- --ignored --test-threads=1
+"$cargo_bin" test --locked -p echo-app --lib --test native_playback --features native-media -- --test-threads=1

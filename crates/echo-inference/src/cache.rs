@@ -71,7 +71,8 @@ impl CacheKey {
             add(&mut profile, b"external-srt");
             add(&mut profile, &full_file_digest(path)?);
         } else {
-            add(&mut profile, b"asr");
+            // SDK v1 按容器起点归一化时间，旧版绝对 PTS 的字幕与完成区间不能复用。
+            add(&mut profile, b"asr-container-relative-v1");
             add_fingerprint(&mut profile, &fingerprint(&config.asr.model)?);
             if !config.asr.vad_enabled {
                 add(&mut profile, b"vad-disabled");
@@ -599,6 +600,11 @@ mod tests {
         };
         let glossary = BTreeMap::new();
         let original = CacheKey::for_job(&media, &config, Some("zh"), &glossary, None)?;
+        // 固定此夹具在 SDK v0.1.3 下的身份，升级只使音轨识别失效。
+        assert_ne!(
+            original.profile,
+            "a463b21af19a96870271cf838d3e4339b7e6d7a0c3411317147b0c421b85b8f6"
+        );
         let mut vad_off = config.clone();
         vad_off.asr.vad_enabled = false;
         assert_ne!(
@@ -630,6 +636,10 @@ mod tests {
             CacheKey::for_job(&media, &config, Some("zh"), &BTreeMap::new(), None)?
         );
         let external = CacheKey::for_job(&media, &config, Some("zh"), &glossary, Some(&srt))?;
+        assert_eq!(
+            external.profile,
+            "0b9372476c091d0ec9a13897f33fced4ba20bb2d836fc229c97496b24d35cdd7"
+        );
         std::fs::write(&srt, b"other").map_err(storage_error)?;
         assert_ne!(
             external,
