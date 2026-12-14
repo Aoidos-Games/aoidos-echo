@@ -130,14 +130,7 @@ impl SidecarClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            // CREATE_NO_WINDOW = 0x0800_0000，避免桌面端弹出 Sidecar 控制台黑窗。
-            cmd.creation_flags(0x0800_0000);
-        }
-
-        let mut child = cmd.spawn()?;
+        let mut child = aoidos_platform::spawn_background(&mut cmd)?;
         let Some(stdin) = child.stdin.take() else {
             terminate_child(&mut child);
             return Err(std::io::Error::other("无法获取 Sidecar stdin 管道").into());
@@ -641,6 +634,17 @@ fn stderr_loop(stderr: std::process::ChildStderr, logs: Arc<Mutex<VecDeque<Strin
             guard.push_back(line);
         }
     }
+}
+
+#[cfg(all(test, not(miri)))]
+#[test]
+fn missing_worker_preserves_spawn_error() -> std::io::Result<()> {
+    let missing = std::env::current_exe()?.with_file_name("aoidos-missing-worker-for-test");
+    let result = SidecarClient::spawn(WorkerKind::Asr, &missing);
+    assert!(
+        matches!(result, Err(IpcError::Io(error)) if error.kind()==std::io::ErrorKind::NotFound)
+    );
+    Ok(())
 }
 
 #[cfg(all(test, unix, not(miri)))]

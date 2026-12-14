@@ -1,7 +1,7 @@
 //! 读取系统可见的显存容量，缺少可靠信息时使用轻量 CPU 档。
 
 #[cfg(any(not(target_os = "macos"), target_arch = "aarch64"))]
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use super::HardwareProfile;
 
@@ -23,32 +23,46 @@ pub fn detect_hardware_profile() -> HardwareProfile {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), target_arch = "aarch64"))]
+fn probe_output(command: &mut Command) -> Option<String> {
+    // 保持探测与终端隔离。工具缺失、执行失败或无法解析时回退到轻量档。
+    aoidos_platform::spawn_background(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .and_then(|child| child.wait_with_output())
+    .ok()
+    .filter(|out| out.status.success())
+    .and_then(|out| String::from_utf8(out.stdout).ok())
+}
+
+// nvidia-smi 每个设备输出一行，单个设备无法查询时仍可使用其余结果。
+#[cfg(any(
+    not(target_os = "macos"),
+    all(test, unix, not(miri), target_arch = "aarch64")
+))]
+fn largest_memory_mib(command: &mut Command) -> u64 {
+    probe_output(command)
+        .and_then(|output| {
+            output
+                .lines()
+                .filter_map(|line| line.trim().parse().ok())
+                .max()
+        })
+        .unwrap_or_default()
+}
+
 fn nvidia_memory_mib() -> u64 {
     #[cfg(target_os = "macos")]
     return 0;
 
     #[cfg(not(target_os = "macos"))]
-    {
-        let mut command = Command::new("nvidia-smi");
-        command.args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            command.creation_flags(0x0800_0000);
-        }
-        command
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| {
-                std::str::from_utf8(&out.stdout)
-                    .ok()?
-                    .lines()
-                    .filter_map(|line| line.trim().parse().ok())
-                    .max()
-            })
-            .unwrap_or_default()
-    }
+    largest_memory_mib(
+        Command::new("nvidia-smi")
+            .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"]),
+    )
 }
 
 fn discrete_memory_mib() -> u64 {
@@ -78,18 +92,22 @@ fn apple_memory_mib() -> u64 {
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        Command::new("sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| {
-                std::str::from_utf8(&out.stdout)
-                    .ok()?
-                    .trim()
-                    .parse::<u64>()
-                    .ok()
-            })
+        probe_output(Command::new("sysctl").args(["-n", "hw.memsize"]))
+            .and_then(|output| output.trim().parse::<u64>().ok())
             .map_or(0, |bytes| bytes / MIB)
     }
+}
+
+#[cfg(all(
+    test,
+    unix,
+    not(miri),
+    any(not(target_os = "macos"), target_arch = "aarch64")
+))]
+#[test]
+fn memory_probe_uses_largest_value_only_on_success() {
+    let probe = |script: &str| largest_memory_mib(Command::new("/bin/sh").args(["-c", script]));
+    assert_eq!(probe("printf '1024\nunknown\n4096\n'; echo 8192 >&2"), 4096);
+    assert_eq!(probe("echo 4096; exit 1"), 0);
+    assert_eq!(probe("echo unknown"), 0);
 }

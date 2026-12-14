@@ -8,7 +8,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use aoidos_platform::{dirs, file_publication};
+use aoidos_platform::{FileLock, dirs, file_publication, normalize_line_endings};
 use echo_core::{Glossary, SubtitleSegment, resolve_non_overwriting_srt_path};
 
 mod download;
@@ -103,16 +103,7 @@ pub fn clean_partial_downloads(directory: &Path) -> io::Result<u64> {
     Ok(freed)
 }
 
-struct DownloadLock(fs::File);
-
-impl Drop for DownloadLock {
-    fn drop(&mut self) {
-        // 显式解锁，避免其他线程并发启动子进程时短暂继承的句柄延迟释放。
-        let _ = self.0.unlock();
-    }
-}
-
-fn try_model_download_lock(path: &Path) -> io::Result<Option<DownloadLock>> {
+fn try_model_download_lock(path: &Path) -> io::Result<Option<FileLock>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() => {
             return Err(io::Error::new(
@@ -124,16 +115,13 @@ fn try_model_download_lock(path: &Path) -> io::Result<Option<DownloadLock>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(DownloadLock(file))),
-        Err(fs::TryLockError::WouldBlock) => Ok(None),
-        Err(fs::TryLockError::Error(error)) => Err(error),
+    // 零等待只尝试一次，锁竞争沿用下载任务的 Busy 语义。
+    match FileLock::acquire(path, std::time::Duration::ZERO) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut && error.raw_os_error().is_none() => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -829,7 +817,7 @@ fn translate_windows(
 /// 解析标准 `.srt` 字幕文本（兼容 UTF-8 BOM、CRLF/LF 与多行字幕），用于外挂字幕跳过 ASR 直接离线翻译。
 pub fn parse_srt(content: &str) -> Result<Vec<SubtitleSegment>, String> {
     let stripped = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let normalized = stripped.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize_line_endings(stripped);
     let mut segments = Vec::new();
 
     for block in normalized.split("\n\n") {
@@ -1167,6 +1155,9 @@ mod tests {
             Ok(v) => v,
             Err(err) => panic!("SRT 解析失败：{err}"),
         };
+        for newline in ["\n", "\r"] {
+            assert_eq!(parse_srt(&srt.replace("\r\n", newline)), Ok(parsed.clone()));
+        }
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].start_ms, 1_250);
         assert_eq!(parsed[0].end_ms, 3_500);
