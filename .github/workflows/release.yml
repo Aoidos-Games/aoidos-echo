@@ -83,7 +83,7 @@ jobs:
               if size < 50 * 1024 * 1024:
                   print(f"Notice: {artifact} is below the 50 MiB target; no padding is added")
           PY
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux
           path: |
@@ -169,7 +169,7 @@ jobs:
             if [ "$bytes" -gt $((150 * 1024 * 1024)) ]; then exit 1; fi
             if [ "$bytes" -lt $((50 * 1024 * 1024)) ]; then echo "Notice: below 50 MiB target; no padding is added"; fi
           done
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: release-macos-arm64
           path: |
@@ -233,7 +233,7 @@ jobs:
             if ($bytes -gt 150MB) { throw "$artifact exceeds 150 MiB compressed artifact budget" }
             if ($bytes -lt 50MB) { Write-Host "Notice: below 50 MiB target; no padding is added" }
           }
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows-x64
           path: |
