@@ -1,14 +1,11 @@
 //! `echo-core`：播放状态机、音频主同步时钟、混合字幕 `BTreeMap` 区间索引与 `.srt` 安全导出。
 //!
-//! 本 crate 属于 L1 领域核心，仅依赖 `aoidos-platform`，禁止引入媒体、GPU、音频设备或 GUI 依赖。
+//! 本 crate 属于 L1 领域核心，禁止引入媒体、GPU、音频设备或 GUI 依赖。
 
 pub mod cache;
 pub mod i18n;
 
-pub use cache::{
-    FINGERPRINT_WINDOW_BYTES, Glossary, MediaFingerprint, deserialize_segments_cache,
-    serialize_segments_cache,
-};
+pub use cache::{FINGERPRINT_WINDOW_BYTES, Glossary, MediaFingerprint};
 pub use i18n::{Locale, UiStrings};
 
 use std::collections::BTreeMap;
@@ -115,12 +112,33 @@ pub struct SubtitleSegment {
     pub generation: u64,
 }
 
+/// 只追踪最长时长及其出现次数。删掉最后一条最长字幕时才重新扫描。
+#[derive(Debug, Default)]
+struct LongestDuration {
+    millis: u64,
+    count: usize,
+}
+
+impl LongestDuration {
+    fn record(&mut self, segment: &SubtitleSegment) {
+        let duration = segment.end_ms.abs_diff(segment.start_ms);
+        match duration.cmp(&self.millis) {
+            std::cmp::Ordering::Less => {}
+            std::cmp::Ordering::Equal => self.count += 1,
+            std::cmp::Ordering::Greater => {
+                self.millis = duration;
+                self.count = 1;
+            }
+        }
+    }
+}
+
 /// 基于 `BTreeMap` 的字幕时间区间索引，支持按当前 PTS 快速检索与 `.srt` 导出。
 #[derive(Debug, Default)]
 pub struct SubtitleIndex {
     by_start: BTreeMap<i64, Vec<SubtitleSegment>>,
     min_generation: u64,
-    max_duration_ms: u64,
+    longest: LongestDuration,
 }
 
 impl SubtitleIndex {
@@ -129,7 +147,10 @@ impl SubtitleIndex {
         Self {
             by_start: BTreeMap::new(),
             min_generation: 0,
-            max_duration_ms: 0,
+            longest: LongestDuration {
+                millis: 0,
+                count: 0,
+            },
         }
     }
 
@@ -143,9 +164,7 @@ impl SubtitleIndex {
         if segment.end_ms <= segment.start_ms || segment.generation < self.min_generation {
             return false;
         }
-        self.max_duration_ms = self
-            .max_duration_ms
-            .max(segment.end_ms.abs_diff(segment.start_ms));
+        self.longest.record(&segment);
         self.by_start
             .entry(segment.start_ms)
             .or_default()
@@ -158,23 +177,25 @@ impl SubtitleIndex {
         if end_ms < start_ms {
             return Vec::new();
         }
-        let keys: Vec<_> = self
-            .by_start
-            .range(start_ms..=end_ms)
-            .map(|(start, _)| *start)
-            .collect();
-        let removed: Vec<_> = keys
-            .into_iter()
-            .filter_map(|start| self.by_start.remove(&start))
-            .flatten()
-            .collect();
-        self.max_duration_ms = self
-            .by_start
-            .values()
-            .flatten()
-            .map(|segment| segment.end_ms.abs_diff(segment.start_ms))
-            .max()
-            .unwrap_or(0);
+        let mut removed = Vec::new();
+        for (_, mut group) in self.by_start.extract_if(start_ms..=end_ms, |_, _| true) {
+            for segment in &group {
+                if segment.end_ms.abs_diff(segment.start_ms) == self.longest.millis {
+                    self.longest.count -= 1;
+                }
+            }
+            if removed.is_empty() {
+                removed = group;
+            } else {
+                removed.append(&mut group);
+            }
+        }
+        if self.longest.count == 0 && !removed.is_empty() {
+            self.longest = LongestDuration::default();
+            for segment in self.by_start.values().flatten() {
+                self.longest.record(segment);
+            }
+        }
         removed
     }
 
@@ -203,13 +224,17 @@ impl SubtitleIndex {
     /// 查询在 `pts_ms` 时刻应当显示的所有字幕片段。
     #[must_use]
     pub fn active_at(&self, pts_ms: i64) -> Vec<&SubtitleSegment> {
+        self.iter_active_at(pts_ms).collect()
+    }
+
+    /// 按开始时间和插入顺序借用活跃字幕，供逐帧查询与双语显示复用。
+    pub fn iter_active_at(&self, pts_ms: i64) -> impl Iterator<Item = &SubtitleSegment> {
         // 活跃字幕的起点距当前 PTS 不会超过索引中的最长有效区间，因此只需扫描该范围。
-        let earliest_start = pts_ms.saturating_sub_unsigned(self.max_duration_ms);
+        let earliest_start = pts_ms.saturating_sub_unsigned(self.longest.millis);
         self.by_start
             .range(earliest_start..=pts_ms)
             .flat_map(|(_, items)| items.iter())
-            .filter(|seg| seg.start_ms <= pts_ms && pts_ms < seg.end_ms)
-            .collect()
+            .filter(move |seg| pts_ms < seg.end_ms)
     }
 
     /// 导出标准 `.srt` 文本（`bilingual = true` 时输出双语：译文在上、原文在下）。
@@ -320,6 +345,44 @@ mod tests {
     }
 
     #[test]
+    fn replacing_tied_longest_cues_keeps_the_remaining_lookup_window() {
+        let mut index = SubtitleIndex::new();
+        for (start_ms, end_ms) in [(-100, 0), (20, 120), (20, 40), (150, 170), (200, 220)] {
+            assert!(index.insert(SubtitleSegment {
+                start_ms,
+                end_ms,
+                source_text: start_ms.to_string(),
+                translated_text: None,
+                generation: 0,
+            }));
+        }
+        assert_eq!(index.longest.count, 2);
+        assert_eq!(index.remove_start_range(-100, -1).len(), 1);
+        assert_eq!(index.longest.count, 1);
+        assert_eq!(index.longest.millis, 100);
+        assert_eq!(index.iter_active_at(119).count(), 1);
+        assert!(index.iter_active_at(120).next().is_none());
+
+        assert_eq!(index.remove_start_range(20, 20).len(), 2);
+        assert_eq!(index.longest.count, 2);
+        assert_eq!(index.longest.millis, 20);
+        assert_eq!(index.remove_start_range(i64::MIN, i64::MAX).len(), 2);
+        assert_eq!(index.longest.count, 0);
+        assert_eq!(index.longest.millis, 0);
+
+        assert!(index.insert(SubtitleSegment {
+            start_ms: i64::MIN,
+            end_ms: i64::MAX,
+            source_text: String::new(),
+            translated_text: None,
+            generation: 0,
+        }));
+        assert_eq!(index.longest.millis, u64::MAX);
+        assert_eq!(index.iter_active_at(i64::MAX - 1).count(), 1);
+        assert_eq!(index.iter_active_at(i64::MAX).count(), 0);
+    }
+
+    #[test]
     fn subtitle_index_filters_stale_generations_and_exports_bilingual_srt() {
         let mut index = SubtitleIndex::new();
         index.set_min_generation(2);
@@ -385,6 +448,8 @@ mod tests {
         for (start_ms, end_ms, text) in [
             (0, 100, "keep"),
             (100, 10_000, "replace"),
+            (100, 200, "same-start"),
+            (200, 210, "end-boundary"),
             (300, 400, "keep2"),
         ] {
             assert!(index.insert(SubtitleSegment {
@@ -396,9 +461,19 @@ mod tests {
             }));
         }
 
+        assert!(index.remove_start_range(200, 100).is_empty());
+        assert!(index.remove_start_range(201, 299).is_empty());
+        assert_eq!(index.iter_active_at(150).count(), 2);
+        assert_eq!(index.longest.millis, 9900);
         let removed = index.remove_start_range(100, 200);
-        assert_eq!(removed.len(), 1);
-        assert_eq!(removed[0].source_text, "replace");
+        assert_eq!(
+            removed
+                .iter()
+                .map(|s| s.source_text.as_str())
+                .collect::<Vec<_>>(),
+            ["replace", "same-start", "end-boundary"]
+        );
+        assert_eq!(index.longest.millis, 100);
         assert!(index.active_at(5_000).is_empty());
         assert_eq!(index.active_at(50).len(), 1);
         assert_eq!(index.active_at(350).len(), 1);

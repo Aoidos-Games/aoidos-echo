@@ -1,9 +1,10 @@
-//! `echo-app`：L4 桌面播放器组合根。
+//! `echo-app`：L6 桌面播放器组合根。
 //!
 //! - 终端传入 `sub` 子命令时，在初始化任何 GUI/窗口系统前直接分发至 [`echo_cli`]；
 //! - 桌面播放模式由 [`PlayerController`] 统一装配主时钟、音频引擎、视频/ASS 合成器、
 //!   双解复用预读策略、播放列表与字幕区间索引。
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -1437,14 +1438,22 @@ impl PlayerController {
 
     #[must_use]
     pub fn active_subtitles(&self) -> Vec<&SubtitleSegment> {
-        self.subtitles.active_at(self.clock.pts_ms())
+        self.active_subtitles_at(0)
     }
 
     /// 按偏移后的媒体位置查询字幕；正偏移表示字幕延后显示。
     #[must_use]
     pub fn active_subtitles_at(&self, offset_ms: i64) -> Vec<&SubtitleSegment> {
+        self.iter_active_subtitles_at(offset_ms).collect()
+    }
+
+    /// 借用当前时刻的字幕，供双语显示在一次遍历中取得原文和译文。
+    pub fn iter_active_subtitles_at(
+        &self,
+        offset_ms: i64,
+    ) -> impl Iterator<Item = &SubtitleSegment> {
         self.subtitles
-            .active_at(subtitle_query_pts(self.clock.pts_ms(), offset_ms))
+            .iter_active_at(subtitle_query_pts(self.clock.pts_ms(), offset_ms))
     }
 
     /// 返回已加载或已确认写入字幕缓存的识别窗口。
@@ -1509,12 +1518,14 @@ impl PlayerController {
             &[RgbaBitmapSlice],
         ) -> Result<T, String>,
     ) -> Result<T, String> {
-        let mut combined = ass_slices.to_vec();
-        if self.wants_ass()
-            && let Ok(extra) = self.overlay.render_at(frame.pts.as_millis())
-        {
-            combined.extend(extra);
-        }
+        let rendered = if self.wants_ass() {
+            self.overlay
+                .render_at(frame.pts.as_millis())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let combined = combine_ass_slices(ass_slices, rendered);
         let result = compose(&mut self.composer, frame, &combined);
         self.ass_vertical_bounds = result
             .as_ref()
@@ -1539,6 +1550,20 @@ fn subtitle_query_pts(playback_pts_ms: i64, offset_ms: i64) -> i64 {
 
 fn inference_seek_target(playback_target_ms: i64, offset_ms: i64) -> i64 {
     playback_target_ms.saturating_sub(offset_ms.max(0)).max(0)
+}
+
+/// 外部位图先绘制，libass 结果在上层。单一来源不复制像素或列表。
+fn combine_ass_slices(
+    supplied: &[RgbaBitmapSlice],
+    mut rendered: Vec<RgbaBitmapSlice>,
+) -> Cow<'_, [RgbaBitmapSlice]> {
+    if rendered.is_empty() {
+        return Cow::Borrowed(supplied);
+    }
+    if !supplied.is_empty() {
+        rendered.splice(..0, supplied.iter().cloned());
+    }
+    Cow::Owned(rendered)
 }
 
 fn ass_vertical_bounds(slices: &[RgbaBitmapSlice], width: u32, height: u32) -> Option<(f32, f32)> {
@@ -2034,6 +2059,33 @@ mod tests {
 
         player.open_video(PathBuf::from("subtitle-offset-reset-test.mkv"));
         assert_eq!(player.subtitle_offset_ms(), 0);
+    }
+
+    #[test]
+    fn ass_slices_reuse_single_sources_and_keep_external_pixels_below_libass() {
+        let pixel = |value| RgbaBitmapSlice {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            stride: 4,
+            rgba: vec![value, 0, 0, 255],
+        };
+        let supplied = [pixel(1), pixel(2)];
+        let external = combine_ass_slices(&supplied, Vec::new());
+        assert_eq!(external.as_ptr(), supplied.as_ptr());
+        let rendered = vec![pixel(3), pixel(4)];
+        let list = rendered.as_ptr();
+        let pixels = rendered[0].rgba.as_ptr();
+        let native = combine_ass_slices(&[], rendered);
+        assert_eq!(native.as_ptr(), list);
+        let combined = combine_ass_slices(&supplied, native.into_owned());
+        assert_eq!(
+            combined.iter().map(|item| item.rgba[0]).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(combined[2].rgba.as_ptr(), pixels);
+        assert_eq!(supplied[0].rgba[0], 1);
     }
 
     #[test]

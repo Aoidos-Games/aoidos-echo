@@ -1,12 +1,10 @@
-//! 媒体快速指纹（头 64KB + 尾 64KB + 文件大小）、术语表（Glossary）与字幕缓存序列化。
+//! 媒体快速指纹（头 64KB + 尾 64KB + 文件大小）与术语表（Glossary）。
 //!
 //! 本模块保持纯 Rust 与 Miri 隔离兼容，供字幕缓存与 LLM 翻译术语约束使用。
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Read, Seek, SeekFrom};
-
-use crate::SubtitleSegment;
 
 /// 快速指纹采样的头部/尾部字节窗口大小（64 KiB）。
 pub const FINGERPRINT_WINDOW_BYTES: usize = 64 * 1024;
@@ -80,12 +78,12 @@ impl Glossary {
     }
 
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.entries.len()
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
@@ -101,93 +99,6 @@ impl Glossary {
         }
         out
     }
-}
-
-/// 将字幕片段序列化为确定性 TSV 缓存文本（用于本地持久化缓存二次秒出）。
-#[must_use]
-pub fn serialize_segments_cache(segments: &[SubtitleSegment]) -> String {
-    let mut out = String::new();
-    for seg in segments {
-        let src = escape_field(&seg.source_text);
-        let dst = seg
-            .translated_text
-            .as_deref()
-            .map(escape_field)
-            .unwrap_or_default();
-        let _ = writeln!(
-            out,
-            "{}\t{}\t{}\t{}\t{}",
-            seg.start_ms, seg.end_ms, seg.generation, src, dst
-        );
-    }
-    out
-}
-
-/// 从缓存文本反序列化字幕片段列表。
-pub fn deserialize_segments_cache(content: &str) -> Result<Vec<SubtitleSegment>, String> {
-    let mut segments = Vec::new();
-    for (idx, line) in content.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() != 5 {
-            return Err(format!("字幕缓存第 {} 行字段数非法（预期 5 列）", idx + 1));
-        }
-        let start_ms = cols[0]
-            .parse::<i64>()
-            .map_err(|_| format!("第 {} 行 start_ms 解析失败", idx + 1))?;
-        let end_ms = cols[1]
-            .parse::<i64>()
-            .map_err(|_| format!("第 {} 行 end_ms 解析失败", idx + 1))?;
-        let generation = cols[2]
-            .parse::<u64>()
-            .map_err(|_| format!("第 {} 行 generation 解析失败", idx + 1))?;
-        let source_text = unescape_field(cols[3]);
-        let translated_text = if cols[4].is_empty() {
-            None
-        } else {
-            Some(unescape_field(cols[4]))
-        };
-        segments.push(SubtitleSegment {
-            start_ms,
-            end_ms,
-            source_text,
-            translated_text,
-            generation,
-        });
-    }
-    Ok(segments)
-}
-
-fn escape_field(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-}
-
-fn unescape_field(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('\\') => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -245,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn glossary_formats_prompt_and_cache_round_trips_multiline_subtitles() {
+    fn glossary_formats_prompt() {
         let mut glossary = Glossary::new();
         assert!(!glossary.insert(" ", "空"));
         assert!(glossary.insert("Aoidos", "艾欧多斯"));
@@ -255,18 +166,6 @@ mod tests {
                 .contains("- Aoidos => 艾欧多斯")
         );
 
-        let items = vec![SubtitleSegment {
-            start_ms: 500,
-            end_ms: 2_500,
-            source_text: "Line 1\nLine 2\tOK".into(),
-            translated_text: Some("第一行\n第二行".into()),
-            generation: 3,
-        }];
-        let encoded = serialize_segments_cache(&items);
-        let decoded = match deserialize_segments_cache(&encoded) {
-            Ok(v) => v,
-            Err(err) => panic!("缓存反序列化失败：{err}"),
-        };
-        assert_eq!(decoded, items);
+        assert_eq!(glossary.len(), 1);
     }
 }
