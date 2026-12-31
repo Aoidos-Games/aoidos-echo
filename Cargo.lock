@@ -1073,12 +1073,14 @@ dependencies = [
  "echo-media",
  "echo-models",
  "echo-render",
+ "pollster",
  "raw-window-handle",
  "rfd",
  "serde_json",
  "slint",
  "slint-build",
  "tempfile",
+ "yuki-perf",
 ]
 
 [[package]]
@@ -5959,6 +5961,11 @@ dependencies = [
  "syn 3.0.10",
  "synstructure",
 ]
+
+[[package]]
+name = "yuki-perf"
+version = "0.1.0"
+source = "git+https://github.com/Yuki-Nagori/yuki-kit?rev=062d71e5af5fd088141829ed5a54e9a0571c85ff#062d71e5af5fd088141829ed5a54e9a0571c85ff"
 
 [[package]]
 name = "yuki-platform"

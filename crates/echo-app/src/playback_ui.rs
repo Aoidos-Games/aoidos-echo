@@ -163,7 +163,11 @@ pub(crate) fn seek_target(target: i64, duration: Option<i64>) -> i64 {
     )
 }
 
-pub(crate) fn clear_media(window: &EchoMainWindow) {
+pub(crate) fn clear_media(
+    window: &EchoMainWindow,
+    renderer: &crate::desktop_render::DesktopRenderer,
+) {
+    renderer.release_frame_buffers();
     if window.get_glossary_open() && window.get_glossary_media_scope() {
         window.invoke_dismiss_glossary();
     }

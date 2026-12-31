@@ -45,6 +45,10 @@ raw-window-handle = "~0.6.2"
 [build-dependencies]
 slint-build = "~1.19.1"
 
+[dev-dependencies]
+pollster = "1.0.3"
+yuki-perf.workspace = true
+
 [lints.rust]
 # 仅放行 slint::include_modules!() 生成模块内部的 unsafe，第一方业务代码保持零 unsafe
 unsafe_code = "deny"

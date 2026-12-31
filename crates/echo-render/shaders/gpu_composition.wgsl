@@ -1,4 +1,4 @@
-// 使用整数平面纹理读取 RGBA、NV12、YUV420P 和 P010，并在 GPU 中执行色彩转换及 ASS 混合。
+// 使用整数平面纹理读取 RGBA、NV12、YUV420P 和 P010，由桌面管线设置 ASS 混合状态。
 struct Settings {
     format: u32,
     color_space: u32,

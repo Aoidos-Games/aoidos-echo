@@ -21,3 +21,9 @@
 | 资源与恢复 | 记录队列深度和峰值内存。验证慢消费者、连续 Seek、切换媒体、Worker 退出及关闭窗口时的背压、取消、代际隔离和资源回收。 |
 
 实施顺序、测试场景与验证结果维护在[任务 011](../../task/011-multicore-playback-and-inference.md)。
+
+## 软件帧合成
+
+用 `cargo run --locked --release -p echo-app --example software_composition` 比较两条 RGBA8 交付路径。对照组先通过 `compose` 分配并写入整帧，再复制到 Slint。另一组直接渲染到轮换的像素缓冲。[示例](../../../crates/echo-app/examples/software_composition.rs)先比较输出字节，再用 `yuki_perf::compare` 交替测量 21 批，每批 3 帧，报告每批平均耗时的中位数和 P95。
+
+输入为 1920×1080 RGBA8 和 NV12。该对照使用相同的当前版本转换器，只反映内存分配和像素交付路径，不包含原生解码、设备提交和窗口显示。独立版本间颜色转换对照与测量限制见[任务 028](../../task/028-frame-composition.md)。

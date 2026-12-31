@@ -1,10 +1,8 @@
 //! 将播放帧转换为 Slint 可展示的 GPU 纹理或软件像素缓冲。
 
 #[cfg(feature = "gpu-rendering")]
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
+use std::cell::Cell;
+use std::{cell::RefCell, rc::Rc};
 
 use aoidos_media::{RgbaBitmapSlice, VideoFrame};
 use echo_render::FrameComposer;
@@ -12,10 +10,13 @@ use echo_render::FrameComposer;
 mod gpu;
 #[cfg(feature = "gpu-rendering")]
 use gpu::GpuFrameComposer;
-use slint::{Image, Rgba8Pixel, SharedPixelBuffer, Window};
+mod software;
+use slint::{Image, Window};
+use software::SoftwareFrames;
 
 #[derive(Clone, Default)]
 pub struct DesktopRenderer {
+    software: Rc<RefCell<SoftwareFrames>>,
     #[cfg(feature = "gpu-rendering")]
     gpu: Rc<RefCell<Option<GpuFrameComposer>>>,
     #[cfg(feature = "gpu-rendering")]
@@ -27,6 +28,15 @@ pub struct DesktopRenderer {
 }
 
 impl DesktopRenderer {
+    /// 清空当前视频占用的输入与软件帧缓存，保留设备和合成管线。
+    pub fn release_frame_buffers(&self) {
+        self.software.take();
+        #[cfg(feature = "gpu-rendering")]
+        if let Some(gpu) = self.gpu.borrow_mut().as_mut() {
+            gpu.clear_inputs();
+        }
+    }
+
     /// 自动模式先尝试 wgpu；显式 SLINT_BACKEND 由用户控制。
     pub fn automatic_gpu_requested() -> bool {
         cfg!(feature = "gpu-rendering") && std::env::var_os("SLINT_BACKEND").is_none()
@@ -135,15 +145,13 @@ impl DesktopRenderer {
             && let Ok(texture) = gpu.compose(frame, overlay, software.color_space())
             && let Ok(image) = Image::try_from(texture)
         {
+            self.software.take();
             return Ok(image);
         }
 
-        let composed = software.compose(frame, overlay)?;
-        let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-            &composed.rgba,
-            composed.width,
-            composed.height,
-        );
-        Ok(Image::from_rgba8(pixels))
+        self.software
+            .borrow_mut()
+            .compose(software, frame, overlay)
+            .map(Image::from_rgba8)
     }
 }
