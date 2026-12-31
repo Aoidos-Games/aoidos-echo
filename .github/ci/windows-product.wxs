@@ -1,0 +1,11 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Aoidos Echo" Manufacturer="Aoidos-Games" Version="$(var.EchoVersion)"
+           UpgradeCode="7BC5A1D8-0B39-4CA3-89B8-8CEEF8B10B4F" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer Aoidos Echo is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Aoidos Echo" />
+    </StandardDirectory>
+    <Files Directory="INSTALLFOLDER" Include="$(var.DesktopRoot)\**" />
+  </Package>
+</Wix>

@@ -8,6 +8,12 @@
 | [Nightly diagnostics](../../.github/workflows/nightly.yml) | 每天上海时间 02:37 运行全量诊断，可手动选全量或单个平台。Linux、Windows 和 macOS 分别下载并校验本平台 SDK，执行真实后台播放、FFmpeg/`libass` 链接和双 Worker IPC 生命周期回归。Linux 额外校验 CUDA 归档，并运行 Xvfb 窗口冒烟和 Miri。 |
 | [Release packages](../../.github/workflows/release.yml) | 版本标签触发原生平台的 `cargo xtask package`，组装 Windows MSI、Linux AppImage、macOS arm64 DMG 和各平台的独立 CLI 包，汇总发布资产的 SHA-256。macOS 发行构建使用 `macos-26` 并检查 arm64 架构。 |
 
+## Windows 发行包验收
+
+在 Windows x64 上先按[工具链](toolchain.md#发行目录切换)生成两份暂存树。发版作业将 WiX 5.0.2 安装到 Runner 临时目录。用 PowerShell 7.3 或更高版本执行[组装脚本](../../.github/ci/windows-package.ps1)，传入 `-Tag vX.Y.Z` 和 `-WixPath` 指向的 `wix.exe`。本地复验可用 `-StageDir` 指定暂存根目录，用 `-OutputDir` 指定未占用的成品目录（默认 `target/windows-release`），输出需位于两个暂存包之外。
+
+[WiX 定义](../../.github/ci/windows-product.wxs)在 `Package` 内将桌面树直接纳入安装目录并内嵌 CAB。脚本通过 `msiexec /a` 管理解包，在单独的目录展开 CLI ZIP。逐项对照各自暂存树的文件数、相对路径和 SHA-256，再运行桌面包的 `--version`、CLI 的 `models` 及两包内两个 Worker 的 `--self-test`。管理解包限时 180 秒，单次入口和 Worker 检查各限时 60 秒。全部通过后在同卷一次移交成品目录，拒绝覆盖已有目录。任一失败均不进入上传步骤。每份压缩成品上限为 150 MiB，低于 50 MiB 时仅提示。这些命令验证入口和 Worker 自检。桌面播放与实际模型推理见[任务 015](../task/015-desktop-video-import-and-live-ai-subtitles.md#windows-本机复验)。管理解包不覆盖真实安装、升级或卸载验收。工作流的 15 分钟时限涵盖整个组装步骤。单独运行脚本时，WiX 构建本身没有超时。管理解包超时后尝试停止本次进程树，无法保证 Windows Installer 服务立即结束其工作。
+
 ## 按路径选择检查和测试
 
 普通 PR 在合并引用上检出两层历史，`cargo test-plan --ci --base "$BASE_SHA"` 用 NUL 分隔的 Git 路径比较目标提交与合并结果。删除和重命名的旧路径也参与规划。`main` 推送、缺失基线、空差异、共享配置或未知路径回退到全工作区 L2。本地 `cargo verify-changed` 遇到干净工作树直接跳过。
