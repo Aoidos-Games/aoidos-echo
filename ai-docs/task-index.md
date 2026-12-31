@@ -37,8 +37,8 @@
 | 013 | [Slint 主题变量与界面状态配色](task/013-slint-theme-tokens.md) | `done` | 009 | 统一界面颜色与控件状态，检查明暗画面和多档缩放 |
 | 014 | [依次发布 aoidos-sdk 与 aoidos-echo v1.0.0](task/014-update-aoidos-sdk-v0-1-4.md) | `in-progress` | 005、006、016 | SDK 正式归档、Echo 版本锁定、原生体验复验与三端发布 |
 | 015 | [桌面真实视频导入与离线 AI 字幕](task/015-desktop-video-import-and-live-ai-subtitles.md) | `implemented` | 006 | 真实文件播放、媒体打开失败反馈、首次 AI 配置与双语字幕端到端验收 |
-| 016 | [离线 AI 使用全流程评审与修复](task/016-offline-ai-workflow-review.md) | `implemented` | 006、007、015 | 评审并修复模型、设置、采音、推理、缓存与字幕交付的用户路径 |
-| 017 | [桌面全片翻译与缓存复用](task/017-full-video-translation.md) | `implemented` | 006、007、015 | 全片翻译入口、完整结果切换与重复点击复用 |
+| 016 | [离线 AI 使用全流程评审与修复](task/016-offline-ai-workflow-review.md) | `done` | 006、007、015 | 评审并修复模型、设置、采音、推理、缓存与字幕交付的用户路径 |
+| 017 | [桌面全片翻译与缓存复用](task/017-full-video-translation.md) | `done` | 006、007、015 | 全片翻译入口、完整结果切换与重复点击复用 |
 | 018 | [统一委派职责与独立评审条件](task/018-review-routing.md) | `done` | 无 | 区分验证与评审，明确子代理权限和豁免依据 |
 | 019 | [SDK v1 组件安装与 Kit 分级测试](task/019-sdk-v1-and-layered-tests.md) | `implemented` | 001、018 | 运行时组合安装、缓存时间基准迁移与 L1/L2 测试 |
 | 020 | [复用 Kit 的后台启动与文件锁](task/020-platform-reuse.md) | `implemented` | 019 | 复用进程、非阻塞锁、字幕换行和宿主打包接口 |

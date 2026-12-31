@@ -229,39 +229,44 @@ impl AppSettings {
 
     /// 返回当前有效模型路径；自动档使用推理工厂的推荐路径以跟踪模型安装变化。
     pub fn model_paths(&self) -> (Option<PathBuf>, Option<PathBuf>) {
-        let directory = models_dir();
-        let discovered = echo_inference::WorkerFactory::discover().ok();
-        let automatic = discovered.as_ref().map(|factory| {
-            (
-                factory.config().asr.model.clone(),
-                factory.config().llm.model.clone(),
-            )
-        });
-        let resolve = |id: Option<&str>, asr: bool, env: &str, fallback: Option<&PathBuf>| {
-            if std::env::var_os(env).is_some() {
-                return fallback.cloned();
-            }
-            let selected = id.and_then(|id| model_by_role(id, asr)).and_then(|model| {
-                let path = model.local_path(directory.as_deref()?);
-                installed(&model, &path).then_some(path)
-            });
-            selected.or_else(|| fallback.cloned())
-        };
-        (
-            resolve(
-                self.asr_model.as_deref(),
-                true,
-                "AOIDOS_ASR_MODEL",
-                automatic.as_ref().map(|(asr, _)| asr),
-            ),
-            resolve(
-                self.llm_model.as_deref(),
-                false,
-                "AOIDOS_LLM_MODEL",
-                automatic.as_ref().map(|(_, llm)| llm),
-            ),
+        model_paths_with_fallback(
+            self,
+            models_dir().as_deref(),
+            std::env::var_os("AOIDOS_ASR_MODEL").map(PathBuf::from),
+            std::env::var_os("AOIDOS_LLM_MODEL").map(PathBuf::from),
+            || {
+                let factory = echo_inference::WorkerFactory::discover().ok()?;
+                Some((
+                    factory.config().asr.model.clone(),
+                    factory.config().llm.model.clone(),
+                ))
+            },
         )
     }
+}
+
+fn model_paths_with_fallback(
+    settings: &AppSettings,
+    directory: Option<&Path>,
+    asr_environment: Option<PathBuf>,
+    llm_environment: Option<PathBuf>,
+    discover: impl FnOnce() -> Option<(PathBuf, PathBuf)>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let selected = |id: Option<&str>, asr: bool| {
+        id.and_then(|id| model_by_role(id, asr)).and_then(|model| {
+            let path = model.local_path(directory?);
+            installed(&model, &path).then_some(path)
+        })
+    };
+    let asr = asr_environment.or_else(|| selected(settings.asr_model.as_deref(), true));
+    let llm = llm_environment.or_else(|| selected(settings.llm_model.as_deref(), false));
+    if asr.is_some() && llm.is_some() {
+        return (asr, llm);
+    }
+    let Some((recommended_asr, recommended_llm)) = discover() else {
+        return (asr, llm);
+    };
+    (asr.or(Some(recommended_asr)), llm.or(Some(recommended_llm)))
 }
 
 fn shared_language(code: &str) -> Option<&'static str> {
@@ -687,6 +692,59 @@ impl ModelManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_paths_skip_discovery_when_environment_resolves_both_roles() {
+        let settings = AppSettings::default();
+        let asr_environment_path = PathBuf::from("custom/asr.gguf");
+        let llm_environment_path = PathBuf::from("custom/llm.gguf");
+        let mut discoveries = 0;
+        let paths = model_paths_with_fallback(
+            &settings,
+            None,
+            Some(asr_environment_path.clone()),
+            Some(llm_environment_path.clone()),
+            || {
+                discoveries += 1;
+                None
+            },
+        );
+        assert_eq!(
+            paths,
+            (Some(asr_environment_path), Some(llm_environment_path))
+        );
+        assert_eq!(discoveries, 0, "两种角色均已决定时不应发现 Worker");
+    }
+
+    #[test]
+    fn model_paths_discover_once_for_unresolved_recommendations() {
+        let settings = AppSettings::default();
+        let recommended = (
+            PathBuf::from("recommended/asr.gguf"),
+            PathBuf::from("recommended/llm.gguf"),
+        );
+        let mut discoveries = 0;
+        let paths = model_paths_with_fallback(&settings, None, None, None, || {
+            discoveries += 1;
+            Some(recommended.clone())
+        });
+        assert_eq!(paths, (Some(recommended.0), Some(recommended.1)));
+        assert_eq!(discoveries, 1);
+    }
+
+    #[test]
+    fn model_paths_keep_explicit_environment_path_when_discovery_fails() {
+        let settings = AppSettings::default();
+        let environment_path = PathBuf::from("custom/asr.gguf");
+        let paths = model_paths_with_fallback(
+            &settings,
+            None,
+            Some(environment_path.clone()),
+            None,
+            || None,
+        );
+        assert_eq!(paths, (Some(environment_path), None));
+    }
 
     #[test]
     fn settings_round_trip_and_old_or_damaged_data_use_defaults() -> Result<(), String> {
