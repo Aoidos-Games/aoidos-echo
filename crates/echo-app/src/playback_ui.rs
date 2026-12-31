@@ -6,9 +6,13 @@ use std::time::{Duration, Instant};
 
 use echo_app::PlayerController;
 use echo_core::{Locale, UiStrings};
-use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle as _, ModelRc, Timer, TimerMode, VecModel};
 
 use crate::ui::{EchoMainWindow, PlaybackLabels, TimelineRange};
+
+mod subtitles;
+
+pub(crate) use subtitles::sync_subtitles;
 
 pub(crate) fn bind(
     window: &EchoMainWindow,
@@ -192,49 +196,6 @@ fn format_hms(ms: i64) -> String {
     let mins = (total_secs / 60) % 60;
     let hours = total_secs / 3_600;
     format!("{hours:02}:{mins:02}:{secs:02}")
-}
-
-pub(crate) fn sync_subtitles(controller: &PlayerController, window: &EchoMainWindow) {
-    let (top, bottom) = controller.ass_vertical_bounds().unwrap_or_default();
-    window.set_ass_top(top);
-    window.set_ass_bottom(bottom);
-    let mode = window.get_subtitle_mode();
-    let mut primary = Vec::new();
-    let mut secondary = Vec::new();
-    if mode != 3 {
-        for segment in controller.active_subtitles_at(controller.subtitle_offset_ms()) {
-            if matches!(mode, 0 | 1)
-                && let Some(translation) = segment
-                    .translated_text
-                    .as_deref()
-                    .filter(|text| !text.is_empty())
-            {
-                primary.push(translation);
-            }
-            if matches!(mode, 0 | 2) && !segment.source_text.is_empty() {
-                secondary.push(segment.source_text.as_str());
-            }
-        }
-    }
-    if !subtitle_lines_match(&window.get_primary_subtitle_lines(), &primary) {
-        window.set_primary_subtitle_lines(subtitle_model(primary));
-    }
-    if !subtitle_lines_match(&window.get_secondary_subtitle_lines(), &secondary) {
-        window.set_secondary_subtitle_lines(subtitle_model(secondary));
-    }
-}
-
-fn subtitle_lines_match(model: &ModelRc<SharedString>, lines: &[&str]) -> bool {
-    model.row_count() == lines.len()
-        && model
-            .iter()
-            .zip(lines)
-            .all(|(row, line)| row.as_str() == *line)
-}
-
-fn subtitle_model(lines: Vec<&str>) -> ModelRc<SharedString> {
-    let rows: Vec<_> = lines.into_iter().map(SharedString::from).collect();
-    ModelRc::new(VecModel::from(rows))
 }
 
 #[derive(Default)]

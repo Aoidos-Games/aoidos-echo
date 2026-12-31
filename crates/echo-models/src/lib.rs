@@ -821,27 +821,29 @@ pub fn parse_srt(content: &str) -> Result<Vec<SubtitleSegment>, String> {
     let mut segments = Vec::new();
 
     for block in normalized.split("\n\n") {
-        let lines: Vec<&str> = block
+        let mut lines = block
             .lines()
             .map(str::trim_end)
-            .filter(|l| !l.trim().is_empty())
-            .collect();
-        if lines.is_empty() {
-            continue;
-        }
-
-        let Some(time_idx) = lines.iter().position(|line| line.contains("-->")) else {
+            .filter(|line| !line.is_empty());
+        let Some(timing) = lines.find(|line| line.contains("-->")) else {
             continue;
         };
-        let (start_ms, end_ms) = parse_srt_time_range(lines[time_idx])?;
-        let text_lines = &lines[time_idx + 1..];
-        if text_lines.is_empty() {
+        let (start_ms, end_ms) = parse_srt_time_range(timing)?;
+        let Some(first) = lines.next() else {
             continue;
+        };
+        // 仅计算输出会保留的正文和换行，不让已裁去的行尾空白撑大常驻分配。
+        let capacity = first.len() + lines.clone().map(|line| 1 + line.len()).sum::<usize>();
+        let mut source_text = String::with_capacity(capacity);
+        source_text.push_str(first);
+        for line in lines {
+            source_text.push('\n');
+            source_text.push_str(line);
         }
         segments.push(SubtitleSegment {
             start_ms,
             end_ms,
-            source_text: text_lines.join("\n"),
+            source_text,
             translated_text: None,
             generation: 1,
         });
@@ -867,17 +869,19 @@ fn parse_srt_timestamp(raw: &str) -> Result<i64, String> {
         .split_once(',')
         .or_else(|| raw.split_once('.'))
         .ok_or_else(|| format!("非法 SRT 时间戳（缺少毫秒分隔符）：{raw}"))?;
-    let parts: Vec<&str> = hms.split(':').collect();
-    if parts.len() != 3 {
+    let mut parts = hms.split(':');
+    let (Some(hours), Some(mins), Some(secs), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
         return Err(format!("非法 SRT 时间戳（需要 HH:MM:SS）：{raw}"));
-    }
-    let hours = parts[0]
+    };
+    let hours = hours
         .parse::<i64>()
         .map_err(|_| format!("非法小时：{raw}"))?;
-    let mins = parts[1]
+    let mins = mins
         .parse::<i64>()
         .map_err(|_| format!("非法分钟：{raw}"))?;
-    let secs = parts[2]
+    let secs = secs
         .parse::<i64>()
         .map_err(|_| format!("非法秒数：{raw}"))?;
     let millis = ms_str
@@ -1144,6 +1148,47 @@ mod tests {
         assert_eq!(
             report.segments[4].translated_text.as_deref(),
             Some("译文 4")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_srt_checks_time_fields_before_skipping_empty_cues() -> Result<(), String> {
+        let parsed = parse_srt(
+            "00:00:01.0 --> 00:00:02.0\n\n2\n00:00:03,000 --> 00:00:04,000\n  a   \n  \nb",
+        )?;
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].source_text, "  a\nb");
+        for raw in ["01:00,000", "01:02:03:04,000"] {
+            let input = format!("{raw} --> 00:00:01,000");
+            assert_eq!(
+                parse_srt(&input),
+                Err(format!("非法 SRT 时间戳（需要 HH:MM:SS）：{raw}"))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_srt_preserves_multibyte_and_expanding_body_lines() -> Result<(), String> {
+        let body = (0..10)
+            .map(|n| "字".repeat(1 << n))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let input = format!(
+            "说明\n00:00:00,000 --> 00:00:01,000\n  {body}    \n  \n\n2\n00:00:01,000 --> 00:00:02,000\n下一句"
+        );
+        let cues = parse_srt(&input)?;
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].source_text, format!("  {body}"));
+        assert_eq!(cues[1].source_text, "下一句");
+
+        let padding = " ".repeat(4_096);
+        let padded = parse_srt(&format!("00:00:00,000 --> 00:00:01,000\na{padding}\nb"))?;
+        assert_eq!(padded[0].source_text, "a\nb");
+        assert!(
+            padded[0].source_text.capacity() < padding.len(),
+            "不应为行尾空白保留整段容量"
         );
         Ok(())
     }

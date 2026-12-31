@@ -421,9 +421,7 @@ fn transfer(
                 .map_err(|_| io::Error::other("curl stderr 读取线程异常退出"))??;
             Ok::<_, io::Error>((copied?, status, diagnostics, paused))
         })?;
-        let diagnostics = String::from_utf8_lossy(&diagnostics);
-        let (detail, code) = diagnostics.rsplit_once('\n').unwrap_or((&diagnostics, ""));
-        let http_status = code.parse().ok().filter(|code| *code != 0);
+        let (detail, http_status) = parse_curl_status(&diagnostics);
         let actual = offset.saturating_add(copied);
         if paused {
             file.sync_all()?;
@@ -459,9 +457,35 @@ fn transfer(
         return Err(DownloadError::Transfer {
             status,
             http_status,
-            detail: detail.trim().to_owned(),
+            detail: String::from_utf8_lossy(detail).trim().to_owned(),
         });
     }
+}
+
+// curl 将状态码追加到 stderr 的最后一行。失败时才需要解码前面的本地化诊断。
+fn parse_curl_status(diagnostics: &[u8]) -> (&[u8], Option<u16>) {
+    let Some((detail, code)) = diagnostics.rsplit_once(|&byte| byte == b'\n') else {
+        return (diagnostics, None);
+    };
+    let status = std::str::from_utf8(code)
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .filter(|&code| code != 0);
+    (detail, status)
+}
+
+#[test]
+fn curl_status_uses_only_the_final_line_and_preserves_diagnostic_bytes() {
+    assert_eq!(parse_curl_status(b"\n206"), (&b""[..], Some(206)));
+    assert_eq!(
+        parse_curl_status(b"\xff\nline\n416"),
+        (&b"\xff\nline"[..], Some(416))
+    );
+    for code in [b"000".as_slice(), b"", b"\xff"] {
+        let input = [b"failure\n".as_slice(), code].concat();
+        assert_eq!(parse_curl_status(&input), (&b"failure"[..], None));
+    }
+    assert_eq!(parse_curl_status(b"error"), (&b"error"[..], None));
 }
 
 #[cfg(all(test, not(miri)))]

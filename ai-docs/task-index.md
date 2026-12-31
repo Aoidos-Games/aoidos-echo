@@ -48,3 +48,4 @@
 | 024 | [限制 Worker 日志和请求分配，统一语音窗口边界](task/024-bounded-worker-io.md) | `implemented` | 023 | 有界日志、帧长度预检和 PCM 采样对齐 |
 | 025 | [合并积压的最近播放记录并保留最新五项](task/025-recent-history-writes.md) | `implemented` | 024 | 有界待写路径、跨实例合并与失败恢复 |
 | 026 | [复用界面语言包并减少播放列表移动](task/026-desktop-labels-and-playlist.md) | `implemented` | 025 | 按需加载词条、窗口标签映射和列表局部排序 |
+| 027 | [缩小字幕窗口替换与逐帧显示的分配范围](task/027-subtitle-allocations.md) | `implemented` | 026 | 区间索引、借用查询、SRT 与下载诊断解析 |
