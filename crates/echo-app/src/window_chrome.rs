@@ -189,6 +189,23 @@ pub(crate) fn bind(window: &EchoMainWindow, osd: Rc<Timer>, on_drop: impl Fn(Pat
                 }
                 winit::event::WindowEvent::KeyboardInput { event, .. }
                     if event.state == winit::event::ElementState::Pressed
+                        && event.logical_key
+                            == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Tab)
+                        && (current_modifiers - winit::keyboard::ModifiersState::SHIFT)
+                            .is_empty() =>
+                {
+                    // 先启用隐藏的焦点域，再交给 Slint 正向或反向遍历。
+                    // 键盘选项期间不因指针空闲而丢失焦点，指针移动后恢复计时。
+                    if let Some(window) = open_window.upgrade()
+                        && window.get_has_media()
+                        && !window.get_dialog_open()
+                    {
+                        window.invoke_reveal_controls();
+                        pointer_timer.stop();
+                    }
+                }
+                winit::event::WindowEvent::KeyboardInput { event, .. }
+                    if event.state == winit::event::ElementState::Pressed
                         && !event.repeat
                         && event.logical_key
                             == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>

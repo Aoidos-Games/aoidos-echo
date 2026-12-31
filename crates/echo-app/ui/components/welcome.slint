@@ -15,7 +15,7 @@ component EchoRipples inherits Rectangle {
     Rectangle {
         width: 100%;
         height: 100%;
-        background: @radial-gradient(ellipse, #34686f6a, #1b394c2c 48%, transparent 75%);
+        background: @radial-gradient(ellipse, EchoTheme.welcome-glow-core, EchoTheme.welcome-glow-edge 48%, transparent 75%);
         opacity: root.active ? 1.0 : 0.62;
         animate opacity { duration: EchoTheme.motion-normal; }
     }
@@ -40,10 +40,12 @@ component RecentVideoRow inherits Rectangle {
 
     height: EchoTheme.control-size;
     border-radius: EchoTheme.radius-sm;
-    background: recent-pointer.has-hover ? EchoTheme.surface-card-raised : #111a27;
+    background: !root.active ? EchoTheme.welcome-recent
+        : recent-pointer.pressed ? EchoTheme.surface-pressed
+        : recent-pointer.has-hover ? EchoTheme.surface-card-raised : EchoTheme.welcome-recent;
     animate background { duration: EchoTheme.motion-fast; }
     border-width: EchoTheme.border-width;
-    border-color: #d9e6ff17;
+    border-color: EchoTheme.border-soft;
     accessible-role: button;
     accessible-id: "recent-media-" + root.item-index.to-string-unlocalized();
     accessible-label: root.title + ", " + root.path;
@@ -131,7 +133,7 @@ export component WelcomePanel inherits Rectangle {
         return Math.mod(root.art-offset + now - root.art-started, EchoTheme.welcome-art-rotation-period);
     }
 
-    background: #00000000;
+    background: transparent;
 
     VerticalLayout {
         x: (root.width - root.content-width) / 2;
@@ -144,9 +146,9 @@ export component WelcomePanel inherits Rectangle {
             width: 100%;
             height: root.hero-height;
             border-radius: EchoTheme.radius-lg;
-            background: @linear-gradient(100deg, #101722 7%, #14212e 53%, #193545 100%);
+            background: @linear-gradient(100deg, EchoTheme.welcome-hero-start 7%, EchoTheme.welcome-hero-middle 53%, EchoTheme.welcome-hero-end 100%);
             border-width: EchoTheme.border-width;
-            border-color: root.drop-active ? EchoTheme.accent-primary : #9cc7e13c;
+            border-color: root.drop-active ? EchoTheme.accent-primary : EchoTheme.welcome-border;
             animate border-color { duration: EchoTheme.motion-fast; }
 
             EchoRoundedClip {
@@ -175,7 +177,7 @@ export component WelcomePanel inherits Rectangle {
                 Text {
                     width: 100%;
                     text: root.welcome-title;
-                    color: #f7f8fc;
+                    color: EchoTheme.text-primary;
                     font-size: root.width < EchoTheme.welcome-compact-width ? EchoTheme.welcome-compact-title-size : EchoTheme.welcome-title-size;
                     font-weight: 700;
                     wrap: word-wrap;
@@ -188,7 +190,7 @@ export component WelcomePanel inherits Rectangle {
                         width: EchoTheme.welcome-action-width;
                         height: EchoTheme.primary-control-height;
                         border-radius: EchoTheme.radius-sm;
-                        background: browse-pointer.has-hover ? #b5f1df : EchoTheme.accent-primary;
+                        background: EchoTheme.primary-surface(root.active, browse-pointer.has-hover, browse-pointer.pressed);
                         animate background { duration: EchoTheme.motion-fast; }
                         accessible-role: button;
                         accessible-id: "welcome-browse";
@@ -198,7 +200,7 @@ export component WelcomePanel inherits Rectangle {
 
                         Text {
                             text: root.open-label;
-                            color: EchoTheme.accent-dark;
+                            color: root.active ? EchoTheme.accent-dark : EchoTheme.text-disabled;
                             font-size: EchoTheme.font-body;
                             font-weight: 700;
                             horizontal-alignment: center;
@@ -210,7 +212,7 @@ export component WelcomePanel inherits Rectangle {
 
                     Text {
                         text: root.open-shortcut;
-                        color: #d0d8e5c9;
+                        color: EchoTheme.welcome-shortcut;
                         font-size: EchoTheme.font-caption;
                         vertical-alignment: center;
                         overflow: elide;
@@ -220,7 +222,7 @@ export component WelcomePanel inherits Rectangle {
                 Text {
                     width: 100%;
                     text: root.drop-label;
-                    color: #d1d9e5d9;
+                    color: EchoTheme.welcome-caption;
                     font-size: EchoTheme.font-caption;
                     visible: root.drop-supported;
                 }
@@ -228,7 +230,7 @@ export component WelcomePanel inherits Rectangle {
                 Text {
                     width: 100%;
                     text: root.open-status;
-                    color: #d1d9e5d9;
+                    color: EchoTheme.welcome-caption;
                     font-size: EchoTheme.font-caption;
                     visible: root.open-status != "";
                 }
@@ -236,7 +238,7 @@ export component WelcomePanel inherits Rectangle {
                 Text {
                     width: 100%;
                     text: root.open-error;
-                    color: #ffaaa0;
+                    color: EchoTheme.text-error;
                     font-size: EchoTheme.font-caption;
                     wrap: word-wrap;
                     visible: root.open-error != "";
@@ -253,7 +255,7 @@ export component WelcomePanel inherits Rectangle {
                 width: 100%;
                 height: root.history-title-height;
                 text: root.recent-label;
-                color: #aeb9c8;
+                color: EchoTheme.text-secondary;
                 font-size: EchoTheme.font-caption;
                 font-weight: 700;
                 letter-spacing: EchoTheme.border-width;
@@ -263,7 +265,7 @@ export component WelcomePanel inherits Rectangle {
             Rectangle {
                 width: 100%;
                 height: root.history-grid-height;
-                background: #00000000;
+                background: transparent;
 
                 for recent[index] in root.recent-media: RecentVideoRow {
                     active: root.active;

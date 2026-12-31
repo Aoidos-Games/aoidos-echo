@@ -4,7 +4,7 @@ import { ComboBox, Palette } from "std-widgets.slint";
 import { EchoTheme } from "../tokens.slint";
 import { EchoIcon } from "../atoms/icon.slint";
 import { EchoRoundedClip } from "../atoms/rounded_clip.slint";
-import { EchoTextButton } from "../atoms/text_button.slint";
+import { EchoChoiceButton, EchoTextButton } from "../atoms/text_button.slint";
 import { EchoToggleSwitch } from "../atoms/toggle_switch.slint";
 import { EchoVerticalCenter } from "../atoms/vertical_center.slint";
 
@@ -144,9 +144,9 @@ component ModelChoice inherits Rectangle {
 
     height: EchoTheme.control-size + EchoTheme.space-lg + EchoTheme.space-xxs;
     border-radius: EchoTheme.radius-sm;
-    background: root.model.selected ? #162b2a : EchoTheme.surface-card;
+    background: root.model.selected ? EchoTheme.surface-selected : EchoTheme.surface-card;
     border-width: EchoTheme.border-width;
-    border-color: root.model.selected ? #8de3d14c : EchoTheme.border-soft;
+    border-color: root.model.selected ? EchoTheme.border-selected : EchoTheme.border-soft;
     accessible-role: groupbox;
     accessible-label: root.model.title + ", " + root.model.details;
 
@@ -400,7 +400,7 @@ export component EchoSettingsPanel inherits FocusScope {
         Rectangle {
             width: 100%;
             height: 100%;
-            background: #050912d9;
+            background: EchoTheme.surface-scrim;
             TouchArea { clicked => { root.dismiss(); } }
         }
     }
@@ -463,21 +463,21 @@ export component EchoSettingsPanel inherits FocusScope {
                     height: 100%;
                     spacing: EchoTheme.space-sm;
 
-                    EchoTextButton {
+                    EchoChoiceButton {
                         width: 100%;
                         label: root.labels.general;
                         hint: root.labels.general;
                         selected: root.page == SettingsPage.general;
                         clicked => { root.page = SettingsPage.general; }
                     }
-                    EchoTextButton {
+                    EchoChoiceButton {
                         width: 100%;
                         label: root.labels.offline-ai;
                         hint: root.labels.offline-ai;
                         selected: root.page == SettingsPage.offline-ai;
                         clicked => { root.page = SettingsPage.offline-ai; }
                     }
-                    EchoTextButton {
+                    EchoChoiceButton {
                         width: 100%;
                         label: root.tracks-labels.title;
                         hint: root.tracks-labels.title;
@@ -517,7 +517,7 @@ export component EchoSettingsPanel inherits FocusScope {
                                 HorizontalLayout {
                                     height: EchoTheme.compact-control-size;
                                     spacing: EchoTheme.space-xxs;
-                                    for index in [0, 1, 2] : EchoTextButton {
+                                    for index in [0, 1, 2] : EchoChoiceButton {
                                         width: EchoTheme.settings-language-choice-width;
                                         height: EchoTheme.compact-control-size;
                                         label: index == 0 ? "English" : index == 1 ? "简体中文" : "繁體中文";
@@ -575,6 +575,8 @@ export component EchoSettingsPanel inherits FocusScope {
                                 label: root.model-summary-open
                                     ? root.labels.model-details-close : root.labels.model-details;
                                 selected: root.model-summary-open;
+                                accessible-expandable: true;
+                                accessible-expanded: self.selected;
                                 clicked => { root.model-summary-open = !root.model-summary-open; }
                             }
                             EchoTextButton {
@@ -738,7 +740,7 @@ export component EchoSettingsPanel inherits FocusScope {
                         HorizontalLayout {
                             height: EchoTheme.compact-control-size;
                             spacing: EchoTheme.space-xxs;
-                            EchoTextButton {
+                            EchoChoiceButton {
                                 width: root.ai-tab-width;
                                 height: EchoTheme.compact-control-size;
                                 label: root.labels.asr;
@@ -746,7 +748,7 @@ export component EchoSettingsPanel inherits FocusScope {
                                 selected: root.ai-tab == 0;
                                 clicked => { root.ai-tab = 0; }
                             }
-                            EchoTextButton {
+                            EchoChoiceButton {
                                 width: root.ai-tab-width;
                                 height: EchoTheme.compact-control-size;
                                 label: root.labels.translation;
@@ -754,7 +756,7 @@ export component EchoSettingsPanel inherits FocusScope {
                                 selected: root.ai-tab == 1;
                                 clicked => { root.ai-tab = 1; }
                             }
-                            EchoTextButton {
+                            EchoChoiceButton {
                                 width: root.ai-tab-width;
                                 height: EchoTheme.compact-control-size;
                                 label: root.labels.subtitle-languages;

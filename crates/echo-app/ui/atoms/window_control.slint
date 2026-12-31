@@ -11,7 +11,10 @@ export component WindowControlButton inherits Rectangle {
     width: EchoTheme.compact-control-size;
     height: EchoTheme.compact-control-size;
     border-radius: EchoTheme.radius-sm;
-    background: root.kind == "close" ? #342126 : EchoTheme.surface-card;
+    background: root.active && root.kind == "close"
+        ? (pointer.pressed ? EchoTheme.surface-error-pressed
+            : pointer.has-hover ? EchoTheme.surface-error-hover : EchoTheme.surface-error)
+        : EchoTheme.control-surface(root.active, false, pointer.has-hover, pointer.pressed);
     accessible-role: button;
     accessible-label: root.hint;
     accessible-enabled: root.active;
@@ -20,14 +23,15 @@ export component WindowControlButton inherits Rectangle {
 
     Text {
         text: root.kind == "minimize" ? "−" : root.kind == "maximize" ? "□" : "×";
-        color: root.kind == "close" ? #ffd8d5 : EchoTheme.text-secondary;
+        color: !root.active ? EchoTheme.text-disabled
+            : root.kind == "close" ? EchoTheme.text-on-error : EchoTheme.text-secondary;
         font-size: EchoTheme.font-symbol;
         font-weight: 500;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
 
-    TouchArea {
+    pointer := TouchArea {
         enabled: root.active;
         clicked => { root.clicked(root.kind); }
     }

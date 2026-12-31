@@ -301,12 +301,12 @@ export component EchoMainWindow inherits EchoPlatformWindow {
             y: EchoTheme.topbar-height + EchoTheme.space-md;
             width: EchoTheme.notice-width;
             height: EchoTheme.notice-height;
-            background: #342126;
+            background: EchoTheme.surface-error;
             border-radius: EchoTheme.radius-sm;
 
             Text {
                 text: root.open-error;
-                color: #ffaaa0;
+                color: EchoTheme.text-error;
                 font-size: EchoTheme.font-body;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -413,7 +413,7 @@ export component EchoMainWindow inherits EchoPlatformWindow {
             width: 240px;
             height: 82px;
             border-radius: EchoTheme.radius-lg;
-            background: #080b11b8;
+            background: EchoTheme.surface-osd;
             border-width: 1px;
             border-color: EchoTheme.border-soft;
             opacity: root.has-media && root.osd-visible ? 1 : 0;
