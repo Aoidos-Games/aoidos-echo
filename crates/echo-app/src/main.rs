@@ -173,6 +173,7 @@ fn run_desktop_gui(
         let settings = Rc::clone(&settings);
         let playback_tick = Rc::clone(&playback_tick);
         let weak = window.as_weak();
+        let renderer = renderer.clone();
         window.on_close_media(move |exit_fullscreen| {
             if let Some(window) = weak.upgrade() {
                 selection.borrow_mut().take();
@@ -188,7 +189,7 @@ fn run_desktop_gui(
                 window.set_inference_detail("".into());
                 window.set_open_error("".into());
                 window.set_open_status("".into());
-                playback_ui::clear_media(&window);
+                playback_ui::clear_media(&window, &renderer);
                 apply_locale(&window, settings.borrow().current.locale);
                 if exit_fullscreen && window.window().is_fullscreen() {
                     window.window().set_fullscreen(false);
@@ -234,7 +235,13 @@ fn run_desktop_gui(
                 let mut playlist = playlist.borrow_mut();
                 playlist.clear_selection();
                 playlist_ui::refresh_rows(&w, &playlist);
-                show_playback_error(&ctrl, &w, settings.borrow().current.locale, &error);
+                show_playback_error(
+                    &ctrl,
+                    &w,
+                    &renderer,
+                    settings.borrow().current.locale,
+                    &error,
+                );
             }
             playback_tick.rebase_for(Instant::now(), &ctrl.borrow());
         });
@@ -377,7 +384,7 @@ fn run_desktop_gui(
                                 );
                                 controller.set_glossary_path(glossary::playback_path(&path));
                             }
-                            start_playback(&ctrl, &w, &path, settings.current.locale);
+                            start_playback(&ctrl, &w, &renderer, &path, settings.current.locale);
                             shown_status = None;
                             timeline = playback_ui::Timeline::default();
                             first_frame = Some(path);
@@ -452,6 +459,7 @@ fn run_desktop_gui(
                             show_playback_error(
                                 &ctrl,
                                 &w,
+                                &renderer,
                                 settings.borrow().current.locale,
                                 "没有解码出视频帧",
                             );
@@ -464,6 +472,7 @@ fn run_desktop_gui(
                             show_playback_error(
                                 &ctrl,
                                 &w,
+                                &renderer,
                                 settings.borrow().current.locale,
                                 &error,
                             );
@@ -751,6 +760,7 @@ fn recent_media_rows(paths: &[PathBuf]) -> Vec<ui::RecentMediaRow> {
 fn start_playback(
     controller: &Rc<RefCell<PlayerController>>,
     window: &ui::EchoMainWindow,
+    renderer: &DesktopRenderer,
     path: &Path,
     locale: Locale,
 ) {
@@ -766,13 +776,14 @@ fn start_playback(
     window.set_status_badge(strings.settings_ai_idle.as_str().into());
     window.set_inference_degraded(false);
     window.set_inference_detail("".into());
-    playback_ui::clear_media(window);
+    playback_ui::clear_media(window, renderer);
     window.set_is_playing(controller.state() == PlaybackState::Playing);
 }
 
 fn show_playback_error(
     controller: &RefCell<PlayerController>,
     window: &ui::EchoMainWindow,
+    renderer: &DesktopRenderer,
     locale: Locale,
     error: &str,
 ) {
@@ -797,7 +808,7 @@ fn show_playback_error(
     window.set_status_badge(strings.settings_ai_idle.as_str().into());
     window.set_inference_degraded(false);
     window.set_inference_detail("".into());
-    playback_ui::clear_media(window);
+    playback_ui::clear_media(window, renderer);
 }
 
 fn bind_full_translation(
@@ -1494,181 +1505,4 @@ mod playback_tick_tests {
 }
 
 #[cfg(all(test, feature = "gpu-rendering"))]
-mod desktop_smoke_tests {
-    use std::cell::Cell;
-    use std::path::PathBuf;
-    use std::rc::Rc;
-    use std::time::{Duration, Instant};
-
-    use slint::platform::{PointerEventButton, WindowEvent};
-    use slint::{
-        ComponentHandle as _, LogicalPosition, LogicalSize, ModelRc, Timer, TimerMode, VecModel,
-    };
-
-    use super::{DesktopRenderer, PlayerController, attach_desktop_renderer, sync_ui_frame, ui};
-    use std::cell::RefCell;
-
-    /// 在最小窗口中经过欢迎页的真实命中区触发选片与最近播放。
-    #[test]
-    #[ignore = "需要实际窗口系统；CI 使用 Xvfb"]
-    fn desktop_welcome_smoke() -> Result<(), Box<dyn std::error::Error>> {
-        DesktopRenderer::select_backend()?;
-        let window = ui::EchoMainWindow::new()?;
-        super::desktop_labels::tests::verify_language_switch(&window);
-        let paths = [
-            PathBuf::from("/library/cuts/render/scene.mkv"),
-            PathBuf::from("/library/dailies/render/scene.mkv"),
-        ];
-        let rows = super::recent_media_rows(&paths);
-        assert_eq!(rows[0].folder.as_str(), "cuts/render");
-        assert_eq!(rows[1].folder.as_str(), "dailies/render");
-        for (row, path) in rows.iter().zip(&paths) {
-            assert_eq!(row.title.as_str(), "scene.mkv");
-            assert_eq!(row.path.as_str(), path.to_string_lossy());
-        }
-        window.set_recent_media(ModelRc::new(VecModel::from(rows)));
-        let opened = Rc::new(Cell::new(0));
-        let open_count = Rc::clone(&opened);
-        window.on_open_media(move || open_count.set(open_count.get() + 1));
-        let recent = Rc::new(RefCell::new(Vec::new()));
-        let recent_clicks = Rc::clone(&recent);
-        window.on_open_recent(move |index| recent_clicks.borrow_mut().push(index));
-
-        let theme = window.global::<ui::EchoTheme>();
-        let size = LogicalSize::new(theme.get_window_min_width(), theme.get_window_min_height());
-        window.window().set_size(size);
-        let weak = window.as_weak();
-        Timer::single_shot(Duration::from_millis(350), move || {
-            if let Some(window) = weak.upgrade() {
-                // 最小窗口内依次点击欢迎卡片的选片按钮和两列最近视频。
-                for position in [
-                    LogicalPosition::new(110.0, 228.0),
-                    LogicalPosition::new(100.0, 410.0),
-                    LogicalPosition::new(520.0, 410.0),
-                ] {
-                    let button = PointerEventButton::Left;
-                    window
-                        .window()
-                        .dispatch_event(WindowEvent::PointerPressed { position, button });
-                    window
-                        .window()
-                        .dispatch_event(WindowEvent::PointerReleased { position, button });
-                }
-            }
-            let _ = slint::quit_event_loop();
-        });
-        window.run()?;
-        assert!(!window.get_has_media(), "打开前应保留欢迎页");
-        assert_eq!(opened.get(), 1, "欢迎页选片按钮应触发一次打开操作");
-        assert_eq!(*recent.borrow(), [0, 1], "两列最近视频应保持正确的索引");
-        Ok(())
-    }
-
-    /// 在真实窗口绘制回调中验证 wgpu 纹理导入和软件图像回退。
-    #[test]
-    #[ignore = "需要实际窗口系统；CI 使用 Xvfb 和 Mesa"]
-    fn desktop_slint_smoke() -> Result<(), Box<dyn std::error::Error>> {
-        let expect_gpu = std::env::var_os("SLINT_BACKEND").is_none();
-        DesktopRenderer::select_backend()?;
-        let window = ui::EchoMainWindow::new()?;
-        let renderer = attach_desktop_renderer(&window, expect_gpu)?;
-        let controller = Rc::new(RefCell::new(PlayerController::new()));
-        window.set_is_playing(true);
-        window.set_has_media(true);
-        super::apply_locale(&window, super::Locale::En);
-        window.set_timeline_ranges(ModelRc::new(VecModel::from(vec![
-            ui::TimelineRange {
-                start: 0.05,
-                end: 0.25,
-                kind: 0,
-            },
-            ui::TimelineRange {
-                start: 0.30,
-                end: 0.55,
-                kind: 1,
-            },
-            ui::TimelineRange {
-                start: 0.65,
-                end: 0.90,
-                kind: 2,
-            },
-        ])));
-        let theme = window.global::<ui::EchoTheme>();
-        let progress_colors = [
-            theme.get_subtitle_cache_color(),
-            theme.get_subtitle_recognition_color(),
-            theme.get_subtitle_translation_color(),
-        ];
-        let completed = Rc::new(Cell::new(false));
-        let completed_for_timer = Rc::clone(&completed);
-        let renderer_for_timer = renderer.clone();
-        let image_set_after_frame = Rc::new(Cell::new(None));
-        let weak = window.as_weak();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let timer = Timer::default();
-        timer.start(TimerMode::Repeated, Duration::from_millis(30), move || {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            if let Some(frame_number) = image_set_after_frame.get() {
-                if (!expect_gpu || renderer_for_timer.rendered_frames() > frame_number)
-                    && let Ok(snapshot) = window.window().take_snapshot()
-                    && snapshot.width() > 0
-                    && snapshot.height() > 0
-                {
-                    let width = snapshot.width() as usize;
-                    let height = snapshot.height() as usize;
-                    let index = ((height / 2) * width + width / 4) * 4;
-                    let pixel = &snapshot.as_bytes()[index..index + 4];
-                    // 三个独立区段应在字幕轨的同一行出现，而不是只画出图例色标。
-                    let has_progress_track = (height * 3 / 4..height).any(|y| {
-                        [width / 6, width * 2 / 5, width * 3 / 4]
-                            .into_iter()
-                            .zip(progress_colors)
-                            .all(|(x, color)| {
-                                let i = (y * width + x) * 4;
-                                let expected = [color.red(), color.green(), color.blue()];
-                                snapshot.as_bytes()[i..i + 3]
-                                    .iter()
-                                    .zip(expected)
-                                    .all(|(&actual, channel)| actual.abs_diff(channel) <= 3)
-                            })
-                    });
-                    if pixel[0] > 20 && pixel[1] > 30 && pixel[2] > 50 && has_progress_track {
-                        completed_for_timer.set(true);
-                        let _ = slint::quit_event_loop();
-                    }
-                }
-            } else if !expect_gpu || renderer_for_timer.gpu_setup_seen() {
-                let _ = sync_ui_frame(&controller, &renderer_for_timer, &window, 0);
-                let image = window.get_video_frame();
-                let imported = image.to_wgpu_30_texture().is_some();
-                if imported == expect_gpu && image.size().width > 0 {
-                    image_set_after_frame.set(Some(renderer_for_timer.rendered_frames()));
-                    window.window().request_redraw();
-                }
-            }
-            if Instant::now() >= deadline {
-                let _ = slint::quit_event_loop();
-            }
-        });
-        window.run()?;
-        assert!(
-            completed.get(),
-            "未通过指定桌面后端呈现合成画面和字幕进度轨"
-        );
-        Ok(())
-    }
-
-    /// 注入自动 GPU 启动错误，确认软件子进程能够启动并退出。
-    #[test]
-    #[ignore = "需要实际窗口系统；CI 使用 Xvfb"]
-    fn desktop_automatic_fallback_smoke() -> Result<(), Box<dyn std::error::Error>> {
-        assert!(std::env::var_os("AOIDOS_TEST_GPU_FAILURE").is_some());
-        Timer::single_shot(Duration::from_millis(500), || {
-            let _ = slint::quit_event_loop();
-        });
-        super::run_desktop_gui_with_fallback(None)?;
-        Ok(())
-    }
-}
+mod desktop_smoke_tests;

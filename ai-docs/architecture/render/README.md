@@ -18,6 +18,13 @@
 - **首版通路（通用稳定）**：硬解后经 `av_hwframe_transfer_data` 将 `NV12` / `P010` 帧读回系统内存，通过 `wgpu::Queue::write_texture` 上传至 Y/UV 纹理，在 WGSL Fragment Shader 中完成色彩空间转换（BT.709 / BT.2020）并与 `libass` RGBA 叠加纹理合成，将输出纹理桥接至 Slint 图像控件渲染。
 - **后续演进（显存零拷贝）**：在通用通路稳定后，按平台逐步引入显存零拷贝导入（Windows `ID3D11Texture2D`、Linux `DMA-BUF`、macOS `IOSurface`），保持 `echo-render` 对外帧提交流程不变。
 
+### 合成缓冲与生命周期
+
+- [`echo-render`](../../../crates/echo-render/src/lib.rs) 的 `VideoPlanes` 按格式校验可见行宽、行距和最后一个可见像素。4:2:0 色度尺寸向上取整。ASS 先裁剪到画面和完整源行内。两种后端都遵循同一输入布局。字幕混合使用 `wgpu::BlendState::ALPHA_BLENDING` 的分量规则，RGB 按字幕不透明度加权，输出不透明度为 `a字幕 + a视频 × (1 - a字幕)`。软件路径每层分别按最近的 8 位码值量化 RGB 和不透明度。透明字幕保留原始像素。
+- [软件路径](../../../crates/echo-app/src/desktop_render/software.rs)通过 `FrameComposer::prepare` 校验输入，`render_into` 只写精确长度的目标。桌面轮换两个 `SharedPixelBuffer`，Slint 若仍持有旧图则通过写时复制保护旧帧。使用独立 `Vec` 的调用方可继续调用 `compose`。
+- [GPU 路径](../../../crates/echo-app/src/desktop_render/gpu.rs)使用[共享 WGSL](../../../crates/echo-render/shaders/gpu_composition.wgsl)。同一合成器只缓存当前尺寸、像素格式和色彩空间的一组视频输入。上传和绘制在[同一队列](https://docs.rs/wgpu/30.0.2/wgpu/struct.Queue.html#method.write_texture)按帧提交。输出纹理逐帧单独交给 Slint。字幕位图随内容上传，未按像素对齐的行距才需要重新打包。
+- 打开其他媒体、关闭或播放错误时，清除图像和帧缓存。软件路径按新尺寸重建，转回 GPU 时释放软件缓存。窗口生命周期管理图形设备和管线。软件合成对照见[性能验收](../performance/README.md#软件帧合成)。
+
 ## 桌面视觉体验与模块化 Slint 结构
 
 窗口壳使用 Slint 无边框、系统窗口移动和窗口大小调整。macOS 使用透明标题栏与全尺寸内容视图，将左侧 AppKit 交通灯保留在界面上。工具栏为交通灯预留空间。Windows 与 Linux 使用 Slint 绘制窗口按钮，通过窗口系统执行关闭、最小化和最大化。Windows 按右侧顺序布局，Linux 根据 GNOME 或 KDE 的窗口按钮配置确定两侧的按钮和顺序，其他桌面使用右侧默认布局。播放器内容区提供独立的全屏动作。[Slint Window](https://docs.slint.dev/latest/docs/slint/reference/window/window/) [Slint WindowMoveArea](https://docs.slint.dev/latest/docs/slint/reference/window/windowmovearea/)

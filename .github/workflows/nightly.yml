@@ -83,11 +83,13 @@ jobs:
 
       - name: Smoke-test Slint welcome, GPU import and software desktop fallback
         if: runner.os == 'Linux'
+        timeout-minutes: 12
         shell: bash
         run: |
           export WGPU_BACKEND=vulkan
           export LIBGL_ALWAYS_SOFTWARE=1
           export SLINT_WGPU_CPU=1
+          cargo test --locked -p echo-app --bin aoidos-echo gpu_pixels_match_software -- --ignored --nocapture
           env -u SLINT_BACKEND xvfb-run -a cargo test --locked -p echo-app --bin aoidos-echo desktop_slint_smoke -- --ignored --nocapture
           SLINT_BACKEND=winit-software xvfb-run -a cargo test --locked -p echo-app --bin aoidos-echo desktop_slint_smoke -- --ignored --nocapture
           SLINT_BACKEND=winit-software xvfb-run -a cargo test --locked -p echo-app --bin aoidos-echo desktop_welcome_smoke -- --ignored --nocapture

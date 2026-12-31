@@ -1,9 +1,12 @@
 //! 基于调用方设备的 GPU 视频转换与 ASS 叠加。
 
-use aoidos_media::{PixelFormat, RgbaBitmapSlice, VideoFrame};
-use echo_render::ColorSpace;
+use aoidos_media::{RgbaBitmapSlice, VideoFrame};
+use echo_render::{ColorSpace, GPU_COMPOSITION_WGSL, Plane, VideoPlanes, clip_overlay};
 use slint::wgpu_30::wgpu;
 use wgpu::util::DeviceExt as _;
+
+#[cfg(test)]
+mod tests;
 
 /// 在共享的 wgpu 设备上合成视频帧，输出可直接导入 Slint 的 RGBA 纹理。
 pub struct GpuFrameComposer {
@@ -11,6 +14,16 @@ pub struct GpuFrameComposer {
     queue: wgpu::Queue,
     video_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
+    inputs: Option<VideoInputCache>,
+}
+
+struct VideoInputCache {
+    width: u32,
+    height: u32,
+    format: u32,
+    color_space: ColorSpace,
+    views: Vec<wgpu::TextureView>,
+    bind_group: wgpu::BindGroup,
 }
 
 impl GpuFrameComposer {
@@ -18,7 +31,7 @@ impl GpuFrameComposer {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("视频与字幕合成"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("gpu_composition.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(GPU_COMPOSITION_WGSL.into()),
         });
         let create_pipeline = |blend| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -54,6 +67,7 @@ impl GpuFrameComposer {
             queue,
             video_pipeline,
             overlay_pipeline,
+            inputs: None,
         }
     }
 
@@ -72,96 +86,32 @@ impl GpuFrameComposer {
                 "视频帧尺寸 {width}x{height} 超出 GPU 纹理限制 {max_size}"
             ));
         }
-        let chroma_width = width.div_ceil(2);
-        let chroma_height = height.div_ceil(2);
-        let (format, layouts): (u32, &[(wgpu::TextureFormat, u32, u32, usize)]) = match frame.format
-        {
-            PixelFormat::Rgba8 => (0, &[(wgpu::TextureFormat::Rgba8Uint, width, height, 4)]),
-            PixelFormat::Nv12 => (
-                1,
-                &[
-                    (wgpu::TextureFormat::R8Uint, width, height, 1),
-                    (wgpu::TextureFormat::Rg8Uint, chroma_width, chroma_height, 2),
-                ],
-            ),
-            PixelFormat::Yuv420p => (
-                2,
-                &[
-                    (wgpu::TextureFormat::R8Uint, width, height, 1),
-                    (wgpu::TextureFormat::R8Uint, chroma_width, chroma_height, 1),
-                    (wgpu::TextureFormat::R8Uint, chroma_width, chroma_height, 1),
-                ],
-            ),
-            PixelFormat::P010 => (
-                3,
-                &[
-                    (wgpu::TextureFormat::Rg8Uint, width, height, 2),
-                    (
-                        wgpu::TextureFormat::Rgba8Uint,
-                        chroma_width,
-                        chroma_height,
-                        4,
-                    ),
-                ],
-            ),
+        let (format, planes): (u32, [Option<Plane<'_>>; 3]) = match VideoPlanes::new(frame)? {
+            VideoPlanes::Rgba8(rgba) => (0, [Some(rgba), None, None]),
+            VideoPlanes::Nv12(y, uv) => (1, [Some(y), Some(uv), None]),
+            VideoPlanes::Yuv420p(y, u, v) => (2, [Some(y), Some(u), Some(v)]),
+            VideoPlanes::P010(y, uv) => (3, [Some(y), Some(uv), None]),
         };
-        let mut planes = Vec::with_capacity(3);
-        for (index, &(texture_format, plane_width, plane_height, bytes_per_pixel)) in
-            layouts.iter().enumerate()
-        {
-            let row_bytes = (plane_width as usize)
-                .checked_mul(bytes_per_pixel)
-                .ok_or("视频行字节数溢出")?;
-            let stride = frame.strides.get(index).copied().unwrap_or(row_bytes);
-            let bytes = frame.planes.get(index).ok_or("视频帧缺少平面")?;
-            if stride < row_bytes
-                || bytes.len()
-                    < stride
-                        .checked_mul(plane_height as usize)
-                        .ok_or("视频平面长度溢出")?
-            {
-                return Err("视频平面数据长度或步长不足".into());
-            }
-            if stride % bytes_per_pixel == 0 {
-                planes.push(self.upload(
-                    texture_format,
-                    plane_width,
-                    plane_height,
-                    stride,
-                    bytes,
-                )?);
-            } else {
-                // 解码器步长不一定按像素对齐，紧凑打包以满足纹理复制约束。
-                let mut packed = Vec::with_capacity(row_bytes * plane_height as usize);
-                for row in 0..plane_height as usize {
-                    let start = row * stride;
-                    packed.extend_from_slice(&bytes[start..start + row_bytes]);
-                }
-                planes.push(self.upload(
-                    texture_format,
-                    plane_width,
-                    plane_height,
-                    row_bytes,
-                    &packed,
-                )?);
+        let same_inputs = self.inputs.as_ref().is_some_and(|cached| {
+            cached.width == width
+                && cached.height == height
+                && cached.format == format
+                && cached.color_space == color_space
+        });
+        if !same_inputs {
+            self.inputs =
+                Some(self.create_video_inputs(width, height, format, planes, color_space)?);
+        } else if let Some(cached) = self.inputs.as_ref() {
+            for (view, plane) in cached.views.iter().zip(planes.iter().flatten()) {
+                self.write_plane(view.texture(), *plane)?;
             }
         }
-        while planes.len() < 3 {
-            planes.push(self.upload(wgpu::TextureFormat::R8Uint, 1, 1, 1, &[0])?);
-        }
-        let video_bind = self.bind_group(&self.video_pipeline, &planes, format, color_space);
-        let mut overlay_draws = Vec::new();
+        let mut overlay_draws = Vec::with_capacity(overlays.len());
         for slice in overlays {
-            if let Some((x, y, w, h, bytes)) = clip_overlay(slice, width, height) {
-                let plane =
-                    self.upload(wgpu::TextureFormat::Rgba8Uint, w, h, w as usize * 4, &bytes)?;
-                let bind = self.bind_group(
-                    &self.overlay_pipeline,
-                    &[plane, planes[1].clone(), planes[2].clone()],
-                    4,
-                    color_space,
-                );
-                overlay_draws.push((x, y, w, h, bind));
+            if let Some((x, y, pixels)) = clip_overlay(slice, width, height) {
+                let plane = self.upload(pixels)?;
+                let bind = self.bind_group(&self.overlay_pipeline, [&plane; 3], 4, color_space);
+                overlay_draws.push((x, y, pixels.width, pixels.height, bind));
             }
         }
         let output = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -204,7 +154,11 @@ impl GpuFrameComposer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.video_pipeline);
-            pass.set_bind_group(0, &video_bind, &[]);
+            pass.set_bind_group(
+                0,
+                &self.inputs.as_ref().ok_or("视频输入缓存未建立")?.bind_group,
+                &[],
+            );
             pass.draw(0..3, 0..1);
             pass.set_pipeline(&self.overlay_pipeline);
             for (x, y, w, h, bind) in &overlay_draws {
@@ -217,23 +171,75 @@ impl GpuFrameComposer {
         Ok(output)
     }
 
-    fn upload(
+    /// 释放视频输入纹理与绑定，保留设备和渲染管线。
+    pub(super) fn clear_inputs(&mut self) {
+        self.inputs = None;
+    }
+
+    fn create_video_inputs(
         &self,
-        format: wgpu::TextureFormat,
         width: u32,
         height: u32,
-        stride: usize,
-        bytes: &[u8],
-    ) -> Result<wgpu::TextureView, String> {
-        let bytes_per_row = u32::try_from(stride).map_err(|_| "纹理行步长超过 GPU 限制")?;
-        let size = wgpu::Extent3d {
+        format: u32,
+        planes: [Option<Plane<'_>>; 3],
+        color_space: ColorSpace,
+    ) -> Result<VideoInputCache, String> {
+        let mut views = Vec::with_capacity(planes.iter().flatten().count());
+        for plane in planes.iter().flatten() {
+            let (texture, view) = self.create_plane_texture(*plane)?;
+            self.write_plane(&texture, *plane)?;
+            views.push(view);
+        }
+        let first = views.first().ok_or("视频帧没有输入平面")?;
+        let bind_group = self.bind_group(
+            &self.video_pipeline,
+            [
+                first,
+                views.get(1).unwrap_or(first),
+                views.get(2).unwrap_or(first),
+            ],
+            format,
+            color_space,
+        );
+        Ok(VideoInputCache {
             width,
             height,
-            depth_or_array_layers: 1,
+            format,
+            color_space,
+            views,
+            bind_group,
+        })
+    }
+
+    fn upload(&self, plane: Plane<'_>) -> Result<wgpu::TextureView, String> {
+        let (texture, view) = self.create_plane_texture(plane)?;
+        self.write_plane(&texture, plane)?;
+        Ok(view)
+    }
+
+    fn create_plane_texture(
+        &self,
+        plane: Plane<'_>,
+    ) -> Result<(wgpu::Texture, wgpu::TextureView), String> {
+        let Plane {
+            width,
+            height,
+            bytes_per_pixel,
+            ..
+        } = plane;
+        let format = match bytes_per_pixel {
+            1 => wgpu::TextureFormat::R8Uint,
+            2 => wgpu::TextureFormat::Rg8Uint,
+            4 => wgpu::TextureFormat::Rgba8Uint,
+            _ => return Err("不支持的纹理像素宽度".into()),
         };
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("视频或字幕平面"),
-            size,
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -241,9 +247,44 @@ impl GpuFrameComposer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Ok((texture, view))
+    }
+
+    fn write_plane(&self, texture: &wgpu::Texture, plane: Plane<'_>) -> Result<(), String> {
+        let Plane {
+            width,
+            height,
+            stride,
+            bytes,
+            bytes_per_pixel,
+        } = plane;
+        // 只有源步长没有按像素对齐时才重新打包。裁剪后的字幕也可以保留原始行距。
+        let row_bytes = width as usize * bytes_per_pixel;
+        let stride = if height == 1 { row_bytes } else { stride };
+        let mut packed;
+        let (bytes, stride) = if stride.is_multiple_of(bytes_per_pixel) {
+            (bytes, stride)
+        } else {
+            packed = Vec::with_capacity(row_bytes * height as usize);
+            for row in bytes.chunks(stride) {
+                packed.extend_from_slice(&row[..row_bytes]);
+            }
+            (packed.as_slice(), row_bytes)
+        };
+        let bytes_per_row = u32::try_from(stride).map_err(|_| "纹理行步长超过 GPU 限制")?;
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let required = stride
+            .checked_mul(height as usize - 1)
+            .and_then(|offset| offset.checked_add(row_bytes))
+            .ok_or("纹理平面长度溢出")?;
         self.queue.write_texture(
             texture.as_image_copy(),
-            bytes,
+            &bytes[..required],
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(bytes_per_row),
@@ -251,26 +292,23 @@ impl GpuFrameComposer {
             },
             size,
         );
-        Ok(texture.create_view(&wgpu::TextureViewDescriptor::default()))
+        Ok(())
     }
 
     fn bind_group(
         &self,
         pipeline: &wgpu::RenderPipeline,
-        planes: &[wgpu::TextureView],
+        planes: [&wgpu::TextureView; 3],
         format: u32,
         color_space: ColorSpace,
     ) -> wgpu::BindGroup {
         let color = u32::from(color_space == ColorSpace::Bt2020);
-        let settings: Vec<u8> = [format, color, 0, 0]
-            .into_iter()
-            .flat_map(u32::to_ne_bytes)
-            .collect();
+        let settings = [format, color, 0, 0].map(u32::to_ne_bytes);
         let buffer = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("视频色彩参数"),
-                contents: &settings,
+                contents: settings.as_flattened(),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -279,15 +317,15 @@ impl GpuFrameComposer {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&planes[0]),
+                    resource: wgpu::BindingResource::TextureView(planes[0]),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&planes[1]),
+                    resource: wgpu::BindingResource::TextureView(planes[1]),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&planes[2]),
+                    resource: wgpu::BindingResource::TextureView(planes[2]),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -296,48 +334,4 @@ impl GpuFrameComposer {
             ],
         })
     }
-}
-
-fn clip_overlay(
-    slice: &RgbaBitmapSlice,
-    width: u32,
-    height: u32,
-) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
-    let row_bytes = (slice.width as usize).checked_mul(4)?;
-    if slice.width == 0 || slice.height == 0 || slice.stride < row_bytes {
-        return None;
-    }
-    let left = i64::from(slice.x).max(0);
-    let top = i64::from(slice.y).max(0);
-    let right = (i64::from(slice.x) + i64::from(slice.width)).min(i64::from(width));
-    let bottom = (i64::from(slice.y) + i64::from(slice.height)).min(i64::from(height));
-    if left >= right || top >= bottom {
-        return None;
-    }
-    let clipped_width = u32::try_from(right - left).ok()?;
-    let clipped_height = u32::try_from(bottom - top).ok()?;
-    let mut bytes = Vec::new();
-    for row in top..bottom {
-        let source_row = usize::try_from(row - i64::from(slice.y)).ok()?;
-        let row_start = source_row.checked_mul(slice.stride)?;
-        let row_end = row_start.checked_add(row_bytes)?;
-        if row_end > slice.rgba.len() {
-            break;
-        }
-        let x = usize::try_from(left - i64::from(slice.x)).ok()?;
-        let start = row_start.checked_add(x.checked_mul(4)?)?;
-        let end = start.checked_add(clipped_width as usize * 4)?;
-        bytes.extend_from_slice(&slice.rgba[start..end]);
-    }
-    let actual_height = u32::try_from(bytes.len() / (clipped_width as usize * 4)).ok()?;
-    if actual_height == 0 {
-        return None;
-    }
-    Some((
-        left as u32,
-        top as u32,
-        clipped_width,
-        actual_height.min(clipped_height),
-        bytes,
-    ))
 }

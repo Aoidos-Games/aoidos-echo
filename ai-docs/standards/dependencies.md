@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | 组织跨平台基础 | `aoidos-platform`（来自 `aoidos-kit`，已接入） | 复用 `yuki-platform`，提供可移植路径、目录包含边界、换行规范化与系统标准目录。为 `echo-models` 开启 `file-publication`，支持模型与 `.srt` 原子无覆盖发布。为 `echo-app` 开启 `crash-reporting`，日志目录见[本地数据存放位置](../architecture/foundation/storage.md)。 |
 | UI 与桌面交互 | [`slint` 与 `slint-build` 1.19.1](https://github.com/slint-ui/slint/releases/tag/v1.19.1) | `echo-app` 使用 winit、FemtoVG 和软件渲染后端。`gpu-rendering` 通过 Slint 1.19 的 `unstable-wgpu-30` 导入同一设备的纹理，因此版本范围限制在 1.19.x。Linux 系统依赖由 [CI APT 清单](../../.github/ci/linux-apt-packages.txt) 管理。 |
+| 渲染验证 | `yuki-perf`、[`pollster` 1.0.3](https://docs.rs/pollster/1.0.3/pollster/) | 仅作 `echo-app` 开发依赖。基准复用同一 `yuki-kit` 修订的 `yuki-perf`（Apache-2.0）。离屏测试用锁文件已有的 `pollster` 等待适配器和设备（MIT 或 Apache-2.0，MSRV 1.69），不增加运行时异步框架。 |
 | 系统窗口与文件选择 | [`rfd` 0.18.0](https://docs.rs/rfd/0.18.0/rfd/) | `echo-app` 使用 `slint/unstable-winit-030` 与已锁定的 `raw-window-handle` 0.6 检测窗口环境。`rfd`（MIT，MSRV 1.92）提供异步系统文件选择器。Linux 使用默认 `xdg-portal` 与 `wayland` feature，运行时使用桌面门户与动态 D-Bus，也可回退到 `zenity`。 |
 | 最近播放 | `serde_json`、[`tempfile` 3.27.0](https://docs.rs/tempfile/3.27.0/tempfile/) | `echo-app` 复用工作区锁定版本，持久化有界历史列表。`tempfile` 在同目录安全创建和替换文件，采用 MIT 或 Apache-2.0，MSRV 1.63。 |
 | 媒体与特效字幕 | `aoidos-media`（来自 `aoidos-kit`，已接入） | `echo-media` 独占 `native-ffmpeg` 和 `native-libass` 的启用权。渲染、桌面和工程工具复用帧、位图与 SDK 类型。所有 FFmpeg（LGPL）与 `libass`（ISC）的纯 C FFI 与 `unsafe` 封装收敛在 `aoidos-kit`（预生成 `bindgen` / 薄 `extern "C"`，不使用 `cxx`），`aoidos-echo` 保持纯安全 Rust 且无需本机 `libclang`/C++ 编译器。 |

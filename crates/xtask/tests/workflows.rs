@@ -18,6 +18,7 @@ fn cargo_and_all_kit_actions_share_the_same_revision() -> Result {
         .ok_or("缺少 Kit 修订")?;
     assert_eq!(rev.len(), 40);
     assert!(rev.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(dependencies["yuki-perf"]["rev"].as_str(), Some(rev));
     let yuki_url = dependencies["yuki-xtask"]["git"]
         .as_str()
         .ok_or("缺少 Kit 地址")?;
@@ -91,5 +92,19 @@ fn debug_cache_restores_before_tests_and_only_saves_after_success() -> Result {
         assert!(save.contains("cache-hit: ${{ steps.sccache.outputs.cache-hit }}"));
     }
     assert!(!RELEASE.contains("rust-sccache"));
+    Ok(())
+}
+
+#[test]
+fn nightly_checks_output_pixels_then_desktop_with_a_time_limit() -> Result {
+    let (_, smoke) = NIGHTLY
+        .split_once("name: Smoke-test Slint")
+        .ok_or("缺少桌面冒烟")?;
+    let (setup, windows) = smoke
+        .split_once("gpu_pixels_match_software -- --ignored")
+        .ok_or("缺少离屏读回")?;
+    assert!(setup.contains("timeout-minutes: 12"));
+    assert!(windows.contains("desktop_slint_smoke -- --ignored"));
+    assert!(windows.contains("desktop_automatic_fallback_smoke -- --ignored"));
     Ok(())
 }
