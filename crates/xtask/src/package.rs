@@ -162,13 +162,10 @@ fn finish_and_publish(
 }
 
 fn prepare_runtime(root: &Path, sdk_root: &Path, target: SdkTarget, package: &Path) -> Result {
-    let sdk = package.join("sdk");
     for component in SDK_PACKAGES {
-        copy_sdk_package(sdk_root, target, component, &sdk)?;
+        copy_sdk_package(sdk_root, target, component, package)?;
     }
     if target == SdkTarget::WinX64 {
-        let media = sdk.join(format!("aoidos-sdk-media-{}/bin", target.as_str()));
-        copy_tree(&media, &package.join("bin"))?;
         fs::write(
             package.join("WINDOWS_RUNTIME.md"),
             "# Windows runtime requirement\n\nThe x64 desktop and CLI packages require the Microsoft Visual C++ 2015–2022 Redistributable (x64) for MSVC runtime DLLs. Install it from Microsoft's official page: https://aka.ms/vs/17/release/vc_redist.x64.exe\n",
@@ -224,22 +221,40 @@ fn copy_sdk_package(
     sdk_root: &Path,
     target: SdkTarget,
     package: &str,
-    destination: &Path,
+    package_root: &Path,
 ) -> Result {
-    let source = sdk_root.join(format!("aoidos-sdk-{package}-{}", target.as_str()));
-    let dest = destination.join(format!("aoidos-sdk-{package}-{}", target.as_str()));
+    let name = format!("aoidos-sdk-{package}-{}", target.as_str());
+    let source = sdk_root.join(&name);
+    let dest = package_root.join("sdk").join(name);
     fs::create_dir_all(&dest)?;
-    let runtime_parts: &[&str] = if package == "media" && target == SdkTarget::WinX64 {
+    // Windows 在实际程序旁加载媒体 DLL。Worker 仍各自保留匹配引擎的同名后端。
+    let windows_media = target == SdkTarget::WinX64 && package == "media";
+    let runtime_parts: &[&str] = if windows_media {
         &["bin"]
     } else if package == "media" {
         &["lib"]
     } else {
         &["bin", "lib", "models"]
     };
-    for part in runtime_parts {
+    for &part in runtime_parts {
         let path = source.join(part);
-        if path.is_dir() {
-            copy_tree(&path, &dest.join(part))?;
+        if !windows_media && !path.is_dir() {
+            continue;
+        }
+        let output = if windows_media {
+            package_root.join(part)
+        } else {
+            dest.join(part)
+        };
+        if target == SdkTarget::WinX64 && part != "models" {
+            // MSVC 导入库仅供链接。模型、清单和许可目录不参与过滤。
+            copy_tree_where(&path, &output, |file| {
+                !file
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lib"))
+            })?;
+        } else {
+            copy_tree(&path, &output)?;
         }
     }
     let manifest = source.join("manifests");
@@ -255,13 +270,25 @@ fn copy_sdk_package(
 }
 
 fn copy_tree(source: &Path, destination: &Path) -> Result {
+    copy_tree_where(source, destination, |_| true)
+}
+
+fn copy_tree_where(source: &Path, destination: &Path, include_file: fn(&Path) -> bool) -> Result {
     fs::create_dir_all(destination)?;
-    for entry in fs::read_dir(source)? {
+    let entries = fs::read_dir(source).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("读取目录 {} 失败：{error}", source.display()),
+        )
+    })?;
+    for entry in entries {
         let entry = entry?;
         let target = destination.join(entry.file_name());
         let ty = entry.file_type()?;
         if ty.is_dir() {
-            copy_tree(&entry.path(), &target)?;
+            copy_tree_where(&entry.path(), &target, include_file)?;
+        } else if !include_file(&target) {
+            continue;
         } else if ty.is_file() {
             copy_file(&entry.path(), &target)?;
         } else if ty.is_symlink() {
@@ -299,8 +326,8 @@ fn launch() -> Result<i32, Box<dyn std::error::Error>> {{
     let executable = env::current_exe()?;
     let root = executable.parent().ok_or("找不到启动器目录")?;
     let sdk = root.join("sdk");
-    let media = sdk.join("aoidos-sdk-media-{target}").join("bin");
-    let binary = root.join("bin").join("{target_name}");
+    let media = root.join("bin");
+    let binary = media.join("{target_name}");
     let inherited = env::var_os("PATH").unwrap_or_default();
     let paths = std::iter::once(media.clone()).chain(env::split_paths(&inherited));
     let status = Command::new(binary)
@@ -321,8 +348,7 @@ fn main() {{
         }}
     }}
 }}
-"#,
-            target = target.as_str()
+"#
         );
         fs::write(&wrapper_source, source)?;
         command::run(
@@ -398,6 +424,93 @@ fn collect_files(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<u6
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+
+    fn sdk_fixture(root: &Path, package: &str, target: SdkTarget) -> Result<PathBuf> {
+        let source = root.join(format!("aoidos-sdk-{package}-{}", target.as_str()));
+        for part in ["manifests", "THIRD_PARTY_LICENSES"] {
+            fs::create_dir_all(source.join(part))?;
+            fs::write(source.join(part).join("text.lib"), package)?;
+        }
+        fs::write(source.join("LICENSE"), package)?;
+        Ok(source)
+    }
+
+    #[test]
+    fn windows_media_lives_next_to_program_and_workers_keep_their_own_backends() -> Result {
+        let temp = Staging::create(&std::env::temp_dir(), "echo-win-runtime")?;
+        let root = temp.path();
+        let output = root.join("stage");
+        let target = SdkTarget::WinX64;
+        for package in SDK_PACKAGES {
+            let source = sdk_fixture(root, package, target)?;
+            fs::create_dir_all(source.join("bin/sub"))?;
+            fs::write(source.join("bin/sub/import.LiB"), "build")?;
+            fs::write(source.join("bin/runtime.dll"), package)?;
+            if package != "media" {
+                fs::create_dir(source.join("lib"))?;
+                fs::write(source.join("lib/import.lib"), "build")?;
+                fs::create_dir(source.join("models"))?;
+                fs::write(source.join("models/data.lib"), package)?;
+            }
+            copy_sdk_package(root, target, package, &output)?;
+            let sdk = output
+                .join("sdk")
+                .join(format!("aoidos-sdk-{package}-win-x64"));
+            for part in [
+                "LICENSE",
+                "manifests/text.lib",
+                "THIRD_PARTY_LICENSES/text.lib",
+            ] {
+                assert_eq!(fs::read_to_string(sdk.join(part))?, package);
+            }
+            let bin = if package == "media" {
+                assert!(!sdk.join("bin").exists());
+                output.join("bin")
+            } else {
+                assert!(!sdk.join("lib/import.lib").exists());
+                assert_eq!(fs::read_to_string(sdk.join("models/data.lib"))?, package);
+                sdk.join("bin")
+            };
+            assert_eq!(fs::read_to_string(bin.join("runtime.dll"))?, package);
+            assert!(!bin.join("sub/import.LiB").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_windows_media_bin_fails_even_with_metadata() -> Result {
+        let temp = Staging::create(&std::env::temp_dir(), "echo-incomplete-sdk")?;
+        let root = temp.path();
+        let target = SdkTarget::WinX64;
+        let source = sdk_fixture(root, "media", target)?;
+        let Err(error) = copy_sdk_package(root, target, "media", &root.join("stage")) else {
+            return Err("缺少 Windows 媒体 bin 时仍打包成功".into());
+        };
+        let error = error.downcast::<std::io::Error>()?;
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        let missing = source.join("bin");
+        assert!(
+            error.to_string().contains(&missing.display().to_string()),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unix_media_library_tree_is_unfiltered() -> Result {
+        let temp = Staging::create(&std::env::temp_dir(), "echo-unix-runtime")?;
+        let root = temp.path();
+        let output = root.join("stage");
+        let target = SdkTarget::LinuxX64;
+        let source = sdk_fixture(root, "media", target)?;
+        fs::create_dir(source.join("lib"))?;
+        fs::write(source.join("lib/media.lib"), "media")?;
+        copy_sdk_package(root, target, "media", &output)?;
+        let library = output.join("sdk/aoidos-sdk-media-linux-x64/lib/media.lib");
+        assert_eq!(fs::read_to_string(library)?, "media");
+        assert!(!output.join("bin").exists());
+        Ok(())
+    }
 
     #[test]
     fn checksums_keep_portable_relative_paths_and_exclude_metadata() -> Result {

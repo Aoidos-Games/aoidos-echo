@@ -51,3 +51,4 @@
 | 027 | [缩小字幕窗口替换与逐帧显示的分配范围](task/027-subtitle-allocations.md) | `implemented` | 026 | 区间索引、借用查询、SRT 与下载诊断解析 |
 | 028 | [复用视频合成资源并校验实际输出像素](task/028-frame-composition.md) | `implemented` | 027 | 共享视频平面、软件双缓冲、GPU 输入复用与回读 |
 | 029 | [修复实时与全片字幕并发首开缓存](task/029-subtitle-cache-first-open.md) | `done` | 007 | WAL 切换限时重试、事务内版本复查和失败回滚 |
+| 030 | [精简 Windows 运行库布局](task/030-windows-runtime-layout.md) | `done` | 023 | 媒体 DLL 单份放置、隔离 Worker 后端并去除链接输入 |
