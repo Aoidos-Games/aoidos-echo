@@ -132,10 +132,7 @@ impl WorkerFactory {
     pub fn discover() -> Result<Self, InferenceError> {
         let models_dir = models_dir()
             .ok_or_else(|| InferenceError::new("无法确定默认模型目录，请显式配置模型路径"))?;
-        static HARDWARE_PROFILE: std::sync::OnceLock<echo_models::HardwareProfile> =
-            std::sync::OnceLock::new();
-        let profile = HARDWARE_PROFILE.get_or_init(echo_models::detect_hardware_profile);
-        let recommendation = echo_models::recommend_models(profile);
+        let recommendation = echo_models::recommend_models(&echo_models::detect_hardware_profile());
         let lightweight_asr = echo_models::find_model("whisper-small-q5_1")
             .ok_or_else(|| InferenceError::new("内置清单缺少轻量 ASR 模型"))?;
         let lightweight_llm = echo_models::find_model("hy-mt2-1.8b-q4_k_m")

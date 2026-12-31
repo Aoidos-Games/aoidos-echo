@@ -118,30 +118,24 @@ fn run_desktop_gui(
         eprintln!("警告：安装原生崩溃日志处理器失败（{err}），继续启动。");
     }
 
+    let mut models = ModelManager::new();
+    models.start_probe();
+    let models = Rc::new(RefCell::new(models));
     DesktopRenderer::select_backend()?;
     let window = ui::EchoMainWindow::new()?;
     window.set_cuda_plugin_supported(cfg!(all(target_os = "linux", target_arch = "x86_64")));
     let renderer = attach_desktop_renderer(&window, *retry_software)?;
     let startup_error = Rc::new(Cell::new(false));
     let startup_deadline = Instant::now() + Duration::from_secs(15);
-    let controller = PlayerController::new();
+    let mut controller = PlayerController::new();
+    if models.borrow().probe_pending() {
+        controller.defer_live_inference();
+    }
     let controller = Rc::new(RefCell::new(controller));
     let playback_tick = Rc::new(PlaybackTick::default());
     let settings = Rc::new(RefCell::new(SettingsState::load()));
-    let models = Rc::new(RefCell::new(ModelManager::new()));
     let full_translation_task = Rc::new(RefCell::new(None));
     let full_translation_notice = Rc::new(RefCell::new(None));
-    {
-        let current = settings.borrow().current.clone();
-        let (asr, llm) = current.model_paths();
-        controller.borrow_mut().apply_live_settings(
-            asr,
-            llm,
-            current.source_language,
-            current.target_language,
-            current.vad_enabled,
-        );
-    }
     window.set_auto_hide_controls(settings.borrow().current.auto_hide);
     let selection = Rc::new(RefCell::new(initial_video));
     let playlist = Rc::new(RefCell::new(Playlist::load()));
@@ -318,6 +312,19 @@ fn run_desktop_gui(
                 ) {
                     shown_status = None;
                 }
+                let hardware_ready = models.borrow_mut().poll_probe();
+                if hardware_ready {
+                    let current = &settings.borrow().current;
+                    let (asr, llm) = current.model_paths(false);
+                    ctrl.borrow_mut().hardware_ready(
+                        asr,
+                        llm,
+                        full_translation_task.borrow().is_some(),
+                    );
+                    if w.get_settings_open() {
+                        update_model_summary(&w, &models.borrow(), current.locale);
+                    }
+                }
                 let download_result = models.borrow_mut().poll();
                 if let Some(result) = download_result {
                     let model_installed = result
@@ -337,9 +344,9 @@ fn run_desktop_gui(
                     if w.get_settings_open() {
                         update_model_summary(&w, &models.borrow(), locale);
                     }
-                    if model_installed {
+                    if model_installed && ctrl.borrow().current_video().is_some() {
                         let current = settings.borrow().current.clone();
-                        let (asr, llm) = current.model_paths();
+                        let (asr, llm) = current.model_paths(ctrl.borrow().hardware_pending());
                         ctrl.borrow_mut().apply_live_settings(
                             asr,
                             llm,
@@ -374,7 +381,9 @@ fn run_desktop_gui(
                                 path
                             };
                             let settings = settings.borrow();
-                            let (asr, llm) = settings.current.model_paths();
+                            let (asr, llm) = settings
+                                .current
+                                .model_paths(ctrl.borrow().hardware_pending());
                             {
                                 let mut controller = ctrl.borrow_mut();
                                 controller.apply_live_settings(
@@ -818,7 +827,7 @@ fn full_translation_options(
     current: &AppSettings,
     path: PathBuf,
 ) -> echo_cli::FullTranslationOptions {
-    let (asr_model, llm_model) = current.model_paths();
+    let (asr_model, llm_model) = current.model_paths(controller.hardware_pending());
     // 自动档可能刚完成下载。后续设置保存须与本次任务比较，避免误取消它或抢启实时推理。
     controller.set_model_paths(asr_model.clone(), llm_model.clone());
     let glossary = env::var_os("AOIDOS_GLOSSARY")
@@ -1299,29 +1308,21 @@ fn bind_settings(
 }
 
 fn update_model_summary(window: &ui::EchoMainWindow, models: &ModelManager, locale: Locale) {
-    let summary = models.center_summary(locale);
-    let cuda_status = if summary.cuda_plugin_available {
-        match locale {
-            Locale::En => "CUDA translation backend installed",
-            Locale::ZhHans => "已安装 CUDA 翻译后端",
-            Locale::ZhHant => "已安裝 CUDA 翻譯後端",
-        }
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        match locale {
-            Locale::En => "Optional CUDA translation backend not installed",
-            Locale::ZhHans => "可选 CUDA 翻译后端尚未安装",
-            Locale::ZhHant => "可選 CUDA 翻譯後端尚未安裝",
-        }
-    } else {
-        match locale {
-            Locale::En => "CUDA plugin unavailable on this platform",
-            Locale::ZhHans => "此平台无 CUDA 插件包",
-            Locale::ZhHant => "此平台沒有 CUDA 外掛套件",
-        }
+    let Some(summary) = models.center_summary(locale) else {
+        let checking = match locale {
+            Locale::En => "Checking hardware…",
+            Locale::ZhHans => "正在检测硬件…",
+            Locale::ZhHant => "正在偵測硬體…",
+        };
+        window.set_settings_summary(ui::SettingsSummary {
+            hardware: checking.into(),
+            ..Default::default()
+        });
+        return;
     };
     window.set_settings_summary(ui::SettingsSummary {
         hardware: summary.hardware.into(),
-        backend: format!("{} · {cuda_status}", summary.backend).into(),
+        backend: summary.backend.into(),
         tier: summary.recommendation_tier.into(),
         asr_model: summary.asr_recommendation.into(),
         translation_model: summary.translation_recommendation.into(),
@@ -1345,15 +1346,17 @@ fn save_settings(
     window.set_auto_hide_controls(settings.current.auto_hide);
     apply_locale(window, settings.current.locale);
     update_subtitle_language_settings(window, &settings.current);
-    let current = settings.current.clone();
-    let (asr, llm) = current.model_paths();
-    controller.borrow_mut().apply_live_settings(
-        asr,
-        llm,
-        current.source_language,
-        current.target_language,
-        current.vad_enabled,
-    );
+    if controller.borrow().current_video().is_some() {
+        let current = &settings.current;
+        let (asr, llm) = current.model_paths(controller.borrow().hardware_pending());
+        controller.borrow_mut().apply_live_settings(
+            asr,
+            llm,
+            current.source_language,
+            current.target_language,
+            current.vad_enabled,
+        );
+    }
     let message = match result {
         Ok(()) => "",
         Err(error) => {

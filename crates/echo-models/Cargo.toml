@@ -12,6 +12,7 @@ description = "aoidos-echo 模型管理与离线翻译适配层：显存分级�
 aoidos-platform = { workspace = true, features = ["file-publication"] }
 echo-core = { path = "../echo-core" }
 sha2 = { version = "0.11.3", default-features = false }
+tempfile = "3"
 
 [lints]
 workspace = true
