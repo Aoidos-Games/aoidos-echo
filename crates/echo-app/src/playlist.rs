@@ -90,10 +90,7 @@ impl Playlist {
 
     /// 返回删除的条目是否为当前项。删除当前项后由调用方决定下一次播放。
     pub(crate) fn remove(&mut self, index: usize) -> Option<bool> {
-        if index >= self.entries.len() {
-            return None;
-        }
-        self.entries.remove(index);
+        self.entries.try_remove(index)?;
         let removed_current = self.current == Some(index);
         if removed_current {
             self.clear_selection();
@@ -111,8 +108,11 @@ impl Playlist {
         if from == to || from >= self.entries.len() || to >= self.entries.len() {
             return false;
         }
-        let path = self.entries.remove(from);
-        self.entries.insert(to, path);
+        if from < to {
+            self.entries[from..=to].rotate_left(1);
+        } else {
+            self.entries[to..=from].rotate_right(1);
+        }
         self.current = self.current.map(|current| {
             if current == from {
                 to
@@ -245,7 +245,14 @@ mod tests {
                     playlist.select_path(active.clone());
 
                     assert_eq!(playlist.move_entry(from, to), from != to);
-                    assert_eq!(playlist.entries()[to], entries[from]);
+                    let mut expected = entries.clone();
+                    let moved = expected.remove(from);
+                    expected.insert(to, moved);
+                    assert_eq!(
+                        playlist.entries(),
+                        expected,
+                        "从 {from} 移到 {to} 后的完整顺序"
+                    );
                     assert_eq!(
                         playlist
                             .current()
@@ -270,7 +277,11 @@ mod tests {
         assert_eq!(playlist.neighbor(true), Some(2));
 
         assert!(!playlist.move_entry(0, 3), "超出列表的排序请求无效");
+        assert!(!playlist.move_entry(usize::MAX, 0));
         assert_eq!(playlist.remove(3), None);
+        assert_eq!(playlist.remove(usize::MAX), None);
+        assert_eq!(playlist.current(), Some(1));
+        assert_eq!(playlist.entries(), paths(&["a", "b", "c"]));
         assert_eq!(playlist.remove(0), Some(false));
         assert_eq!(playlist.current(), Some(0));
         assert_eq!(playlist.entries(), paths(&["b", "c"]));

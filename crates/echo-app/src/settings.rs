@@ -354,6 +354,27 @@ struct TrackedProgress {
     speed_bytes_per_second: u64,
 }
 
+/// 真实窗口测试只检验控件与消息，不加载用户设置、不扫描模型目录或运行硬件探测。
+#[cfg(all(test, feature = "gpu-rendering"))]
+pub(crate) fn window_test_state() -> (SettingsState, ModelManager) {
+    let settings = SettingsState {
+        current: AppSettings::default(),
+        saved: AppSettings::default(),
+    };
+    let models = ModelManager {
+        directory: None,
+        hardware: OnceCell::from(echo_models::HardwareProfile {
+            vram_mb: 0,
+            system_ram_mb: 8192,
+            has_vulkan: false,
+            has_metal: false,
+            has_cuda: false,
+        }),
+        ..ModelManager::new()
+    };
+    (settings, models)
+}
+
 impl ModelManager {
     pub fn new() -> Self {
         Self {

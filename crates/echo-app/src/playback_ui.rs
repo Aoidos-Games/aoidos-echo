@@ -128,7 +128,7 @@ pub(crate) fn bind(
                     &window,
                     &osd,
                     "copy",
-                    &UiStrings::for_locale(locale).playback_copied,
+                    &UiStrings::shared(locale).playback_copied,
                 );
             }
         }
