@@ -811,6 +811,28 @@ fn show_playback_error(
     playback_ui::clear_media(window, renderer);
 }
 
+fn full_translation_options(
+    controller: &mut PlayerController,
+    current: &AppSettings,
+    path: PathBuf,
+) -> echo_cli::FullTranslationOptions {
+    let (asr_model, llm_model) = current.model_paths();
+    // 自动档可能刚完成下载。后续设置保存须与本次任务比较，避免误取消它或抢启实时推理。
+    controller.set_model_paths(asr_model.clone(), llm_model.clone());
+    let glossary = env::var_os("AOIDOS_GLOSSARY")
+        .map(PathBuf::from)
+        .or_else(|| glossary::playback_path(&path));
+    echo_cli::FullTranslationOptions {
+        input_video: path,
+        source_language: current.source_language.to_owned(),
+        target_language: current.target_language.to_owned(),
+        asr_model,
+        llm_model,
+        glossary,
+        vad_enabled: current.vad_enabled,
+    }
+}
+
 fn bind_full_translation(
     window: &ui::EchoMainWindow,
     settings: &Rc<RefCell<SettingsState>>,
@@ -854,19 +876,7 @@ fn bind_full_translation(
             }
         };
         let current = settings.borrow().current.clone();
-        let (asr_model, llm_model) = current.model_paths();
-        let glossary = env::var_os("AOIDOS_GLOSSARY")
-            .map(PathBuf::from)
-            .or_else(|| glossary::playback_path(&path));
-        let options = echo_cli::FullTranslationOptions {
-            input_video: path,
-            source_language: current.source_language.to_owned(),
-            target_language: current.target_language.to_owned(),
-            asr_model,
-            llm_model,
-            glossary,
-            vad_enabled: current.vad_enabled,
-        };
+        let options = full_translation_options(&mut controller.borrow_mut(), &current, path);
         window.set_full_translation_running(true);
         let running = FullTranslationNotice::show(
             &window,
@@ -1503,6 +1513,10 @@ mod playback_tick_tests {
         assert_eq!(tick.elapsed_ms(at(2_440), true), 30);
     }
 }
+
+#[cfg(all(test, not(miri)))]
+#[path = "tests/full_translation.rs"]
+mod full_translation_tests;
 
 #[cfg(all(test, feature = "gpu-rendering"))]
 mod desktop_smoke_tests;

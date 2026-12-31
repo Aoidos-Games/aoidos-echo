@@ -494,14 +494,6 @@ struct Translation {
 
 type TranslateWorker = Worker<Translation, Vec<SubtitleSegment>>;
 
-pub(crate) struct LiveSubtitleOptions<'a> {
-    pub(crate) asr_model_override: Option<PathBuf>,
-    pub(crate) llm_model_override: Option<PathBuf>,
-    pub(crate) subtitle_languages: Option<(&'a str, &'a str)>,
-    pub(crate) glossary_path: Option<&'a Path>,
-    pub(crate) vad_enabled: bool,
-}
-
 pub(crate) struct LiveInference {
     asr: Worker<AsrAudioBatch, Vec<AsrSegment>>,
     llm: Option<TranslateWorker>,
@@ -536,26 +528,22 @@ impl LiveInference {
         path: PathBuf,
         generation: u64,
         seek_ms: i64,
-        options: LiveSubtitleOptions<'_>,
+        session: &super::LiveInferenceConfig,
+        glossary_path: Option<&Path>,
     ) -> Result<Self, String> {
         let discovered = WorkerFactory::discover().map_err(|error| error.to_string())?;
         let mut config = discovered.config().clone();
-        // 显式环境变量仍优先于用户设置；未指定环境路径时才采用保存的本地模型。
-        if std::env::var_os("AOIDOS_ASR_MODEL").is_none()
-            && let Some(path) = options.asr_model_override
-        {
-            config.asr.model = path;
+        let settings = &session.settings;
+        if let Some(model) = &settings.asr_model {
+            config.asr.model.clone_from(model);
         }
-        if std::env::var_os("AOIDOS_LLM_MODEL").is_none()
-            && let Some(path) = options.llm_model_override
-        {
-            config.llm.model = path;
+        if let Some(model) = &settings.llm_model {
+            config.llm.model.clone_from(model);
         }
-        if std::env::var_os("AOIDOS_ASR_VAD_MODE").is_none() {
-            config.asr.vad_enabled = options.vad_enabled;
+        if let Some(enabled) = settings.vad_enabled {
+            config.asr.vad_enabled = enabled;
         }
-        let (source, target) = options.subtitle_languages.unwrap_or(("auto", "zh"));
-        if std::env::var_os("AOIDOS_ASR_SOURCE_LANGUAGE").is_none() {
+        if let Some(source) = settings.source_language {
             config.asr.source_language = if source == "auto" {
                 SourceLanguage::Auto
             } else {
@@ -563,7 +551,10 @@ impl LiveInference {
             };
         }
         let factory = WorkerFactory::new(config);
-        if !is_model_available(&factory.config().asr.model) {
+        if !session
+            .asr_available
+            .unwrap_or_else(|| is_model_available(&factory.config().asr.model))
+        {
             return Err(format!(
                 "ASR 模型不可用：{}。视频仍可播放；请在「设置 → 离线 AI」安装并选择语音识别模型，或配置 AOIDOS_ASR_MODEL 后重新打开视频。",
                 factory.config().asr.model.display()
@@ -579,13 +570,12 @@ impl LiveInference {
             .map_err(|error| format!("启动 AI 音频预读失败：{error}"))?;
         let config = factory.config().clone();
         let source_language = config.asr.source_language.as_str().to_owned();
-        let target_language =
-            std::env::var("AOIDOS_TARGET_LANGUAGE").unwrap_or_else(|_| target.to_owned());
+        let target_language = settings.target_language.to_string();
         let glossary_override = std::env::var_os("AOIDOS_GLOSSARY");
         let glossary = glossary_override
             .as_deref()
             .map(Path::new)
-            .or_else(|| options.glossary_path.filter(|path| path.is_file()))
+            .or_else(|| glossary_path.filter(|path| path.is_file()))
             .and_then(|path| load_glossary(path).map_err(|err| eprintln!("{err}")).ok())
             .unwrap_or_default();
         let status = Arc::new(Mutex::new(BTreeMap::new()));
@@ -601,7 +591,10 @@ impl LiveInference {
             AsrSession::backend,
         )
         .map_err(|error| format!("启动 ASR 工作线程失败：{error}"))?;
-        let llm = if is_model_available(&factory.config().llm.model) {
+        let llm = if session
+            .llm_available
+            .unwrap_or_else(|| is_model_available(&factory.config().llm.model))
+        {
             match Worker::start_reported(
                 "echo-translate",
                 "LLM",

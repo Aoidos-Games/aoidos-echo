@@ -24,7 +24,7 @@ use echo_render::{
 
 mod live_inference;
 
-use live_inference::{CacheFlushHandle, LiveInference, LiveSubtitleOptions};
+use live_inference::{CacheFlushHandle, LiveInference};
 
 const VIDEO_SYNC_TOLERANCE_MS: i64 = 20;
 const DEFAULT_LAST_FRAME_DURATION_MS: i64 = 40;
@@ -162,29 +162,43 @@ enum PlaybackCompletion {
     Delivered,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct LiveInferenceConfig {
+/// 桌面偏好经环境覆盖后的值。比较设置时无需访问模型文件。
+#[derive(Debug, PartialEq, Eq)]
+struct LiveSettings {
     asr_model: Option<PathBuf>,
     llm_model: Option<PathBuf>,
-    asr_model_available: bool,
-    llm_model_available: bool,
-    source_language: &'static str,
-    target_language: &'static str,
+    source_language: Option<&'static str>,
+    target_language: Cow<'static, str>,
     vad_enabled: Option<bool>,
+}
+
+/// 会话启动时才探测可用性。没有显式路径时由推理工厂解析推荐模型。
+#[derive(Debug, PartialEq, Eq)]
+struct LiveInferenceConfig {
+    settings: LiveSettings,
+    asr_available: Option<bool>,
+    llm_available: Option<bool>,
+}
+
+impl LiveSettings {
+    fn probe(self) -> LiveInferenceConfig {
+        LiveInferenceConfig {
+            asr_available: self
+                .asr_model
+                .as_deref()
+                .map(echo_inference::is_model_available),
+            llm_available: self
+                .llm_model
+                .as_deref()
+                .map(echo_inference::is_model_available),
+            settings: self,
+        }
+    }
 }
 
 struct FinishingLiveInference {
     subtitle_pts_ms: i64,
     session: LiveInference,
-}
-
-fn live_config_can_restart(
-    changed: bool,
-    media_ready: bool,
-    has_audio: bool,
-    wants_live: bool,
-) -> bool {
-    changed && media_ready && has_audio && wants_live
 }
 
 /// 当前会话可显示的字幕来源。
@@ -351,16 +365,20 @@ impl PlayerController {
         target: &'static str,
         vad_enabled: bool,
     ) -> bool {
-        let previous = self.live_inference_config();
-        self.asr_model_override = asr;
-        self.llm_model_override = llm;
-        self.subtitle_languages = Some((source, target));
+        let previous = self.live_settings();
+        self.set_model_paths(asr, llm);
+        self.set_subtitle_languages(source, target);
         self.vad_enabled = vad_enabled;
-        let changed = previous != self.live_inference_config();
+        let settings = self.live_settings();
+        let changed = previous != settings;
         if changed {
             self.invalidate_full_translation();
         }
-        self.reconfigure_live_inference();
+        // 已尝试过的会话需要感知同路径下载完成。尚未启动或让位给整片翻译时，
+        // 只有真正的设置变化才允许抢占当前任务。
+        if changed || self.last_live_config.is_some() {
+            self.reconfigure_live_inference(settings);
+        }
         changed
     }
 
@@ -386,6 +404,7 @@ impl PlayerController {
         self.invalidate_full_translation();
         self.retire_live_inference();
         self.retire_finishing_live_inference();
+        self.last_live_config = None;
         self.inference_status = None;
         Ok((self.full_translation_epoch, path))
     }
@@ -428,42 +447,29 @@ impl PlayerController {
         true
     }
 
-    fn live_inference_config(&self) -> LiveInferenceConfig {
-        let (source_language, target_language) = self.subtitle_languages.unwrap_or(("auto", "zh"));
-        LiveInferenceConfig {
-            asr_model_available: self
-                .asr_model_override
-                .as_deref()
-                .is_some_and(echo_inference::is_model_available),
-            llm_model_available: self
-                .llm_model_override
-                .as_deref()
-                .is_some_and(echo_inference::is_model_available),
-            asr_model: std::env::var_os("AOIDOS_ASR_MODEL")
+    fn live_settings(&self) -> LiveSettings {
+        let (source, target) = self.subtitle_languages.unwrap_or(("auto", "zh"));
+        let model = |name, selected: &Option<PathBuf>| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .or_else(|| selected.clone())
+        };
+        LiveSettings {
+            asr_model: model("AOIDOS_ASR_MODEL", &self.asr_model_override),
+            llm_model: model("AOIDOS_LLM_MODEL", &self.llm_model_override),
+            // 工厂已处理显式指定的源语言和 VAD 模式，桌面只提供未覆盖的值。
+            source_language: std::env::var_os("AOIDOS_ASR_SOURCE_LANGUAGE")
                 .is_none()
-                .then(|| self.asr_model_override.clone())
-                .flatten(),
-            llm_model: std::env::var_os("AOIDOS_LLM_MODEL")
-                .is_none()
-                .then(|| self.llm_model_override.clone())
-                .flatten(),
-            source_language: if std::env::var_os("AOIDOS_ASR_SOURCE_LANGUAGE").is_some() {
-                "environment"
-            } else {
-                source_language
-            },
-            target_language: if std::env::var_os("AOIDOS_TARGET_LANGUAGE").is_some() {
-                "environment"
-            } else {
-                target_language
-            },
+                .then_some(source),
+            target_language: std::env::var("AOIDOS_TARGET_LANGUAGE")
+                .map_or(Cow::Borrowed(target), Cow::Owned),
             vad_enabled: std::env::var_os("AOIDOS_ASR_VAD_MODE")
                 .is_none()
                 .then_some(self.vad_enabled),
         }
     }
 
-    fn reconfigure_live_inference(&mut self) {
+    fn reconfigure_live_inference(&mut self, settings: LiveSettings) {
         if self.finishing_live_inference.is_some() {
             self.last_live_config = None;
             return;
@@ -471,12 +477,12 @@ impl PlayerController {
         let Some(pipe) = &self.pipeline else {
             return;
         };
-        let media_ready = !pipe.is_opening();
-        let has_audio = !pipe.info().audio_streams.is_empty();
-        let wants_live = self.wants_live_subtitles();
-        let config = self.live_inference_config();
-        let changed = self.last_live_config.as_ref() != Some(&config);
-        if !live_config_can_restart(changed, media_ready, has_audio, wants_live) {
+        if pipe.is_opening() || pipe.info().audio_streams.is_empty() || !self.wants_live_subtitles()
+        {
+            return;
+        }
+        let config = settings.probe();
+        if self.last_live_config.as_ref() == Some(&config) {
             return;
         }
         let Some(path) = self.current_video.clone() else {
@@ -486,8 +492,7 @@ impl PlayerController {
         self.retire_live_inference();
         self.inference_status = None;
         self.reset_subtitles(self.clock.generation());
-        self.last_live_config = Some(config);
-        self.start_live_subtitles(&path);
+        self.start_live_session(&path, config);
     }
 
     /// 即使暂停，也需要接收打开结果或呈现 Seek 后的首帧。
@@ -535,7 +540,7 @@ impl PlayerController {
             return;
         }
         self.retire_finishing_live_inference();
-        self.reconfigure_live_inference();
+        self.reconfigure_live_inference(self.live_settings());
     }
 
     pub fn open_video(&mut self, path: PathBuf) {
@@ -646,22 +651,22 @@ impl PlayerController {
         if self.finishing_live_inference.is_some() {
             return;
         }
-        self.last_live_config = Some(self.live_inference_config());
+        self.start_live_session(path, self.live_settings().probe());
+    }
+
+    fn start_live_session(&mut self, path: &Path, config: LiveInferenceConfig) {
         match LiveInference::discover(
             path.to_path_buf(),
             self.clock.generation(),
             inference_seek_target(self.clock.pts_ms(), self.subtitle_offset_ms),
-            LiveSubtitleOptions {
-                asr_model_override: self.asr_model_override.clone(),
-                llm_model_override: self.llm_model_override.clone(),
-                subtitle_languages: self.subtitle_languages,
-                glossary_path: self.glossary_path.as_deref(),
-                vad_enabled: self.vad_enabled,
-            },
+            &config,
+            self.glossary_path.as_deref(),
         ) {
             Ok(inference) => self.live_inference = Some(inference),
             Err(error) => self.inference_status = Some(format!("实时字幕不可用：{error}")),
         }
+        // 失败也记录本次尝试，保存无关偏好时不重复启动缺失的模型。
+        self.last_live_config = Some(config);
     }
 
     /// 当前字幕来源是否需要实时识别。
@@ -1646,6 +1651,12 @@ fn queue_timed_audio(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(miri))]
+    mod isolated;
+    mod live_settings;
+    #[cfg(all(feature = "native-media", not(miri)))]
+    mod native_subtitles;
+
     use std::{cell::Cell, rc::Rc};
 
     use aoidos_media::{DemuxRole, MediaDecoder, MediaInfo, Pts};
@@ -1775,258 +1786,6 @@ mod tests {
         assert_eq!(recovery.wait_ms, None);
         assert!(!recovery.exhausted);
         assert!(!recovery.retry_due(10_000));
-    }
-
-    #[test]
-    fn live_setting_changes_preserve_playback_clock_and_only_allow_ready_live_sessions() {
-        let mut player = PlayerController::new();
-        player.clock.play();
-        player.clock.seek(4_321);
-        player.clock.pause();
-        player.clock.set_playback_rate(1.5);
-        let generation = player.clock.generation();
-
-        player.apply_live_settings(None, None, "ja", "en", false);
-
-        assert_eq!(player.pts_ms(), 4_321, "更新配置不能 seek 播放时钟");
-        assert_eq!(
-            player.clock.generation(),
-            generation,
-            "更新配置不能改变播放代际"
-        );
-        assert_eq!(
-            player.state(),
-            PlaybackState::Paused,
-            "更新配置不能改变播放状态"
-        );
-        assert_eq!(player.playback_rate(), 1.5, "更新配置不能改变播放速度");
-        assert!(player.live_inference.is_none(), "未打开媒体时不启动 Worker");
-        assert!(player.last_live_config.is_none());
-
-        assert!(live_config_can_restart(true, true, true, true));
-        assert!(
-            !live_config_can_restart(false, true, true, true),
-            "配置未变化时不重启"
-        );
-        assert!(
-            !live_config_can_restart(true, false, true, true),
-            "媒体打开中不启动 Worker"
-        );
-        assert!(
-            !live_config_can_restart(true, true, false, true),
-            "无音轨不启动 Worker"
-        );
-        assert!(
-            !live_config_can_restart(true, true, true, false),
-            "外部或关闭字幕不启动 Worker"
-        );
-
-        let unavailable = LiveInferenceConfig {
-            asr_model: Some(PathBuf::from("recommended-asr.gguf")),
-            llm_model: Some(PathBuf::from("recommended-llm.gguf")),
-            asr_model_available: false,
-            llm_model_available: false,
-            source_language: "auto",
-            target_language: "zh",
-            vad_enabled: Some(true),
-        };
-        let mut installed = unavailable.clone();
-        installed.asr_model_available = true;
-        assert_ne!(
-            unavailable, installed,
-            "相同推荐路径从缺失变为已安装也必须使推理身份变化"
-        );
-    }
-
-    #[test]
-    fn full_translation_replaces_progressive_subtitles_survives_seek_and_rejects_stale_results()
-    -> Result<(), String> {
-        let mut player = PlayerController::new();
-        player.current_video = Some(PathBuf::from("full-translation.mkv"));
-        player.pipeline = Some(PlaybackPipeline::from_decoders(
-            Box::new(echo_media::SyntheticMediaDecoder::new(
-                DemuxRole::Playback,
-                2,
-                2,
-                3_000,
-            )),
-            None,
-            DualDemuxConfig::default(),
-        ));
-        player.subtitle_track = SubtitleTrack::Live;
-        player.clock.play();
-        player.clock.advance_to(1_000);
-        let generation = player.clock.generation();
-        assert!(player.push_subtitle(SubtitleSegment {
-            start_ms: 900,
-            end_ms: 1_100,
-            source_text: "progressive".into(),
-            translated_text: None,
-            generation,
-        }));
-
-        let (epoch, path) = player.begin_full_translation()?;
-        assert_eq!(path, PathBuf::from("full-translation.mkv"));
-        assert!(player.live_inference.is_none());
-        assert_eq!(player.pts_ms(), 1_000, "启动后台任务不能 seek");
-        assert_eq!(
-            player.state(),
-            PlaybackState::Playing,
-            "启动后台任务不能暂停"
-        );
-        assert_eq!(player.active_subtitles()[0].source_text, "progressive");
-
-        assert!(player.apply_full_translation(
-            epoch,
-            vec![SubtitleSegment {
-                start_ms: 500,
-                end_ms: 1_500,
-                source_text: "whole-film".into(),
-                translated_text: Some("整片字幕".into()),
-                generation,
-            }],
-        ));
-        assert_eq!(player.subtitle_track(), SubtitleTrack::FullTranslation);
-        let displayed = player.active_subtitles();
-        assert_eq!(displayed.len(), 1, "完整结果替换渐进字幕");
-        assert_eq!(displayed[0].source_text, "whole-film");
-        assert_eq!(displayed[0].translated_text.as_deref(), Some("整片字幕"));
-
-        player.seek_ms(750);
-        let displayed_after_seek = player.active_subtitles();
-        assert_eq!(
-            displayed_after_seek.len(),
-            1,
-            "Seek 后完整字幕仍在当前时间轴显示"
-        );
-        assert_eq!(displayed_after_seek[0].source_text, "whole-film");
-
-        let stale_epoch = player.full_translation_epoch();
-        player.select_subtitle_track(SubtitleTrack::Off);
-        assert!(!player.apply_full_translation(
-            stale_epoch,
-            vec![SubtitleSegment {
-                start_ms: 0,
-                end_ms: 2_000,
-                source_text: "stale".into(),
-                translated_text: None,
-                generation,
-            }],
-        ));
-        assert_eq!(player.subtitle_track(), SubtitleTrack::Off);
-        Ok(())
-    }
-
-    #[test]
-    fn changing_to_live_subtitles_expires_a_pending_full_translation() -> Result<(), String> {
-        for starting_track in [SubtitleTrack::Off, SubtitleTrack::ExternalSrt] {
-            let mut player = PlayerController::new();
-            player.current_video = Some(PathBuf::from("cancel-full-translation.mkv"));
-            player.pipeline = Some(PlaybackPipeline::from_decoders(
-                Box::new(echo_media::SyntheticMediaDecoder::new(
-                    DemuxRole::Playback,
-                    2,
-                    2,
-                    3_000,
-                )),
-                None,
-                DualDemuxConfig::default(),
-            ));
-            player.subtitle_track = starting_track;
-            player.asr_model_override = Some(PathBuf::from(
-                "/non-existent-full-translation-test-model.gguf",
-            ));
-            if starting_track == SubtitleTrack::ExternalSrt {
-                player.file_subtitles.push(SubtitleSegment {
-                    start_ms: 0,
-                    end_ms: 1_000,
-                    source_text: "外部字幕".into(),
-                    translated_text: None,
-                    generation: player.clock.generation(),
-                });
-            }
-
-            let (pending_epoch, _) = player.begin_full_translation()?;
-            player.select_subtitle_track(SubtitleTrack::Live);
-            assert_ne!(
-                player.full_translation_epoch(),
-                pending_epoch,
-                "切换到 Live 必须使挂起的整片结果过期"
-            );
-            assert_eq!(player.subtitle_track(), SubtitleTrack::Live);
-            assert!(
-                !player.apply_full_translation(
-                    pending_epoch,
-                    vec![SubtitleSegment {
-                        start_ms: 0,
-                        end_ms: 2_000,
-                        source_text: "过期整片结果".into(),
-                        translated_text: Some("stale".into()),
-                        generation: player.clock.generation(),
-                    }],
-                ),
-                "用户改选 Live 后不得应用旧批次结果"
-            );
-            assert!(player.full_translation_subtitles.is_empty());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn switching_between_live_and_automatic_resumes_live_after_batch_retirement()
-    -> Result<(), String> {
-        let mut player = PlayerController::new();
-        player.current_video = Some(PathBuf::from("resume-live-after-batch.mkv"));
-        player.pipeline = Some(PlaybackPipeline::from_decoders(
-            Box::new(echo_media::SyntheticMediaDecoder::new(
-                DemuxRole::Playback,
-                2,
-                2,
-                3_000,
-            )),
-            None,
-            DualDemuxConfig::default(),
-        ));
-        player.subtitle_track = SubtitleTrack::Live;
-        player.asr_model_override = Some(PathBuf::from(
-            "/non-existent-full-translation-test-model.gguf",
-        ));
-
-        let (pending_epoch, _) = player.begin_full_translation()?;
-        player.select_subtitle_track(SubtitleTrack::Automatic);
-
-        assert_ne!(player.full_translation_epoch(), pending_epoch);
-        assert_eq!(player.subtitle_track(), SubtitleTrack::Automatic);
-        assert!(
-            player.last_live_config.is_some(),
-            "Automatic 与 Live 同为实时来源时，已退休的 Worker 也要从当前位置重新启动"
-        );
-        assert!(!player.apply_full_translation(
-            pending_epoch,
-            vec![SubtitleSegment {
-                start_ms: 0,
-                end_ms: 2_000,
-                source_text: "过期整片结果".into(),
-                translated_text: Some("stale".into()),
-                generation: player.clock.generation(),
-            }],
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn model_path_overrides_are_retained_for_later_video_opens() {
-        let mut player = PlayerController::new();
-        let asr = PathBuf::from("models/asr.gguf");
-        let llm = PathBuf::from("models/llm.gguf");
-        player.set_model_paths(Some(asr.clone()), Some(llm.clone()));
-
-        assert_eq!(player.asr_model_override, Some(asr));
-        assert_eq!(player.llm_model_override, Some(llm));
-
-        player.set_model_paths(None, None);
-        assert_eq!(player.asr_model_override, None);
-        assert_eq!(player.llm_model_override, None);
     }
 
     #[test]
@@ -2567,41 +2326,6 @@ mod tests {
             assert_eq!(player.state(), PlaybackState::Paused);
             assert_eq!(player.pts_ms(), 250);
             assert!(!player.needs_playback_preview());
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "native-media")]
-    #[test]
-    #[ignore = "需要原生 SDK、已安装模型和 AOIDOS_SMOKE_MEDIA 指定的音视频样片"]
-    fn native_live_subtitles_recover_after_seeks() -> Result<(), Box<dyn std::error::Error>> {
-        use std::time::{Duration, Instant};
-
-        let path = std::env::var_os("AOIDOS_SMOKE_MEDIA")
-            .map(PathBuf::from)
-            .ok_or("缺少 AOIDOS_SMOKE_MEDIA")?;
-        let mut player = PlayerController::new();
-        player.enable_background_decode();
-        player.open_video(path);
-        player.toggle_play_pause();
-        player.seek_ms(1_000);
-        player.seek_ms(7_000);
-        let generation = player.seek_ms(4_000);
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let _ = player.step_playback_with(0, 320, 180, |_, _, _| Ok(()))?;
-            if player.active_subtitles().iter().any(|subtitle| {
-                subtitle.generation == generation && subtitle.translated_text.is_some()
-            }) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "连续 Seek 后 15 秒内应显示新代际双语字幕（状态：{:?}，PTS：{}）",
-                player.inference_status(),
-                player.pts_ms(),
-            );
-            std::thread::sleep(Duration::from_millis(10));
         }
         Ok(())
     }
