@@ -1,8 +1,9 @@
 //! 构建并准备可发布的 GUI 与独立 CLI staging 目录。
 
+mod licenses;
 mod recovery;
 
-use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -69,34 +70,23 @@ pub(crate) fn run(project: &Project, args: &[String]) -> Result {
     }
     let media_lib = sdk_root.join(format!("aoidos-sdk-media-{}/lib", target.as_str()));
     let profile = project.root().join("target/release");
-    let mut build_gui = project.cargo();
-    build_gui.args([
-        "build",
-        "--locked",
-        "--release",
-        "-p",
-        "echo-app",
-        "--features",
-        "native-media",
-    ]);
-    build_gui
-        .env("AOIDOS_SDK_DIR", &sdk_root)
-        .env("AOIDOS_SDK_MEDIA_LIB_DIR", &media_lib);
-    command::run(&mut build_gui)?;
-    let mut build_cli = project.cargo();
-    build_cli.args([
-        "build",
-        "--locked",
-        "--release",
-        "-p",
-        "echo-cli-bin",
-        "--features",
-        "native-media",
-    ]);
-    build_cli
-        .env("AOIDOS_SDK_DIR", &sdk_root)
-        .env("AOIDOS_SDK_MEDIA_LIB_DIR", &media_lib);
-    command::run(&mut build_cli)?;
+    // 分别构建以保持无头入口的 feature 隔离。
+    for package in ["echo-app", "echo-cli-bin"] {
+        let mut build = project.cargo();
+        build
+            .args([
+                "build",
+                "--locked",
+                "--release",
+                "-p",
+                package,
+                "--features",
+                "native-media",
+            ])
+            .env("AOIDOS_SDK_DIR", &sdk_root)
+            .env("AOIDOS_SDK_MEDIA_LIB_DIR", &media_lib);
+        command::run(&mut build)?;
+    }
     let parent = out_dir
         .parent()
         .ok_or("package output must have a parent directory")?;
@@ -105,54 +95,56 @@ pub(crate) fn run(project: &Project, args: &[String]) -> Result {
     let stage = &staging.path().join("next");
     let gui = stage.join("aoidos-echo");
     let cli = stage.join("aoidos-echo-cli");
-    // 已校验目标与宿主一致，构建产物和启动器统一使用宿主的可执行文件后缀。
-    let launchers = [(&gui, "aoidos-echo"), (&cli, "aoidos-echo-cli")];
-    for (package, name) in launchers {
+    // 在写入任何入口程序前只组装一次公共运行时和许可证，避免 CLI 混入 GUI 可执行文件。
+    prepare_runtime(project.root(), &sdk_root, target, &gui)?;
+    copy_tree(&gui, &cli)?;
+    let finish = |package: &Path, name: &str| -> Result {
         let bin = package.join("bin");
         fs::create_dir_all(&bin)?;
         copy_file(
             &profile.join(executable_name(name)),
             &bin.join(executable_name(&format!("{name}-real"))),
         )?;
-    }
-
-    // GUI 与独立 CLI 都包含动态媒体库和两个 Sidecar，以便 CLI 也能执行离线推理。
-    let gui_sdk = gui.join("sdk");
-    let cli_sdk = cli.join("sdk");
-    fs::create_dir_all(&gui_sdk)?;
-    fs::create_dir_all(&cli_sdk)?;
-    copy_sdk_package(&sdk_root, target, "media", &gui_sdk)?;
-    copy_sdk_package(&sdk_root, target, "media", &cli_sdk)?;
-    for package in ["asr-worker", "llm-worker"] {
-        copy_sdk_package(&sdk_root, target, package, &gui_sdk)?;
-        copy_sdk_package(&sdk_root, target, package, &cli_sdk)?;
-    }
-    if target == SdkTarget::WinX64 {
-        let gui_media = gui_sdk.join(format!("aoidos-sdk-media-{}/bin", target.as_str()));
-        let cli_media = cli_sdk.join(format!("aoidos-sdk-media-{}/bin", target.as_str()));
-        copy_tree(&gui_media, &gui.join("bin"))?;
-        copy_tree(&cli_media, &cli.join("bin"))?;
-    }
-    copy_licenses(project.root(), &sdk_root, target, &gui)?;
-    copy_licenses(project.root(), &sdk_root, target, &cli)?;
-    if target == SdkTarget::WinX64 {
-        for package in [&gui, &cli] {
-            fs::write(
-                package.join("WINDOWS_RUNTIME.md"),
-                "# Windows runtime requirement\n\nThe x64 desktop and CLI packages require the Microsoft Visual C++ 2015–2022 Redistributable (x64) for MSVC runtime DLLs. Install it from Microsoft's official page: https://aka.ms/vs/17/release/vc_redist.x64.exe\n",
-            )?;
-        }
-    }
-    copy_cargo_licenses(project.root(), &gui)?;
-    copy_cargo_licenses(project.root(), &cli)?;
-    for (package, name) in launchers {
-        write_launcher(package, name, target)?;
+        write_launcher(package, name, target, staging.path())?;
         smoke_command(&package.join(executable_name(name)), "--version")?;
-        smoke_workers(package, target)?;
-        write_checksums(package, target)?;
-    }
-    let gui_bytes = tree_bytes(&gui)?;
-    let cli_bytes = tree_bytes(&cli)?;
+        smoke_workers(package, target)
+    };
+    finish(&gui, "aoidos-echo")?;
+    // GUI 文件已定型。后台只读这棵树并生成清单，主线程继续准备独立 CLI。
+    finish_and_publish(
+        stage,
+        &out_dir,
+        || write_checksums(&gui, target),
+        || {
+            finish(&cli, "aoidos-echo-cli")?;
+            write_checksums(&cli, target)
+        },
+    )
+}
+
+fn finish_and_publish(
+    stage: &Path,
+    out_dir: &Path,
+    gui: impl FnOnce() -> Result<u64> + Send,
+    cli: impl FnOnce() -> Result<u64>,
+) -> Result {
+    let (gui_bytes, cli_bytes) = std::thread::scope(|scope| -> Result<_> {
+        let thread = std::thread::Builder::new()
+            .name("echo-package-checksums".into())
+            .spawn_scoped(scope, || {
+                gui().map_err(|error| format!("生成桌面清单失败：{error}"))
+            })?;
+        let cli = cli();
+        let gui = thread
+            .join()
+            .unwrap_or_else(|_| Err("桌面清单线程异常退出".into()));
+        // 两侧都出错时保留桌面诊断，并把 CLI 的自检退出码交回主线程。
+        if let (Err(error), Err(_)) = (&gui, &cli) {
+            eprintln!("{error}");
+        }
+        let cli_bytes = cli?;
+        Ok((gui?, cli_bytes))
+    })?;
     println!(
         "Uncompressed staging size: GUI {:.1} MiB, CLI {:.1} MiB (release workflow checks compressed artifacts)",
         gui_bytes as f64 / (1024.0 * 1024.0),
@@ -160,13 +152,29 @@ pub(crate) fn run(project: &Project, args: &[String]) -> Result {
     );
     fs::write(stage.join(PACKAGE_MARKER), MARKER_CONTENT)?;
     // 构建可能耗时较长，在发布前再次核对目录归属。
-    publish_package(stage, &out_dir)?;
+    publish_package(stage, out_dir)?;
     println!(
         "Prepared {} and {}",
         out_dir.join("aoidos-echo").display(),
         out_dir.join("aoidos-echo-cli").display()
     );
     Ok(())
+}
+
+fn prepare_runtime(root: &Path, sdk_root: &Path, target: SdkTarget, package: &Path) -> Result {
+    let sdk = package.join("sdk");
+    for component in SDK_PACKAGES {
+        copy_sdk_package(sdk_root, target, component, &sdk)?;
+    }
+    if target == SdkTarget::WinX64 {
+        let media = sdk.join(format!("aoidos-sdk-media-{}/bin", target.as_str()));
+        copy_tree(&media, &package.join("bin"))?;
+        fs::write(
+            package.join("WINDOWS_RUNTIME.md"),
+            "# Windows runtime requirement\n\nThe x64 desktop and CLI packages require the Microsoft Visual C++ 2015–2022 Redistributable (x64) for MSVC runtime DLLs. Install it from Microsoft's official page: https://aka.ms/vs/17/release/vc_redist.x64.exe\n",
+        )?;
+    }
+    licenses::collect(root, package, target)
 }
 
 fn check_output(path: &Path) -> Result {
@@ -251,12 +259,12 @@ fn copy_tree(source: &Path, destination: &Path) -> Result {
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let target = destination.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            fs::create_dir_all(&target)?;
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
             copy_tree(&entry.path(), &target)?;
-        } else if entry.file_type()?.is_file() {
+        } else if ty.is_file() {
             copy_file(&entry.path(), &target)?;
-        } else if entry.file_type()?.is_symlink() {
+        } else if ty.is_symlink() {
             let link = fs::read_link(entry.path())?;
             #[cfg(unix)]
             std::os::unix::fs::symlink(&link, &target)?;
@@ -270,183 +278,14 @@ fn copy_tree(source: &Path, destination: &Path) -> Result {
     Ok(())
 }
 
-fn copy_licenses(root: &Path, sdk_root: &Path, target: SdkTarget, destination: &Path) -> Result {
-    let licenses = destination.join("THIRD_PARTY_LICENSES");
-    fs::create_dir_all(&licenses)?;
-    copy_file(&root.join("LICENSE"), &destination.join("LICENSE"))?;
-    copy_file(
-        &root.join("LICENSE"),
-        &licenses.join("aoidos-echo-GPL-3.0-only.txt"),
-    )?;
-    for package in SDK_PACKAGES {
-        let source = sdk_root.join(format!("aoidos-sdk-{package}-{}", target.as_str()));
-        for candidate in [source.join("LICENSE"), source.join("THIRD_PARTY_LICENSES")] {
-            if candidate.is_dir() {
-                let dest = licenses.join(format!("aoidos-sdk-{package}"));
-                fs::create_dir_all(&dest)?;
-                copy_tree(&candidate, &dest)?;
-            } else if candidate.is_file() {
-                copy_file(
-                    &candidate,
-                    &licenses.join(format!("aoidos-sdk-{package}-LICENSE.txt")),
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn copy_cargo_licenses(root: &Path, destination: &Path) -> Result {
-    let cargo_home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
-        .or_else(|| std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".cargo")))
-        .ok_or("cannot locate Cargo home for dependency license collection")?;
-    let sources = cargo_home.join("registry/src");
-    if !sources.is_dir() {
-        return Err(format!(
-            "Cargo registry source cache is missing: {}",
-            sources.display()
-        )
-        .into());
-    }
-    let lock: toml::Value = toml::from_str(&fs::read_to_string(root.join("Cargo.lock"))?)?;
-    let packages = lock
-        .get("package")
-        .and_then(toml::Value::as_array)
-        .ok_or("Cargo.lock has no package list")?;
-    let license_root = destination.join("THIRD_PARTY_LICENSES/rust");
-    fs::create_dir_all(&license_root)?;
-    let mut copied = 0_u32;
-    let mut git_repositories = BTreeSet::new();
-    for package in packages {
-        if let Some(source) = package.get("source").and_then(toml::Value::as_str)
-            && let Some(source) = source.strip_prefix("git+")
-        {
-            let (repo, commit) = source
-                .split_once('#')
-                .ok_or("git dependency has no locked commit")?;
-            let repo = repo.split('?').next().unwrap_or(repo);
-            let repo = repo
-                .rsplit('/')
-                .next()
-                .unwrap_or(repo)
-                .trim_end_matches(".git");
-            git_repositories.insert((repo.to_owned(), commit.to_owned()));
-        }
-        let Some(name) = package.get("name").and_then(toml::Value::as_str) else {
-            continue;
-        };
-        let Some(version) = package.get("version").and_then(toml::Value::as_str) else {
-            continue;
-        };
-        let directory = format!("{name}-{version}");
-        for registry in fs::read_dir(&sources)? {
-            let source = registry?.path().join(&directory);
-            if source.is_dir() {
-                let mut licenses = Vec::new();
-                collect_license_files(&source, &mut licenses)?;
-                licenses.sort();
-                for license in licenses {
-                    let metadata = fs::metadata(&license)?;
-                    if metadata.len() == 0 || metadata.len() > 1_000_000 {
-                        continue;
-                    }
-                    let dest = license_root
-                        .join(&directory)
-                        .join(license.strip_prefix(&source)?);
-                    fs::create_dir_all(dest.parent().ok_or("invalid license destination")?)?;
-                    copy_file(&license, &dest)?;
-                    copied += 1;
-                }
-                break;
-            }
-        }
-    }
-    for (repo, commit) in git_repositories {
-        let checkout_root = cargo_home.join("git/checkouts");
-        let mut found = None;
-        for checkout in fs::read_dir(&checkout_root)? {
-            let checkout = checkout?.path();
-            if !checkout
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(&format!("{repo}-")))
-            {
-                continue;
-            }
-            for revision in fs::read_dir(&checkout)? {
-                let revision = revision?;
-                let candidate = revision.path().join("LICENSE");
-                if commit.starts_with(revision.file_name().to_string_lossy().as_ref())
-                    && candidate.is_file()
-                {
-                    found = Some(candidate);
-                    break;
-                }
-            }
-            if found.is_some() {
-                break;
-            }
-        }
-        let license = found.ok_or_else(|| {
-            format!("missing checked-out git dependency license: {repo}@{commit}")
-        })?;
-        copy_file(
-            &license,
-            &license_root.join(format!("git-{repo}-{commit}-LICENSE")),
-        )?;
-        copied += 1;
-    }
-    if copied == 0 {
-        return Err("no Cargo dependency license texts were found in the registry cache".into());
-    }
-    Ok(())
-}
-
-fn collect_license_files(directory: &Path, files: &mut Vec<PathBuf>) -> Result {
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            if entry.file_name() != "target" {
-                collect_license_files(&path, files)?;
-            }
-        } else if entry.file_type()?.is_file() {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if name == "license"
-                || name.starts_with("license.")
-                || name.starts_with("license-")
-                || name == "copying"
-                || name.starts_with("copying.")
-                || name == "notice"
-                || name.starts_with("notice.")
-            {
-                files.push(path);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn tree_bytes(directory: &Path) -> Result<u64> {
-    let mut total = 0_u64;
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let metadata = fs::symlink_metadata(entry.path())?;
-        if metadata.file_type().is_dir() {
-            total = total.saturating_add(tree_bytes(&entry.path())?);
-        } else {
-            total = total.saturating_add(metadata.len());
-        }
-    }
-    Ok(total)
-}
-
-fn write_launcher(directory: &Path, name: &str, target: SdkTarget) -> Result {
+fn write_launcher(directory: &Path, name: &str, target: SdkTarget, scratch: &Path) -> Result {
     let launcher = directory.join(executable_name(name));
     let target_name = executable_name(&format!("{name}-real"));
     if target == SdkTarget::WinX64 {
-        let wrapper_source = directory.join("aoidos_launcher.rs");
+        // rustc 可能同时写入 PDB。只将独立启动器移入发行树，避免分发临时源文件和符号。
+        let build = Staging::create(scratch, "launcher")?;
+        let wrapper_source = build.path().join("aoidos_launcher.rs");
+        let compiled = build.path().join(executable_name(name));
         let subsystem = if name == "aoidos-echo" {
             "#![windows_subsystem = \"windows\"]\n"
         } else {
@@ -486,14 +325,21 @@ fn main() {{
             target = target.as_str()
         );
         fs::write(&wrapper_source, source)?;
-        let result = command::run(
+        command::run(
             Command::new("rustc")
-                .args(["--edition=2024", "-C", "opt-level=2", "-o"])
-                .arg(&launcher)
+                .args([
+                    "--edition=2024",
+                    "-C",
+                    "opt-level=2",
+                    "-C",
+                    "strip=debuginfo",
+                    "-o",
+                ])
+                .arg(&compiled)
                 .arg(&wrapper_source),
-        );
-        let _ = fs::remove_file(&wrapper_source);
-        return result;
+        )?;
+        fs::rename(compiled, launcher)?;
+        return Ok(());
     }
     let media = format!("$ROOT/sdk/aoidos-sdk-media-{}/lib", target.as_str());
     let body = format!(
@@ -504,37 +350,49 @@ fn main() {{
     Ok(())
 }
 
-fn write_checksums(root: &Path, target: SdkTarget) -> Result {
+// 收集路径时同时统计源文件体积。根目录的两份元数据按本次写入的实际长度计入。
+fn write_checksums(root: &Path, target: SdkTarget) -> Result<u64> {
     let mut files = Vec::new();
-    collect_files(root, &mut files)?;
-    files.sort();
+    let size = collect_files(root, root, &mut files)?;
+    files.sort_unstable();
     let mut lines = String::new();
     for path in files {
         let hash = sha256_file(&path)?;
         let relative = display_portable_path(path.strip_prefix(root)?);
-        lines.push_str(&format!("{hash}  {relative}\n"));
+        writeln!(&mut lines, "{hash}  {relative}")?;
     }
-    fs::write(root.join("SHA256SUMS"), lines)?;
-    fs::write(
-        root.join("PACKAGE_TARGET"),
-        format!("{}\n", target.as_str()),
-    )?;
-    Ok(())
+    let platform = format!("{}\n", target.as_str());
+    fs::write(root.join("SHA256SUMS"), &lines)?;
+    fs::write(root.join("PACKAGE_TARGET"), &platform)?;
+    Ok(size
+        .saturating_add(lines.len() as u64)
+        .saturating_add(platform.len() as u64))
 }
 
-fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result {
+fn collect_files(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<u64> {
+    let mut size = 0_u64;
     for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect_files(&path, files)?;
-        } else if path
-            .file_name()
-            .is_some_and(|n| n != "SHA256SUMS" && n != "PACKAGE_TARGET")
+        let entry = entry?;
+        let path = entry.path();
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            size = size.saturating_add(collect_files(root, &path, files)?);
+        } else if dir != root
+            || (entry.file_name() != "SHA256SUMS" && entry.file_name() != "PACKAGE_TARGET")
         {
+            size = size.saturating_add(meta.len());
+            // 只接受能随包迁移的文件链接，拒绝目录链接、断链与包外目标。
+            if meta.is_symlink()
+                && (path.read_link()?.is_absolute()
+                    || !path.is_file()
+                    || !path.canonicalize()?.starts_with(root.canonicalize()?))
+            {
+                return Err(format!("发行包包含不支持的符号链接：{}", path.display()).into());
+            }
             files.push(path);
         }
     }
-    Ok(())
+    Ok(size)
 }
 
 #[cfg(all(test, not(miri)))]
@@ -553,14 +411,17 @@ mod tests {
         fs::write(root.join("SHA256SUMS"), "old")?;
         fs::write(root.join("PACKAGE_TARGET"), "old")?;
         let target = SdkTarget::LinuxX64;
-        write_checksums(root, target)?;
+        let bytes = write_checksums(root, target)?;
+        let expected_list = format!("{}  bin/{name}\n", sha256_file(&binary)?);
+        let expected_target = format!("{}\n", target.as_str());
         assert_eq!(
-            fs::read_to_string(root.join("SHA256SUMS"))?,
-            format!("{}  bin/{name}\n", sha256_file(&binary)?)
+            bytes,
+            (3 + expected_list.len() + expected_target.len()) as u64
         );
+        assert_eq!(fs::read_to_string(root.join("SHA256SUMS"))?, expected_list);
         assert_eq!(
             fs::read_to_string(root.join("PACKAGE_TARGET"))?,
-            format!("{}\n", target.as_str())
+            expected_target
         );
         Ok(())
     }
@@ -571,13 +432,122 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let temp = Staging::create(&std::env::temp_dir(), "echo-launcher")?;
         let target = SdkTarget::LinuxX64;
-        write_launcher(temp.path(), "aoidos-echo-cli", target)?;
+        write_launcher(temp.path(), "aoidos-echo-cli", target, temp.path())?;
         let launcher = temp.path().join("aoidos-echo-cli");
         assert_eq!(fs::metadata(&launcher)?.permissions().mode() & 0o777, 0o755);
         assert!(
             fs::read_to_string(&launcher)?
                 .contains(r#"exec "$ROOT/bin/aoidos-echo-cli-real" "$@""#)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_tree_has_independent_files_and_keeps_nested_manifests() -> Result {
+        let temp = Staging::create(&std::env::temp_dir(), "echo-runtime")?;
+        let gui = temp.path().join("gui");
+        let cli = temp.path().join("cli");
+        fs::create_dir_all(gui.join("sdk"))?;
+        fs::write(gui.join("sdk/SHA256SUMS"), "sdk")?;
+        copy_tree(&gui, &cli)?;
+        fs::write(gui.join("sdk/SHA256SUMS"), "updated")?;
+        fs::write(gui.join("desktop"), "gui")?;
+        assert!(!cli.join("desktop").try_exists()?);
+        assert_eq!(fs::read(cli.join("sdk/SHA256SUMS"))?, b"sdk");
+        write_checksums(&cli, SdkTarget::LinuxX64)?;
+        let list = fs::read_to_string(cli.join("SHA256SUMS"))?;
+        assert_eq!(
+            list,
+            format!(
+                "{}  sdk/SHA256SUMS\n",
+                sha256_file(&cli.join("sdk/SHA256SUMS"))?
+            )
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_object_links_must_resolve_to_files_in_the_package() -> Result {
+        use std::os::unix::fs::symlink;
+        let temp = Staging::create(&std::env::temp_dir(), "echo-links")?;
+        let source = temp.path().join("runtime");
+        let dest = temp.path().join("portable");
+        fs::create_dir(&source)?;
+        fs::write(source.join("lib.so.1"), "runtime")?;
+        symlink("lib.so.1", source.join("lib.so"))?;
+        copy_tree(&source, &dest)?;
+        assert_eq!(fs::read_link(dest.join("lib.so"))?, Path::new("lib.so.1"));
+        write_checksums(&dest, SdkTarget::LinuxX64)?;
+        let list = fs::read_to_string(dest.join("SHA256SUMS"))?;
+        let digest = sha256_file(&dest.join("lib.so.1"))?;
+        assert_eq!(list, format!("{digest}  lib.so\n{digest}  lib.so.1\n"));
+        for link in [".", "missing", "../runtime/lib.so", "/dev/null"] {
+            symlink(link, dest.join("invalid"))?;
+            let Err(error) = write_checksums(&dest, SdkTarget::LinuxX64) else {
+                return Err(format!("不应接受 {link}").into());
+            };
+            assert!(error.to_string().contains("invalid"), "{link}：{error}");
+            fs::remove_file(dest.join("invalid"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_failures_join_before_cleanup_and_keep_the_old_package() -> Result {
+        use std::sync::mpsc;
+        let temp = Staging::create(&std::env::temp_dir(), "echo-parallel")?;
+        let dest = temp.path().join("out");
+        fs::create_dir(&dest)?;
+        fs::write(dest.join(PACKAGE_MARKER), MARKER_CONTENT)?;
+        fs::write(dest.join("version"), "old")?;
+        for (gui_fails, cli_fails, panic) in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            let staging = Staging::create(temp.path(), "next")?;
+            let stage = staging.path();
+            let (ready, wait) = mpsc::channel();
+            let result = finish_and_publish(
+                stage,
+                &dest,
+                move || {
+                    wait.recv_timeout(Duration::from_secs(5))?;
+                    fs::write(stage.join("finished"), "done")?;
+                    assert!(!panic, "模拟清单线程异常");
+                    if gui_fails {
+                        return Err("清单失败".into());
+                    }
+                    Ok(1)
+                },
+                || {
+                    ready.send(())?;
+                    if cli_fails {
+                        return Err(std::io::Error::other("自检失败").into());
+                    }
+                    Ok(1)
+                },
+            );
+            let Err(error) = result else {
+                return Err("任一清单失败时不应发布".into());
+            };
+            if cli_fails {
+                assert!(error.is::<std::io::Error>(), "{error}");
+                assert_eq!(error.to_string(), "自检失败");
+            } else {
+                let expected = if panic {
+                    "异常退出"
+                } else {
+                    "清单失败"
+                };
+                assert!(error.to_string().contains(expected), "{error}");
+            }
+            assert_eq!(fs::read(stage.join("finished"))?, b"done");
+            assert!(!stage.join(PACKAGE_MARKER).try_exists()?);
+            assert_eq!(fs::read(dest.join("version"))?, b"old");
+        }
         Ok(())
     }
 
