@@ -11,7 +11,7 @@
 | L2 媒体适配 | `echo-media` | `echo-core` | 消费 `aoidos-kit::aoidos-media` 安全抽象（零裸 FFI / 零 `cxx`），实现双解复用器预读窗口规划与 ASS 字幕光栅化调度。 |
 | L2 音频适配 | `echo-audio` | `echo-core` | 固定容量零堆分配消费 `AudioRingBuffer` 与增量倍速主时钟驱动 `AudioEngine`，通过 `device-output` 接入 `cpal` 音频流。 |
 | L2 渲染适配 | `echo-render` | `echo-core` | 校验 `aoidos-media` 视频帧和字幕位图，提供共享的 WGSL 源码与软件合成器。Slint 和 `wgpu` 资源由 L6 的桌面适配器持有。 |
-| L2 模型管理 | `echo-models` | `echo-core` | `aoidos-platform`（启用 `file-publication` 原子无覆盖发布）、`sha2` 与系统 `curl`。提供显存分级推荐、多源镜像下载与摘要校验、滑动窗口批译与行数漂移回退、`.srt` 解析与无覆盖落盘。 |
+| L2 模型管理 | `echo-models` | `echo-core` | `aoidos-platform`（启用 `file-publication` 原子无覆盖发布）、`sha2`、`tempfile`、系统显卡诊断工具与 `curl`。提供显存分级推荐、多源镜像下载与摘要校验、滑动窗口批译与行数漂移回退、`.srt` 解析与无覆盖落盘。 |
 | L3 推理会话 | `echo-inference` | `echo-core`、`echo-ipc`、`echo-models` | 桌面与 CLI 共用的双 Sidecar 会话、批译 DTO 和 SQLite WAL 字幕缓存，数据库类型留在 crate 内部。 |
 | L4 无头批处理 | `echo-cli` | `echo-core`、`echo-inference`、`echo-ipc`、`echo-media`、`echo-models` | 共享无头批处理引擎（`sub` / `models` / `--version`），**严禁依赖 Slint、`wgpu` 或任何窗口系统库**。 |
 | L5 独立 CLI | `echo-cli-bin` | `echo-cli` | 极薄独立无头二进制 `aoidos-echo-cli`（零 GUI/Slint/窗口系统依赖），适用于服务器、Docker 与 NAS。 |

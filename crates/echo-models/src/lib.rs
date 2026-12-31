@@ -17,7 +17,9 @@ mod hardware;
 pub use download::{
     DownloadControl, DownloadError, DownloadProgress, download_model, download_model_with_progress,
 };
-pub use hardware::detect_hardware_profile;
+pub use hardware::{
+    detect_hardware_profile, detected_vulkan_device_name, start_hardware_detection,
+};
 
 /// 返回当前宿主平台上 `aoidos-echo` 的默认本地模型缓存目录。
 #[must_use]
@@ -285,7 +287,7 @@ fn install_cuda_plugin_linux() -> Result<PathBuf, String> {
 }
 
 /// 宿主 GPU / 统一内存硬件画像，用于自动推荐离线模型档位与后端策略。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HardwareProfile {
     pub vram_mb: u64,
     pub system_ram_mb: u64,

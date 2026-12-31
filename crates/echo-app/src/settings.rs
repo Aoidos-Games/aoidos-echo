@@ -1,6 +1,5 @@
 //! 桌面设置的独立持久化与模型下载管理。
 
-use std::cell::OnceCell;
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -228,13 +227,16 @@ impl AppSettings {
     }
 
     /// 返回当前有效模型路径；自动档使用推理工厂的推荐路径以跟踪模型安装变化。
-    pub fn model_paths(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+    pub fn model_paths(&self, hardware_pending: bool) -> (Option<PathBuf>, Option<PathBuf>) {
         model_paths_with_fallback(
             self,
             models_dir().as_deref(),
             std::env::var_os("AOIDOS_ASR_MODEL").map(PathBuf::from),
             std::env::var_os("AOIDOS_LLM_MODEL").map(PathBuf::from),
             || {
+                if hardware_pending {
+                    return None;
+                }
                 let factory = echo_inference::WorkerFactory::discover().ok()?;
                 Some((
                     factory.config().asr.model.clone(),
@@ -336,7 +338,8 @@ pub(crate) struct ModelEntry {
 /// 每次只启动一个可续传且完成后校验的后台下载。
 pub(crate) struct ModelManager {
     directory: Option<PathBuf>,
-    hardware: OnceCell<echo_models::HardwareProfile>,
+    hardware: fn() -> echo_models::HardwareProfile,
+    probe: Option<std::thread::JoinHandle<echo_models::HardwareProfile>>,
     active: Option<ActiveDownload>,
     mirror: Arc<Mutex<ModelMirror>>,
     mirror_index: i32,
@@ -368,13 +371,13 @@ pub(crate) fn window_test_state() -> (SettingsState, ModelManager) {
     };
     let models = ModelManager {
         directory: None,
-        hardware: OnceCell::from(echo_models::HardwareProfile {
+        hardware: || echo_models::HardwareProfile {
             vram_mb: 0,
             system_ram_mb: 8192,
             has_vulkan: false,
             has_metal: false,
             has_cuda: false,
-        }),
+        },
         ..ModelManager::new()
     };
     (settings, models)
@@ -384,13 +387,29 @@ impl ModelManager {
     pub fn new() -> Self {
         Self {
             directory: models_dir(),
-            hardware: OnceCell::new(),
+            hardware: detect_hardware_profile,
+            probe: None,
             active: None,
             mirror: Arc::new(Mutex::new(ModelMirror::HuggingFace)),
             mirror_index: 0,
             custom_mirror: String::new(),
             cuda_active: None,
         }
+    }
+
+    pub fn start_probe(&mut self) {
+        self.probe = echo_models::start_hardware_detection()
+            .inspect_err(|error| eprintln!("无法启动硬件探测，保留轻量推荐：{error}"))
+            .ok();
+    }
+
+    pub fn probe_pending(&self) -> bool {
+        self.probe.is_some()
+    }
+
+    // 设置页可在探测完成前打开。仅在首次就绪时通知界面刷新。
+    pub fn poll_probe(&mut self) -> bool {
+        self.probe.take_if(|handle| handle.is_finished()).is_some()
     }
 
     pub fn rows(&self, settings: &AppSettings) -> Vec<ModelEntry> {
@@ -596,11 +615,18 @@ impl ModelManager {
             }
         }
     }
-    pub fn center_summary(&self, locale: Locale) -> super::model_center::ModelCenterSummary {
-        let profile = *self.hardware.get_or_init(detect_hardware_profile);
+    pub fn center_summary(
+        &self,
+        locale: Locale,
+    ) -> Option<super::model_center::ModelCenterSummary> {
+        if self.probe_pending() {
+            return None;
+        }
+        let profile = (self.hardware)();
         let recommendation = recommend_models(&profile);
-        super::model_center::ModelCenterSummary::from_profile(
+        Some(super::model_center::ModelCenterSummary::from_profile(
             profile,
+            echo_models::detected_vulkan_device_name(),
             &recommendation,
             self.cache_bytes().unwrap_or_default(),
             self.directory
@@ -608,7 +634,7 @@ impl ModelManager {
                 .and_then(|directory| echo_models::partial_download_bytes(directory).ok())
                 .unwrap_or_default(),
             locale,
-        )
+        ))
     }
     pub fn cache_bytes(&self) -> Result<u64, String> {
         self.directory
@@ -831,6 +857,45 @@ mod tests {
         assert!(!saved.auto_hide, "保存当前实例的播控偏好");
         assert!(!saved.vad_enabled, "保存当前实例的 VAD 偏好");
         assert_eq!(AppSettings::load_from(&path), saved);
+        Ok(())
+    }
+
+    #[test]
+    fn hardware_probe_does_not_block_the_summary_and_refreshes_once() -> Result<(), String> {
+        let mut manager = ModelManager {
+            directory: None,
+            hardware: || echo_models::HardwareProfile {
+                vram_mb: 16_304,
+                system_ram_mb: 0,
+                has_vulkan: true,
+                has_metal: false,
+                has_cuda: false,
+            },
+            ..ModelManager::new()
+        };
+        let (send, recv) = std::sync::mpsc::channel();
+        let hardware = manager.hardware;
+        manager.probe = Some(std::thread::spawn(move || {
+            let _ = recv.recv();
+            hardware()
+        }));
+        assert!(!manager.poll_probe(), "等待中不应提前完成");
+        assert_eq!(manager.center_summary(Locale::ZhHans), None);
+        send.send(()).map_err(|error| error.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !manager.poll_probe() {
+            if Instant::now() >= deadline {
+                return Err("显卡探测未完成".into());
+            }
+            std::thread::yield_now();
+        }
+        let summary = manager
+            .center_summary(Locale::ZhHans)
+            .ok_or("未得到显卡摘要")?;
+        assert_eq!(summary.hardware, "专用显存 15.9 GiB");
+        assert!(summary.backend.contains("Vulkan"), "{}", summary.backend);
+        assert_eq!(summary.recommendation_tier, "高质量推荐");
+        assert!(!manager.poll_probe(), "就绪只应通知一次");
         Ok(())
     }
 

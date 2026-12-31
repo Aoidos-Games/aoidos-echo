@@ -337,3 +337,34 @@ fn model_path_overrides_are_retained_for_later_video_opens() {
     assert_eq!(player.asr_model_override, None);
     assert_eq!(player.llm_model_override, None);
 }
+
+#[test]
+fn delayed_hardware_only_resumes_live_for_current_media() -> Result<(), String> {
+    let mut player = synthetic_player("first.mp4", SubtitleTrack::Live);
+    player.defer_live_inference();
+    player.start_live_subtitles(Path::new("first.mp4"));
+    assert!(player.last_live_config.is_none(), "探测中不能启动推理");
+    player.apply_live_settings(None, None, "ja", "zh", true);
+    assert!(player.last_live_config.is_none(), "调整语种不能抢先启动");
+    assert_eq!(player.deferred_live_start_ms, Some(0));
+    player.seek_ms(1_200);
+    assert_eq!(player.deferred_live_start_ms, Some(1_200));
+    player.close_video();
+    assert_eq!(player.deferred_live_start_ms, Some(0));
+    player.hardware_ready(None, None, false);
+    assert!(!player.hardware_pending());
+    assert!(player.last_live_config.is_none(), "关闭后不能复活旧会话");
+
+    let mut player = synthetic_player("second.mp4", SubtitleTrack::Live);
+    player.defer_live_inference();
+    let (epoch, _) = player.begin_full_translation()?;
+    player.hardware_ready(Some("chosen.bin".into()), None, true);
+    assert_eq!(player.full_translation_epoch(), epoch);
+    assert!(player.last_live_config.is_none(), "不抢占正在翻译的任务");
+    player.hardware_ready(None, None, false);
+    assert_eq!(
+        player.asr_model_override.as_deref(),
+        Some(Path::new("chosen.bin"))
+    );
+    Ok(())
+}

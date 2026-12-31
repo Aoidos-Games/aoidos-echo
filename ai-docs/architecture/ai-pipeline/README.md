@@ -66,7 +66,11 @@ Linux x64 可在桌面设置中安装锁定的 CUDA 插件，也可运行 `cargo
 
 ## 硬件探测与显存自动分级策略
 
-启动时枚举 GPU（区分 `DiscreteGpu` 与 `IntegratedGpu`）及可用显存/统一内存，预留 **1–2 GB** 给系统合成器与视频硬解缓冲，自动匹配模型档位与两 Worker 后端分配：
+桌面在后台探测，设置页先显示检测状态，读取结果后刷新。视频可以先播放。探测结束后，为当前媒体从片头或最近一次定位开始实时识别。全片任务在后台等候探测，期间保持独占推理。设置页与推理工厂复用同一次探测，驱动或设备变更后重启再检测。无头入口按需读取。
+
+Windows 通过系统目录的 `vulkaninfo.exe --text --output` 读取显存。只在[独立显卡](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceType.html)中选择最大的单个[设备本地内存堆](https://docs.vulkan.org/refpages/latest/refpages/source/VkMemoryHeapFlagBits.html)。忽略共享堆、核显内存和随负载变化的预算。保留 `nvidia-smi` 路径。缺少工具、超时、退出失败或报告无效时，不采用这次命令的数据。无法确认 GPU 时使用轻量推荐，界面提示显存不可用。设置页的设备信息说明系统报告的硬件能力。Worker 单独加载推理后端，实际执行设备取决于驱动、模型和启动参数。
+
+推荐使用硬件容量估算，6,144 MiB 和 10,240 MiB 分别为均衡档及高质量档起点。Apple Silicon 以统一内存的 65% 折算。推荐不会替换用户选择或强制下载模型。`AOIDOS_ASR_CPU=1` 和 `AOIDOS_LLM_GPU_LAYERS=0` 可分别指定 CPU 识别和翻译。下表为容量规划，系统合成器和视频硬解建议预留 1–2 GB，当前未按实时空闲显存分配各层。
 
 | 硬件档位 | 显存 / 统一内存 | 推荐 ASR 模型 | 推荐专用翻译模型（可按语言对切换） | 显存与上下文策略 |
 | --- | --- | --- | --- | --- |

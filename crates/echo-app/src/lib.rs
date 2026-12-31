@@ -261,6 +261,7 @@ pub struct PlayerController {
     ass_loaded: bool,
     overlay_frame: Option<VideoFrame>,
     refresh_overlay: bool,
+    deferred_live_start_ms: Option<i64>,
     live_inference: Option<LiveInference>,
     finishing_live_inference: Option<FinishingLiveInference>,
     retired_cache_writers: Vec<CacheFlushHandle>,
@@ -317,6 +318,7 @@ impl PlayerController {
             ass_loaded: false,
             overlay_frame: None,
             refresh_overlay: false,
+            deferred_live_start_ms: None,
             live_inference: None,
             finishing_live_inference: None,
             retired_cache_writers: Vec::new(),
@@ -338,6 +340,33 @@ impl PlayerController {
     /// 将后续打开的桌面媒体交给独立解码线程。
     pub fn enable_background_decode(&mut self) {
         self.background_decode = true;
+    }
+
+    /// 硬件探测期间照常打开和切换媒体，只推迟实时推理的首次启动。
+    pub fn defer_live_inference(&mut self) {
+        self.deferred_live_start_ms = Some(self.clock.pts_ms());
+    }
+
+    /// 探测未完成时，桌面仅解析用户已明确指定的模型。
+    #[must_use]
+    pub const fn hardware_pending(&self) -> bool {
+        self.deferred_live_start_ms.is_some()
+    }
+
+    /// 按当前媒体和字幕轨补启动，保留已在后台等待探测的整片翻译任务。
+    pub fn hardware_ready(
+        &mut self,
+        asr: Option<PathBuf>,
+        llm: Option<PathBuf>,
+        translating: bool,
+    ) {
+        let Some(start_ms) = self.deferred_live_start_ms.take() else {
+            return;
+        };
+        self.set_model_paths(asr, llm);
+        if !translating {
+            self.reconfigure_live_inference(self.live_settings(), start_ms);
+        }
     }
 
     /// 覆盖后续媒体会话使用的模型路径；`None` 保留环境变量与自动发现优先级。
@@ -377,7 +406,7 @@ impl PlayerController {
         // 已尝试过的会话需要感知同路径下载完成。尚未启动或让位给整片翻译时，
         // 只有真正的设置变化才允许抢占当前任务。
         if changed || self.last_live_config.is_some() {
-            self.reconfigure_live_inference(settings);
+            self.reconfigure_live_inference(settings, self.clock.pts_ms());
         }
         changed
     }
@@ -469,8 +498,8 @@ impl PlayerController {
         }
     }
 
-    fn reconfigure_live_inference(&mut self, settings: LiveSettings) {
-        if self.finishing_live_inference.is_some() {
+    fn reconfigure_live_inference(&mut self, settings: LiveSettings, start_ms: i64) {
+        if self.hardware_pending() || self.finishing_live_inference.is_some() {
             self.last_live_config = None;
             return;
         }
@@ -492,7 +521,7 @@ impl PlayerController {
         self.retire_live_inference();
         self.inference_status = None;
         self.reset_subtitles(self.clock.generation());
-        self.start_live_session(&path, config);
+        self.start_live_session(&path, config, start_ms);
     }
 
     /// 即使暂停，也需要接收打开结果或呈现 Seek 后的首帧。
@@ -540,7 +569,7 @@ impl PlayerController {
             return;
         }
         self.retire_finishing_live_inference();
-        self.reconfigure_live_inference(self.live_settings());
+        self.reconfigure_live_inference(self.live_settings(), self.clock.pts_ms());
     }
 
     pub fn open_video(&mut self, path: PathBuf) {
@@ -648,17 +677,17 @@ impl PlayerController {
     }
 
     fn start_live_subtitles(&mut self, path: &Path) {
-        if self.finishing_live_inference.is_some() {
+        if self.hardware_pending() || self.finishing_live_inference.is_some() {
             return;
         }
-        self.start_live_session(path, self.live_settings().probe());
+        self.start_live_session(path, self.live_settings().probe(), self.clock.pts_ms());
     }
 
-    fn start_live_session(&mut self, path: &Path, config: LiveInferenceConfig) {
+    fn start_live_session(&mut self, path: &Path, config: LiveInferenceConfig, start_ms: i64) {
         match LiveInference::discover(
             path.to_path_buf(),
             self.clock.generation(),
-            inference_seek_target(self.clock.pts_ms(), self.subtitle_offset_ms),
+            inference_seek_target(start_ms, self.subtitle_offset_ms),
             &config,
             self.glossary_path.as_deref(),
         ) {
@@ -791,6 +820,10 @@ impl PlayerController {
     }
 
     fn release_playback(&mut self) {
+        // 等待硬件结果时已经换片，不能沿用上一片的定位。
+        if let Some(start) = &mut self.deferred_live_start_ms {
+            *start = 0;
+        }
         self.pipeline = None;
         self.opening_video = None;
         self.preview_pending = false;
@@ -1372,6 +1405,10 @@ impl PlayerController {
             return self.clock.generation();
         }
         let clamped = target_ms.max(0);
+        // 正常播放的时间流逝不应跳过片头，只有显式定位才能更改待识别的起点。
+        if let Some(start) = &mut self.deferred_live_start_ms {
+            *start = clamped;
+        }
         self.playback_completion = PlaybackCompletion::Running;
         self.reset_video_tail();
         let gen_id = self.clock.seek(clamped);
