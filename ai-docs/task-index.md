@@ -46,3 +46,4 @@
 | 022 | [同步双 Kit、Rust 1.101 与分级 CI](task/022-kit-sync-and-performance.md) | `implemented` | 021 | 路径选测、Miri 快速模式、编译缓存和目录替换 |
 | 023 | [复用发行包运行库和许可证，合并目录遍历](task/023-shared-package-runtime.md) | `implemented` | 022 | 独立入口、并行清单与失败恢复 |
 | 024 | [限制 Worker 日志和请求分配，统一语音窗口边界](task/024-bounded-worker-io.md) | `implemented` | 023 | 有界日志、帧长度预检和 PCM 采样对齐 |
+| 025 | [合并积压的最近播放记录并保留最新五项](task/025-recent-history-writes.md) | `implemented` | 024 | 有界待写路径、跨实例合并与失败恢复 |
