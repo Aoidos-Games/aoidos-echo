@@ -48,7 +48,7 @@ pub(crate) fn bind(window: &EchoMainWindow, controller: &Rc<RefCell<PlayerContro
                 window.set_glossary_message("".into());
                 set_draft(&window, "", "");
                 if let Some(error) = store.load_error() {
-                    report(&window, Err(error.to_owned()), String::new());
+                    report(&window, Err(error.to_owned()), "");
                 }
                 refresh_rows(&window, &store);
             }
@@ -109,7 +109,7 @@ pub(crate) fn bind(window: &EchoMainWindow, controller: &Rc<RefCell<PlayerContro
                     set_draft(&window, source.trim(), translation.trim());
                     refresh_rows(&window, &store);
                 }
-                report(&window, result, strings(&window).glossary_saved);
+                report(&window, result, strings(&window).glossary_saved.as_str());
             }
         });
     }
@@ -124,7 +124,7 @@ pub(crate) fn bind(window: &EchoMainWindow, controller: &Rc<RefCell<PlayerContro
                     set_draft(&window, "", "");
                     refresh_rows(&window, &store);
                 }
-                report(&window, result, strings(&window).glossary_removed);
+                report(&window, result, strings(&window).glossary_removed.as_str());
             }
         });
     }
@@ -174,9 +174,9 @@ fn file_dialog(
         let dialog = rfd::AsyncFileDialog::new()
             .add_filter("JSON", &["json"])
             .set_title(if import {
-                labels.glossary_import
+                labels.glossary_import.as_str()
             } else {
-                labels.glossary_export
+                labels.glossary_export.as_str()
             });
         let dialog = if import {
             dialog
@@ -208,21 +208,25 @@ fn file_dialog(
                             set_draft(&window, "", "");
                             refresh_rows(&window, &store);
                         }
-                        report(&window, result, labels.glossary_imported);
+                        report(&window, result, labels.glossary_imported.as_str());
                     } else {
-                        report(&window, store.export(file.path()), labels.glossary_exported);
+                        report(
+                            &window,
+                            store.export(file.path()),
+                            labels.glossary_exported.as_str(),
+                        );
                     }
                 }
             }
         }) {
             window.set_glossary_busy(false);
-            report(&window, Err(error.to_string()), String::new());
+            report(&window, Err(error.to_string()), "");
         }
     }
 }
 
-fn strings(window: &EchoMainWindow) -> UiStrings {
-    UiStrings::for_locale(
+fn strings(window: &EchoMainWindow) -> &'static UiStrings {
+    UiStrings::shared(
         Locale::all()
             .get(window.get_locale_index() as usize)
             .copied()
@@ -230,24 +234,24 @@ fn strings(window: &EchoMainWindow) -> UiStrings {
     )
 }
 
-fn report(window: &EchoMainWindow, result: Result<(), String>, success: String) {
+fn report(window: &EchoMainWindow, result: Result<(), String>, success: &str) {
     window.set_glossary_message_is_error(result.is_err());
     let message = match result {
-        Ok(()) => success,
+        Ok(()) => success.into(),
         Err(error) => {
             eprintln!("术语表操作失败：{error}");
-            format!("{} {error}", strings(window).glossary_failed)
+            format!("{} {error}", strings(window).glossary_failed).into()
         }
     };
-    window.set_glossary_message(message.into());
+    window.set_glossary_message(message);
 }
 
 pub(crate) fn set_labels(window: &EchoMainWindow, labels: &UiStrings) {
-    let mut usage = labels.glossary_usage.clone();
-    if std::env::var_os("AOIDOS_GLOSSARY").is_some() {
-        usage.push(' ');
-        usage.push_str(&labels.glossary_env_override);
-    }
+    let usage = if std::env::var_os("AOIDOS_GLOSSARY").is_some() {
+        format!("{} {}", labels.glossary_usage, labels.glossary_env_override).into()
+    } else {
+        labels.glossary_usage.as_str().into()
+    };
     window.set_glossary_labels(GlossaryLabels {
         title: labels.glossary_title.as_str().into(),
         new_entry: labels.glossary_new_entry.as_str().into(),
@@ -263,6 +267,6 @@ pub(crate) fn set_labels(window: &EchoMainWindow, labels: &UiStrings) {
         import_label: labels.glossary_import.as_str().into(),
         export_label: labels.glossary_export.as_str().into(),
         close: labels.glossary_close.as_str().into(),
-        usage: usage.into(),
+        usage,
     });
 }
