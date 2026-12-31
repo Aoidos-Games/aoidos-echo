@@ -1,6 +1,7 @@
-//! 在最小逻辑窗口中通过真实输入和像素回读检查状态配色。
+//! 在最小逻辑窗口中向 Slint 注入指针事件，回读实际像素检查状态配色。
 
 use super::*;
+use slint::winit_030::WinitWindowAccessor as _;
 use slint::{Color, Image, Rgba8Pixel, SharedPixelBuffer};
 
 #[derive(Clone, Copy, Debug)]
@@ -274,6 +275,18 @@ fn advance(window: &ui::EchoMainWindow, stage: Stage) -> Result<Option<Stage>, S
 fn desktop_theme_smoke() -> Result<(), Box<dyn std::error::Error>> {
     DesktopRenderer::select_backend()?;
     let window = ui::EchoMainWindow::new()?;
+    // 窗口首次显示时系统可能补发光标位置。过滤原生鼠标移动和按键，
+    // 避免在向 Slint 注入悬停和点击后、回读像素前改变控件状态。
+    window.window().on_winit_window_event(|_, event| {
+        use slint::winit_030::{EventResult, winit::event::WindowEvent as NativeEvent};
+        match event {
+            NativeEvent::CursorEntered { .. }
+            | NativeEvent::CursorMoved { .. }
+            | NativeEvent::CursorLeft { .. }
+            | NativeEvent::MouseInput { .. } => EventResult::PreventDefault,
+            _ => EventResult::Propagate,
+        }
+    });
     crate::apply_locale(&window, crate::Locale::ZhHans);
     // 固定一行历史记录，浏览按钮的位置随历史行数变化。
     let rows = crate::recent_media_rows(&[PathBuf::from("test/movie.mp4")]);
