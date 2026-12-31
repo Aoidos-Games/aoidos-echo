@@ -3,8 +3,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_RECENT: usize = 5;
@@ -12,10 +12,33 @@ const MAX_HISTORY_BYTES: u64 = 1024 * 1024;
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 const LOCK_RETRY: Duration = Duration::from_millis(20);
 
-enum WriteRequest {
-    Remember(PathBuf),
-    #[cfg(test)]
-    Barrier(Sender<()>),
+// 后台只需知道哪些路径在本轮被提升。独立实例写入的旧项在取得文件锁后再合并。
+#[derive(Default)]
+struct PendingHistory {
+    paths: Mutex<Vec<PathBuf>>,
+    shutdown_deadline: OnceLock<Instant>,
+}
+
+impl PendingHistory {
+    fn paths(&self) -> MutexGuard<'_, Vec<PathBuf>> {
+        self.paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn flush(&self, save: impl FnOnce(&[PathBuf]) -> io::Result<()>) -> io::Result<()> {
+        let mut latest = std::mem::take(&mut *self.paths());
+        if let Err(error) = save(&latest) {
+            // 写入失败时保留这一批。期间新收到的记录优先，下次唤醒或退出时再试。
+            let mut pending = self.paths();
+            for path in pending.drain(..).rev() {
+                promote(&mut latest, path);
+            }
+            *pending = latest;
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct RecentHistory {
@@ -24,47 +47,42 @@ pub(crate) struct RecentHistory {
 }
 
 struct HistoryWriter {
-    sender: Sender<WriteRequest>,
+    wake: SyncSender<()>,
+    pending: Arc<PendingHistory>,
     done: Receiver<()>,
-    shutdown_deadline: Arc<OnceLock<Instant>>,
 }
 
 impl RecentHistory {
     pub(crate) fn load() -> Self {
         let file = aoidos_platform::dirs::data_dir("aoidos-echo")
             .map(|directory| directory.join("recent-media.json"));
-        let paths = file.as_deref().map_or_else(Vec::new, read_paths);
+        let paths = file
+            .as_deref()
+            .and_then(|file| read_paths(file).ok())
+            .unwrap_or_default();
         Self::new(file, paths)
     }
 
     fn new(file: Option<PathBuf>, paths: Vec<PathBuf>) -> Self {
         let writer = if let Some(file) = file {
-            let (sender, receiver) = mpsc::channel();
-            let (done_sender, done_receiver) = mpsc::channel();
-            let shutdown_deadline = Arc::new(OnceLock::new());
-            let worker_deadline = Arc::clone(&shutdown_deadline);
+            let (wake, receiver) = mpsc::sync_channel(1);
+            let (done_sender, done) = mpsc::channel();
+            let pending = Arc::new(PendingHistory::default());
+            let worker = Arc::clone(&pending);
             match std::thread::Builder::new()
                 .name("recent-history".into())
                 .spawn(move || {
-                    for request in receiver {
-                        match request {
-                            WriteRequest::Remember(path) => {
-                                if let Err(error) = write_recent(&file, &path, &worker_deadline) {
-                                    eprintln!("无法保存最近播放记录：{error}");
-                                }
-                            }
-                            #[cfg(test)]
-                            WriteRequest::Barrier(done) => {
-                                let _ = done.send(());
-                            }
+                    for () in receiver {
+                        if let Err(error) = write_recent(&file, &worker) {
+                            eprintln!("无法保存最近播放记录：{error}");
                         }
                     }
                     let _ = done_sender.send(());
                 }) {
                 Ok(_) => Some(HistoryWriter {
-                    sender,
-                    done: done_receiver,
-                    shutdown_deadline,
+                    wake,
+                    pending,
+                    done,
                 }),
                 Err(error) => {
                     eprintln!("无法启动最近播放记录后台线程：{error}");
@@ -82,25 +100,35 @@ impl RecentHistory {
     }
 
     pub(crate) fn remember(&mut self, path: PathBuf) {
-        promote(&mut self.paths, &path);
         if path.to_str().is_some()
             && let Some(writer) = &self.writer
-            && let Err(error) = writer.sender.send(WriteRequest::Remember(path))
         {
-            eprintln!("无法保存最近播放记录：{error}");
+            promote(&mut writer.pending.paths(), path.clone());
+            // 满槽代表已有一次唤醒，无需等待磁盘或再排一个写入任务。
+            if let Err(TrySendError::Disconnected(())) = writer.wake.try_send(()) {
+                eprintln!("最近播放记录后台线程已退出");
+            }
         }
+        promote(&mut self.paths, path);
     }
 
     pub(crate) fn finish_writes(&mut self) {
         if let Some(writer) = self.writer.take() {
-            let _ = writer.shutdown_deadline.set(Instant::now() + SHUTDOWN_WAIT);
-            drop(writer.sender);
-            if writer
+            let _ = writer
+                .pending
+                .shutdown_deadline
+                .set(Instant::now() + SHUTDOWN_WAIT);
+            let _ = writer.wake.try_send(());
+            drop(writer.wake);
+            match writer
                 .done
                 .recv_timeout(SHUTDOWN_WAIT + Duration::from_millis(500))
-                .is_err()
             {
-                eprintln!("等待最近播放记录保存超时");
+                Ok(()) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => eprintln!("等待最近播放记录保存超时"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    eprintln!("最近播放记录后台线程异常退出")
+                }
             }
         }
     }
@@ -112,28 +140,35 @@ impl Drop for RecentHistory {
     }
 }
 
-fn promote(paths: &mut Vec<PathBuf>, path: &Path) {
-    paths.retain(|previous| previous != path);
-    paths.insert(0, path.to_owned());
+fn promote(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    paths.retain(|previous| previous != &path);
+    paths.insert(0, path);
     paths.truncate(MAX_RECENT);
 }
 
-fn read_paths(file: &Path) -> Vec<PathBuf> {
-    let Ok(input) = File::open(file) else {
-        return Vec::new();
+fn read_paths(file: &Path) -> io::Result<Vec<PathBuf>> {
+    let input = match File::open(file) {
+        Ok(input) => input,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
-    let Ok(paths) = serde_json::from_reader::<_, Vec<PathBuf>>(input.take(MAX_HISTORY_BYTES))
-    else {
-        return Vec::new();
-    };
-    paths
+    let mut bytes = Vec::new();
+    input.take(MAX_HISTORY_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_HISTORY_BYTES {
+        return Ok(Vec::new());
+    }
+    let paths = serde_json::from_slice::<Vec<PathBuf>>(&bytes).unwrap_or_default();
+    Ok(paths
         .into_iter()
         .filter(|path| path.is_absolute())
         .take(MAX_RECENT)
-        .collect()
+        .collect())
 }
 
-fn write_recent(file: &Path, path: &Path, shutdown_deadline: &OnceLock<Instant>) -> io::Result<()> {
+fn write_recent(file: &Path, pending: &PendingHistory) -> io::Result<()> {
+    if pending.paths().is_empty() {
+        return Ok(());
+    }
     let Some(directory) = file.parent() else {
         return Err(io::Error::other("最近播放记录缺少父目录"));
     };
@@ -147,7 +182,8 @@ fn write_recent(file: &Path, path: &Path, shutdown_deadline: &OnceLock<Instant>)
         .truncate(false)
         .open(file.with_extension("lock"))?;
     loop {
-        if shutdown_deadline
+        if pending
+            .shutdown_deadline
             .get()
             .is_some_and(|deadline| Instant::now() >= *deadline)
         {
@@ -165,93 +201,19 @@ fn write_recent(file: &Path, path: &Path, shutdown_deadline: &OnceLock<Instant>)
         }
     }
 
-    let mut paths = read_paths(file);
-    promote(&mut paths, path);
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(&mut temporary, &paths)?;
-    temporary.flush()?;
-    temporary.persist(file)?;
-    Ok(())
+    // 等文件锁时保留合并能力，读写磁盘期间不持有与界面共享的互斥锁。
+    let mut paths = read_paths(file)?;
+    pending.flush(|latest| {
+        for path in latest.iter().rev() {
+            promote(&mut paths, path.clone());
+        }
+        let bytes = serde_json::to_vec(&paths)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        temporary.write_all(&bytes)?;
+        temporary.persist(file)?;
+        Ok(())
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn merges_instances_and_recovers_from_a_damaged_history() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let file = dir.path().join("recent-media.json");
-        std::fs::write(&file, "partial JSON")?;
-
-        let originals: Vec<_> = (0..6)
-            .map(|index| dir.path().join(format!("视频 {index}.mkv")))
-            .collect();
-        let mut first = RecentHistory::new(Some(file.clone()), read_paths(&file));
-        for path in &originals {
-            first.remember(path.clone());
-        }
-        drop(first);
-        let mut second = RecentHistory::new(Some(file.clone()), read_paths(&file));
-        second.remember(originals[1].clone());
-        drop(second);
-
-        let expected = [1, 5, 4, 3, 2].map(|index| originals[index].clone());
-        assert_eq!(read_paths(&file), expected);
-        Ok(())
-    }
-
-    #[test]
-    fn held_lock_is_retried_without_blocking_remember() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let file = dir.path().join("recent-media.json");
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(file.with_extension("lock"))?;
-        lock.try_lock().map_err(io::Error::from)?;
-        let mut history = RecentHistory::new(Some(file.clone()), Vec::new());
-        let first = dir.path().join("first.mkv");
-        let second = dir.path().join("second.mkv");
-        history.remember(first.clone());
-        history.remember(second.clone());
-        let (sender, receiver) = mpsc::channel();
-        history
-            .writer
-            .as_ref()
-            .ok_or_else(|| io::Error::other("后台线程未启动"))?
-            .sender
-            .send(WriteRequest::Barrier(sender))
-            .map_err(io::Error::other)?;
-        assert!(receiver.recv_timeout(Duration::from_millis(2100)).is_err());
-        drop(lock);
-        receiver
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(io::Error::other)?;
-        assert_eq!(read_paths(&file), vec![second, first]);
-        Ok(())
-    }
-
-    #[test]
-    fn expired_shutdown_deadline_stops_lock_retry() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let file = dir.path().join("recent-media.json");
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(file.with_extension("lock"))?;
-        lock.try_lock().map_err(io::Error::from)?;
-        let deadline = OnceLock::new();
-        let _ = deadline.set(Instant::now());
-        let error = write_recent(&file, &dir.path().join("video.mkv"), &deadline).err();
-        assert_eq!(
-            error.map(|error| error.kind()),
-            Some(io::ErrorKind::TimedOut)
-        );
-        Ok(())
-    }
-}
+mod tests;
