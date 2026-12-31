@@ -14,7 +14,7 @@ pub use echo_inference::{
     load_glossary,
 };
 
-use echo_core::{SubtitleIndex, SubtitleSegment, resolve_non_overwriting_srt_path};
+use echo_core::{SubtitleSegment, export_ordered_srt, resolve_non_overwriting_srt_path};
 use echo_inference::cache::{CacheKey, CacheSnapshot, SubtitleCache};
 use echo_ipc::{RetryPolicy, RetryWait, SidecarCancellation, WorkerKind};
 use echo_media::AsrAudioReader;
@@ -678,11 +678,7 @@ fn execute_sub_inner(
         return Ok((segments, String::new()));
     }
 
-    let mut index = SubtitleIndex::new();
-    for segment in &segments {
-        let _ = index.insert(segment.clone());
-    }
-    let subtitle = index.export_srt(spec.bilingual);
+    let subtitle = export_ordered_srt(&segments, spec.bilingual);
     match publish_srt_without_replace(&spec.input_video, &subtitle) {
         Ok(path) => Ok((segments, format!("字幕已生成：{}", path.display()))),
         Err(err)

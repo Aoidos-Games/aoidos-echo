@@ -161,6 +161,7 @@ fn run_desktop_gui(
     );
     playback_ui::bind(&window, &controller, &osd);
     tracks_ui::bind(&window, &controller);
+    let export = tracks_ui::Export::bind(&window, &controller);
 
     {
         let controller = Rc::clone(&controller);
@@ -281,6 +282,7 @@ fn run_desktop_gui(
         let history = Rc::clone(&history);
         let full_translation_task = Rc::clone(&full_translation_task);
         let full_translation_notice = Rc::clone(&full_translation_notice);
+        let export = Rc::clone(&export);
         let mut first_frame = None;
         let mut shown_status = None;
         let mut shown_diagnostic = String::new();
@@ -432,6 +434,8 @@ fn run_desktop_gui(
                         }
                     }
                 }
+                // 先应用当帧的整片译文和换片请求，再判断导出结果属于哪份字幕。
+                export.borrow_mut().poll(&w, &ctrl.borrow());
                 if !w.get_has_media() && first_frame.is_none() {
                     return;
                 }
@@ -577,6 +581,7 @@ fn run_desktop_gui(
 
     let result = window.run();
     frame_timer.stop();
+
     if let Some(task) = full_translation_task.borrow_mut().take() {
         task.cancelled.cancel();
     }
@@ -585,6 +590,9 @@ fn run_desktop_gui(
         eprintln!("等待字幕缓存写入超时");
     }
     history.borrow_mut().finish_writes();
+    if let Some(Err(error)) = export.borrow_mut().finish() {
+        eprintln!("关闭时未能导出整片字幕：{error}");
+    }
     *retry_software &= !renderer.gpu_setup_seen();
     if startup_error.get() {
         return Err(slint::PlatformError::Other("GPU 渲染器未能初始化".into()));

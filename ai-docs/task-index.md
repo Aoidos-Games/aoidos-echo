@@ -53,3 +53,4 @@
 | 029 | [修复实时与全片字幕并发首开缓存](task/029-subtitle-cache-first-open.md) | `done` | 007 | WAL 切换限时重试、事务内版本复查和失败回滚 |
 | 030 | [精简 Windows 运行库布局](task/030-windows-runtime-layout.md) | `done` | 023 | 媒体 DLL 单份放置、隔离 Worker 后端并去除链接输入 |
 | 031 | [识别 Windows Vulkan 独显并修正设置页](task/031-windows-vulkan-detection.md) | `done` | 010、021 | 本机 AMD 独显、双显卡显存分级与后台探测 |
+| 032 | [导出桌面整片双语字幕](task/032-export-full-translation.md) | `done` | 016、027 | 手动导出、原片时间轴、同名保护与结果反馈 |

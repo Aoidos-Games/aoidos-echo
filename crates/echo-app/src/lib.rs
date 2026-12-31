@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aoidos_media::{
@@ -23,6 +24,9 @@ use echo_render::{
 };
 
 mod live_inference;
+mod subtitle_export;
+
+pub use subtitle_export::FullTranslationExport;
 
 use live_inference::{CacheFlushHandle, LiveInference};
 
@@ -265,7 +269,7 @@ pub struct PlayerController {
     live_inference: Option<LiveInference>,
     finishing_live_inference: Option<FinishingLiveInference>,
     retired_cache_writers: Vec<CacheFlushHandle>,
-    full_translation_subtitles: Vec<SubtitleSegment>,
+    full_translation_subtitles: Arc<[SubtitleSegment]>,
     full_translation_epoch: u64,
     current_video: Option<PathBuf>,
     ass_vertical_bounds: Option<(f32, f32)>,
@@ -322,7 +326,7 @@ impl PlayerController {
             live_inference: None,
             finishing_live_inference: None,
             retired_cache_writers: Vec::new(),
-            full_translation_subtitles: Vec::new(),
+            full_translation_subtitles: Arc::default(),
             full_translation_epoch: 0,
             current_video: None,
             ass_vertical_bounds: None,
@@ -451,7 +455,7 @@ impl PlayerController {
         let had_ass = self.wants_ass();
         self.retire_live_inference();
         self.retire_finishing_live_inference();
-        self.full_translation_subtitles = subtitles;
+        self.full_translation_subtitles = subtitles.into();
         self.subtitle_track = SubtitleTrack::FullTranslation;
         self.inference_status = None;
         self.reset_subtitles(self.clock.generation());
@@ -459,6 +463,18 @@ impl PlayerController {
             self.refresh_overlay = self.overlay_frame.is_some();
         }
         true
+    }
+
+    /// 取得已应用的完整译文快照。定位、字幕时间偏移和后续换片不修改它的原始时间轴。
+    #[must_use]
+    pub fn full_translation_export(&self) -> Option<FullTranslationExport> {
+        if self.full_translation_subtitles.is_empty() {
+            return None;
+        }
+        Some(FullTranslationExport {
+            video: self.current_video.clone()?,
+            segments: Arc::clone(&self.full_translation_subtitles),
+        })
     }
 
     /// 失败或空结果时恢复原字幕来源，并从当前播放位置恢复实时推理。
@@ -836,7 +852,7 @@ impl PlayerController {
         self.retire_live_inference();
         self.last_live_config = None;
         self.invalidate_full_translation();
-        self.full_translation_subtitles.clear();
+        self.full_translation_subtitles = Arc::default();
         #[cfg(feature = "device-output")]
         {
             self.device_audio = None;
