@@ -82,6 +82,8 @@ component GlossaryItem inherits FocusScope {
     accessible-role: button;
     accessible-label: root.entry.source + " · " + root.entry.translation;
     accessible-enabled: root.enabled;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
     accessible-action-default => { if root.enabled { root.edit(); } }
 
     key-pressed(event) => {
@@ -98,8 +100,7 @@ component GlossaryItem inherits FocusScope {
         border-radius: EchoTheme.radius-sm;
         border-width: EchoTheme.border-width;
         border-color: root.has-focus || root.selected ? EchoTheme.accent-primary : EchoTheme.border-soft;
-        background: root.selected ? #17302e
-            : pointer.has-hover ? EchoTheme.surface-card-raised : EchoTheme.surface-card;
+        background: EchoTheme.control-surface(root.enabled, root.selected, pointer.has-hover, pointer.pressed);
 
         HorizontalLayout {
             padding-left: EchoTheme.space-md;
@@ -191,7 +192,7 @@ export component EchoGlossaryPanel inherits FocusScope {
     Rectangle {
         width: 100%;
         height: 100%;
-        background: #090c1266;
+        background: EchoTheme.drawer-scrim;
         opacity: root.open ? 1 : 0;
         animate opacity { duration: EchoTheme.motion-normal; }
 

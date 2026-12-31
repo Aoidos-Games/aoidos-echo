@@ -6,6 +6,7 @@ export component EchoTextButton inherits Rectangle {
     in property <string> label;
     in property <string> hint;
     in property <length> label-size: EchoTheme.font-caption;
+    in property <TextHorizontalAlignment> horizontal-alignment: center;
     in property <bool> enabled: true;
     in property <bool> selected: false;
     in property <bool> primary: false;
@@ -15,12 +16,11 @@ export component EchoTextButton inherits Rectangle {
     height: EchoTheme.control-size;
     border-radius: EchoTheme.radius-sm;
     background: root.primary
-        ? (button-pointer.has-hover ? EchoTheme.accent-ready : EchoTheme.accent-primary)
-        : root.selected
-            ? #17302e
-            : (button-pointer.has-hover ? EchoTheme.surface-card-raised : EchoTheme.surface-card);
+        ? EchoTheme.primary-surface(root.enabled, button-pointer.has-hover, button-pointer.pressed)
+        : EchoTheme.control-surface(root.enabled, root.selected, button-pointer.has-hover, button-pointer.pressed);
     border-width: EchoTheme.border-width;
-    border-color: focus-scope.has-focus ? EchoTheme.accent-primary : EchoTheme.border-soft;
+    border-color: focus-scope.has-focus ? EchoTheme.accent-primary
+        : root.enabled && root.selected ? EchoTheme.border-selected : EchoTheme.border-soft;
     accessible-role: button;
     accessible-enabled: root.enabled;
     accessible-label: root.hint == "" ? root.label : root.hint;
@@ -32,10 +32,11 @@ export component EchoTextButton inherits Rectangle {
         width: parent.width - 2 * EchoTheme.space-xs;
         height: 100%;
         text: root.label;
-        color: root.primary ? EchoTheme.accent-dark : (root.selected ? EchoTheme.accent-ready : EchoTheme.text-body);
+        color: !root.enabled ? EchoTheme.text-disabled : root.primary ? EchoTheme.accent-dark
+            : root.selected ? EchoTheme.accent-ready : EchoTheme.text-body;
         font-size: root.label-size;
         font-weight: 600;
-        horizontal-alignment: center;
+        horizontal-alignment: root.horizontal-alignment;
         vertical-alignment: center;
         overflow: elide;
     }
@@ -59,4 +60,10 @@ export component EchoTextButton inherits Rectangle {
     }
 
     Tooltip { text: @markdown("\{root.hint}"); }
+}
+
+// 互斥选项的视觉选中态和辅助技术读取同一个值。
+export component EchoChoiceButton inherits EchoTextButton {
+    accessible-checkable: true;
+    accessible-checked: self.selected;
 }

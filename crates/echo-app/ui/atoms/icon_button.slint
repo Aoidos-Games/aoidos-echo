@@ -9,7 +9,8 @@ export component EchoIconButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> keyboard-enabled: false;
     in property <bool> primary: false;
-    in property <color> icon-color: root.enabled
+    in property <bool> selected: false;
+    private property <color> icon-color: root.enabled
         ? (root.primary ? EchoTheme.icon-on-accent : EchoTheme.icon-foreground)
         : EchoTheme.icon-disabled;
     callback clicked();
@@ -19,8 +20,8 @@ export component EchoIconButton inherits Rectangle {
     height: EchoTheme.control-size;
     border-radius: EchoTheme.radius-sm;
     background: root.primary
-        ? (pointer.has-hover ? EchoTheme.accent-ready : EchoTheme.accent-primary)
-        : (pointer.has-hover ? EchoTheme.surface-card-raised : EchoTheme.surface-card);
+        ? EchoTheme.primary-surface(root.enabled, pointer.has-hover, pointer.pressed)
+        : EchoTheme.control-surface(root.enabled, root.selected, pointer.has-hover, pointer.pressed);
     animate background { duration: EchoTheme.motion-fast; }
 
     border-width: key-focus.has-focus ? EchoTheme.border-width : 0px;

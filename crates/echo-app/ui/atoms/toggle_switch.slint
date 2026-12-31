@@ -10,8 +10,10 @@ export component EchoToggleSwitch inherits Rectangle {
 
     width: EchoTheme.control-size + EchoTheme.space-xs;
     height: EchoTheme.compact-control-size;
-    border-radius: EchoTheme.compact-control-size / 2;
-    background: root.checked ? EchoTheme.accent-dark : EchoTheme.surface-pill;
+    border-radius: self.height / 2;
+    background: root.enabled && !pointer.has-hover && !pointer.pressed
+        ? (root.checked ? EchoTheme.accent-dark : EchoTheme.surface-pill)
+        : EchoTheme.control-surface(root.enabled, root.checked, pointer.has-hover, pointer.pressed);
     border-width: EchoTheme.border-width;
     border-color: focus-scope.has-focus ? EchoTheme.accent-primary : EchoTheme.border-soft;
     accessible-role: switch;
@@ -24,15 +26,16 @@ export component EchoToggleSwitch inherits Rectangle {
     Rectangle {
         x: root.checked ? parent.width - self.width - EchoTheme.space-xxs : EchoTheme.space-xxs;
         y: (parent.height - self.height) / 2;
-        width: EchoTheme.compact-control-size - 2 * EchoTheme.space-xxs;
-        height: EchoTheme.compact-control-size - 2 * EchoTheme.space-xxs;
+        width: root.height - 2 * EchoTheme.space-xxs;
+        height: self.width;
         border-radius: self.width / 2;
-        background: root.checked ? EchoTheme.accent-primary : EchoTheme.text-secondary;
+        background: !root.enabled ? EchoTheme.icon-disabled
+            : root.checked ? EchoTheme.accent-primary : EchoTheme.text-secondary;
         animate x { duration: EchoTheme.motion-fast; }
         animate background { duration: EchoTheme.motion-fast; }
     }
 
-    TouchArea {
+    pointer := TouchArea {
         enabled: root.enabled;
         clicked => { if root.enabled { root.toggled(); } }
     }

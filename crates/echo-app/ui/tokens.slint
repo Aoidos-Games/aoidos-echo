@@ -1,28 +1,82 @@
 // Aoidos Echo 的暗色影院视觉语言：低亮度画布、冷色玻璃层与克制的青绿强调。
 
 export global EchoTheme {
+    // 所有界面颜色都由这里按用途定义。窗口、视频上层和实底卡片分别控制透明度。
     out property <color> canvas-bg: #090c12;
     out property <color> surface-topbar: #111722;
     out property <color> surface-controls: #10151ff2;
-    out property <color> subtitle-cache-color: #8de3d1;
-    out property <color> subtitle-recognition-color: #91b9ff;
-    out property <color> subtitle-translation-color: #e8b873;
+    // 弹层覆盖视频字幕和时间轴文字，使用实底避免两层字形重叠。
+    out property <color> surface-popup: #10151f;
     out property <color> surface-subtitle: #080b11d9;
+    out property <color> surface-osd: #080b11c4;
+    out property <color> surface-hint: #080b11ee;
+    out property <color> surface-badge: #172532;
+    out property <color> surface-scrim: #050912d9;
+    out property <color> drawer-scrim: #090c1266;
     out property <color> surface-card: #141b27;
-    out property <color> surface-card-raised: #192231;
+    out property <color> surface-card-raised: #202c3c;
+    out property <color> surface-pressed: #304459;
+    out property <color> surface-selected: #17302e;
+    out property <color> surface-selected-hover: #20413d;
+    out property <color> surface-disabled: #121924;
     out property <color> surface-pill: #202a38cc;
     out property <color> border-soft: #d9e6ff17;
+    out property <color> border-selected: #8de3d14c;
+    out property <color> track-idle: #637084;
+
     out property <color> accent-primary: #8de3d1;
+    out property <color> accent-hover: #b5f1df;
+    out property <color> accent-pressed: #65c6b5;
     out property <color> accent-dark: #0b2b2b;
     out property <color> accent-ready: #a5e8d5;
     out property <color> accent-warning: #f4c88b;
     out property <color> surface-warning: #2e2419;
+    out property <color> surface-error: #342126;
+    out property <color> surface-error-hover: #663138;
+    out property <color> surface-error-pressed: #893d44;
+    out property <color> text-error: #ffaaa0;
+    out property <color> text-on-error: #ffd8d5;
     out property <color> text-primary: #f6f7fb;
     out property <color> text-body: #e4e9f1;
     out property <color> text-secondary: #b6c0ce;
-    out property <color> icon-foreground: text-body;
-    out property <color> icon-on-accent: accent-dark;
-    out property <color> icon-disabled: #8993a180;
+    out property <color> text-disabled: #8e9aab;
+
+    // SVG 只提供形状。两种前景可分别调整，禁用图标在不同底色上保持相同明度。
+    in-out property <color> icon-foreground: text-body;
+    in-out property <color> icon-on-accent: accent-dark;
+    out property <color> icon-disabled: #748196;
+
+    out property <color> subtitle-cache-color: accent-primary;
+    out property <color> subtitle-recognition-color: #91b9ff;
+    out property <color> subtitle-translation-color: #e8b873;
+    out property <color> subtitle-primary-hover: #8de3d11c;
+    out property <color> subtitle-secondary-hover: #91b9ff18;
+    out property <color> subtitle-stroke: #080b11e6;
+
+    out property <color> welcome-glow-core: #34686f6a;
+    out property <color> welcome-glow-edge: #1b394c2c;
+    out property <color> welcome-recent: #111a27;
+    out property <color> welcome-hero-start: #101722;
+    out property <color> welcome-hero-middle: #14212e;
+    out property <color> welcome-hero-end: #193545;
+    out property <color> welcome-border: #9cc7e13c;
+    out property <color> welcome-shortcut: #d0d8e5c9;
+    out property <color> welcome-caption: #d1d9e5d9;
+
+    // 面板遮挡或控件失效时优先退出交互配色，避免悬停与按下残留。
+    public pure function primary-surface(enabled: bool, hovered: bool, pressed: bool) -> color {
+        if !enabled { return surface-disabled; }
+        if pressed { return accent-pressed; }
+        return hovered ? accent-hover : accent-primary;
+    }
+
+    public pure function control-surface(enabled: bool, selected: bool, hovered: bool, pressed: bool) -> color {
+        if !enabled { return surface-disabled; }
+        if pressed { return surface-pressed; }
+        if selected { return hovered ? surface-selected-hover : surface-selected; }
+        return hovered ? surface-card-raised : surface-card;
+    }
+
     out property <length> radius-xs: 5px;
     out property <length> radius-sm: 8px;
     out property <length> radius-md: 13px;

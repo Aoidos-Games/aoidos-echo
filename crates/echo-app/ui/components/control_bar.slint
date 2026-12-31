@@ -2,6 +2,8 @@
 
 import { EchoTheme } from "../tokens.slint";
 import { EchoIconButton } from "../atoms/icon_button.slint";
+import { EchoToggleSwitch } from "../atoms/toggle_switch.slint";
+import { EchoChoiceButton, EchoTextButton } from "../atoms/text_button.slint";
 
 export struct TimelineRange {
     start: float,
@@ -49,6 +51,41 @@ component TimelineLegendItem inherits HorizontalLayout {
         color: EchoTheme.text-secondary;
         font-size: EchoTheme.font-caption;
         vertical-alignment: center;
+    }
+}
+
+// 小尺寸弹层仍保留整行点击。用开关位置表达状态，避免依赖字体中的勾号。
+component CaptionSwitch inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked;
+    in property <bool> enabled;
+    callback toggled();
+
+    height: 20px;
+    Text {
+        x: 0;
+        width: parent.width - toggle.width - EchoTheme.space-xs;
+        height: parent.height;
+        text: root.label;
+        color: root.enabled ? EchoTheme.text-body : EchoTheme.text-disabled;
+        font-size: EchoTheme.font-caption;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    TouchArea {
+        x: 0;
+        width: parent.width - toggle.width;
+        enabled: root.enabled;
+        clicked => { root.toggled(); }
+    }
+    toggle := EchoToggleSwitch {
+        x: parent.width - self.width;
+        width: 34px;
+        height: parent.height;
+        enabled: root.enabled;
+        label: root.label;
+        checked: root.checked;
+        toggled => { root.toggled(); }
     }
 }
 
@@ -178,7 +215,7 @@ export component EchoControlBar inherits Rectangle {
                 width: parent.width;
                 height: root.timeline-hovered ? EchoTheme.radius-xs : EchoTheme.space-xxs - EchoTheme.border-width;
                 border-radius: self.height / 2;
-                background: #ffffff35;
+                background: EchoTheme.track-idle;
                 animate height { duration: EchoTheme.motion-normal; }
                 Rectangle {
                     x: 0px;
@@ -242,7 +279,7 @@ export component EchoControlBar inherits Rectangle {
                 width: 92px;
                 height: 24px;
                 border-radius: EchoTheme.radius-xs;
-                background: #080b11ee;
+                background: EchoTheme.surface-hint;
                 Text {
                     text: root.hover-time-label;
                     color: EchoTheme.text-primary;
@@ -338,20 +375,25 @@ export component EchoControlBar inherits Rectangle {
                 spacing: EchoTheme.space-sm;
                 Rectangle {
                     width: EchoTheme.rate-button-width; height: EchoTheme.control-size;
-                    border-radius: EchoTheme.radius-sm;
-                    background: rate-hit.has-hover || root.rate-open ? EchoTheme.surface-card-raised : EchoTheme.surface-card;
-                    accessible-role: button;
-                    accessible-label: root.change-rate-label + " " + root.rate-label;
-                    accessible-enabled: root.active;
-                    accessible-action-default => {
-                        if root.active { root.rate-open = !root.rate-open; root.volume-open = false; root.captions-open = false; }
+                    EchoTextButton {
+                        width: parent.width;
+                        height: parent.height;
+                        enabled: root.active;
+                        label: root.rate-label;
+                        label-size: EchoTheme.font-body;
+                        hint: root.change-rate-label + " " + root.rate-label;
+                        selected: root.rate-open;
+                        accessible-expandable: true;
+                        accessible-expanded: self.selected;
+                        clicked => {
+                            root.rate-open = !root.rate-open;
+                            root.volume-open = false;
+                            root.captions-open = false;
+                        }
                     }
-                    Text { text: root.rate-label; color: EchoTheme.text-body; font-size: EchoTheme.font-body; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
-                    rate-hit := TouchArea { enabled: root.active; clicked => { root.rate-open = !root.rate-open; root.volume-open = false; root.captions-open = false; } }
-                    Tooltip { text: @markdown("\{root.change-rate-label}"); }
                     if root.rate-open : Rectangle {
                         x: -44px; y: -154px; width: 144px; height: 144px;
-                        border-radius: EchoTheme.radius-md; background: #10151ff5; border-width: 1px; border-color: EchoTheme.border-soft;
+                        border-radius: EchoTheme.radius-md; background: EchoTheme.surface-popup; border-width: 1px; border-color: EchoTheme.border-soft;
                         VerticalLayout {
                             padding: EchoTheme.space-sm; spacing: 3px;
                             for option in [
@@ -361,24 +403,14 @@ export component EchoControlBar inherits Rectangle {
                                 { rate: 1.25, label: "1.25×" },
                                 { rate: 1.5, label: "1.50×" },
                                 { rate: 2.0, label: "2.00×" },
-                            ] : Rectangle {
+                            ] : EchoChoiceButton {
+                                width: parent.width - 2 * EchoTheme.space-sm;
                                 height: 18px;
                                 border-radius: EchoTheme.radius-xs;
-                                background: rate-option.has-hover ? EchoTheme.surface-card-raised : transparent;
-                                callback choose();
-                                choose => { if root.active { root.change-rate(option.rate); root.rate-open = false; } }
-                                accessible-role: button;
-                                accessible-enabled: root.active;
-                                accessible-label: option.label;
-                                accessible-action-default => { self.choose(); }
-                                Text {
-                                    text: option.label;
-                                    color: root.playback-rate == option.rate ? EchoTheme.accent-ready : EchoTheme.text-body;
-                                    font-size: EchoTheme.font-caption;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                                rate-option := TouchArea { enabled: root.active; clicked => { parent.choose(); } }
+                                enabled: root.active;
+                                label: option.label;
+                                selected: root.playback-rate == option.rate;
+                                clicked => { root.change-rate(option.rate); root.rate-open = false; }
                             }
                         }
                     }
@@ -386,12 +418,25 @@ export component EchoControlBar inherits Rectangle {
 
                 Rectangle {
                     width: EchoTheme.control-size; height: EchoTheme.control-size;
-                    border-radius: EchoTheme.radius-sm;
-                    background: root.volume-open ? EchoTheme.surface-card-raised : EchoTheme.surface-card;
-                EchoIconButton { width: parent.width; height: parent.height; enabled: root.active; icon-name: root.is-muted || root.volume <= 0 ? "mute" : "volume"; hint: root.labels.volume; clicked => { root.volume-open = !root.volume-open; root.rate-open = false; root.captions-open = false; } }
+                    EchoIconButton {
+                        width: parent.width;
+                        height: parent.height;
+                        enabled: root.active;
+                        selected: root.volume-open;
+                        keyboard-enabled: true;
+                        accessible-expandable: true;
+                        accessible-expanded: self.selected;
+                        icon-name: root.is-muted || root.volume <= 0 ? "mute" : "volume";
+                        hint: root.labels.volume;
+                        clicked => {
+                            root.volume-open = !root.volume-open;
+                            root.rate-open = false;
+                            root.captions-open = false;
+                        }
+                    }
                     if root.volume-open : Rectangle {
                         x: -45px; y: -124px; width: 128px; height: 112px;
-                        border-radius: EchoTheme.radius-md; background: #10151ff5; border-width: 1px; border-color: EchoTheme.border-soft;
+                        border-radius: EchoTheme.radius-md; background: EchoTheme.surface-popup; border-width: 1px; border-color: EchoTheme.border-soft;
                         VerticalLayout {
                             padding: EchoTheme.space-sm; spacing: EchoTheme.space-xs;
                             Text { text: root.labels.volume; color: EchoTheme.text-secondary; font-size: EchoTheme.font-caption; horizontal-alignment: center; }
@@ -400,7 +445,7 @@ export component EchoControlBar inherits Rectangle {
                                 background: transparent;
                                 Rectangle {
                                     x: 0; y: 8px; width: parent.width; height: 4px;
-                                    border-radius: 2px; background: #ffffff35;
+                                    border-radius: 2px; background: EchoTheme.track-idle;
                                     Rectangle { x: 0; width: parent.width * root.volume; height: 100%; border-radius: 2px; background: EchoTheme.accent-primary; }
                                     Rectangle { x: parent.width * root.volume - 6px; y: -4px; width: 12px; height: 12px; border-radius: 6px; background: EchoTheme.accent-ready; }
                                 }
@@ -437,24 +482,39 @@ export component EchoControlBar inherits Rectangle {
 
                 Rectangle {
                     width: EchoTheme.control-size; height: EchoTheme.control-size;
-                    border-radius: EchoTheme.radius-sm;
-                    background: root.captions-open ? EchoTheme.surface-card-raised : EchoTheme.surface-card;
-                    EchoIconButton { width: parent.width; height: parent.height; enabled: root.active; icon-name: root.subtitle-mode == 3 ? "captions-off" : "captions"; hint: root.labels.captions; clicked => { root.captions-open = !root.captions-open; root.rate-open = false; root.volume-open = false; } }
+                    EchoIconButton {
+                        width: parent.width;
+                        height: parent.height;
+                        enabled: root.active;
+                        selected: root.captions-open;
+                        keyboard-enabled: true;
+                        accessible-expandable: true;
+                        accessible-expanded: self.selected;
+                        icon-name: root.subtitle-mode == 3 ? "captions-off" : "captions";
+                        hint: root.labels.captions;
+                        clicked => {
+                            root.captions-open = !root.captions-open;
+                            root.rate-open = false;
+                            root.volume-open = false;
+                        }
+                    }
                     if root.captions-open : Rectangle {
                         x: -182px; y: -210px; width: 220px; height: 198px;
-                        border-radius: EchoTheme.radius-md; background: #10151ff5; border-width: 1px; border-color: EchoTheme.border-soft;
+                        border-radius: EchoTheme.radius-md; background: EchoTheme.surface-popup; border-width: 1px; border-color: EchoTheme.border-soft;
                         VerticalLayout {
                             padding: EchoTheme.space-sm; spacing: 3px;
                             Text { text: root.labels.captions; color: EchoTheme.text-secondary; font-size: EchoTheme.font-caption; }
-                            for mode in [0, 1, 2, 3] : Rectangle {
-                                height: 22px; background: transparent;
-                                Text {
-                                    x: 0; y: 0; width: parent.width; height: parent.height;
-                                    text: mode == 0 ? root.labels.bilingual : (mode == 1 ? root.labels.translation_only : (mode == 2 ? root.labels.original_only : root.labels.hidden));
-                                    color: root.subtitle-mode == mode ? EchoTheme.accent-primary : EchoTheme.text-body;
-                                    font-size: EchoTheme.font-body; vertical-alignment: center;
-                                }
-                                TouchArea { enabled: root.active; x: 0; y: 0; width: parent.width; height: parent.height; clicked => { root.set-subtitle-mode(mode); root.captions-open = false; } }
+                            for mode in [0, 1, 2, 3] : EchoChoiceButton {
+                                width: parent.width - 2 * EchoTheme.space-sm;
+                                height: 22px;
+                                border-radius: EchoTheme.radius-xs;
+                                enabled: root.active;
+                                label: mode == 0 ? root.labels.bilingual : (mode == 1 ? root.labels.translation_only
+                                    : (mode == 2 ? root.labels.original_only : root.labels.hidden));
+                                label-size: EchoTheme.font-body;
+                                horizontal-alignment: left;
+                                selected: root.subtitle-mode == mode;
+                                clicked => { root.set-subtitle-mode(mode); root.captions-open = false; }
                             }
                             Rectangle {
                                 height: 22px; background: transparent;
@@ -464,15 +524,17 @@ export component EchoControlBar inherits Rectangle {
                                 Text { x: parent.width - 64px; y: 0; width: 64px; height: parent.height; text: "+0.1s"; color: EchoTheme.text-body; font-size: EchoTheme.font-caption; horizontal-alignment: right; vertical-alignment: center; }
                                 TouchArea { enabled: root.active; x: parent.width - 64px; y: 0; width: 64px; height: parent.height; accessible-role: button; accessible-label: root.labels.offset_forward; accessible-action-default => { if root.active { root.adjust-subtitle-offset(100); } } clicked => { root.adjust-subtitle-offset(100); } }
                             }
-                            Rectangle {
-                                height: 20px; background: transparent;
-                                Text { x: 0; y: 0; width: parent.width; height: parent.height; text: (root.subtitle-hover-pause ? "✓ " : "") + root.labels.hover_pause; color: EchoTheme.text-body; font-size: EchoTheme.font-caption; vertical-alignment: center; }
-                                TouchArea { enabled: root.active; x: 0; y: 0; width: parent.width; height: parent.height; clicked => { root.toggle-subtitle-hover-pause(); } }
+                            CaptionSwitch {
+                                enabled: root.active;
+                                label: root.labels.hover_pause;
+                                checked: root.subtitle-hover-pause;
+                                toggled => { root.toggle-subtitle-hover-pause(); }
                             }
-                            Rectangle {
-                                height: 20px; background: transparent;
-                                Text { x: 0; y: 0; width: parent.width; height: parent.height; text: (root.subtitle-backdrop ? "✓ " : "") + root.labels.backdrop; color: EchoTheme.text-body; font-size: EchoTheme.font-caption; vertical-alignment: center; }
-                                TouchArea { enabled: root.active; x: 0; y: 0; width: parent.width; height: parent.height; clicked => { root.toggle-subtitle-backdrop(); } }
+                            CaptionSwitch {
+                                enabled: root.active;
+                                label: root.labels.backdrop;
+                                checked: root.subtitle-backdrop;
+                                toggled => { root.toggle-subtitle-backdrop(); }
                             }
                         }
                     }

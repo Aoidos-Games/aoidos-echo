@@ -64,12 +64,12 @@ export component EchoSubtitleOverlay inherits Rectangle {
             for line in root.primary-subtitle-lines : Rectangle {
                 width: parent.width;
                 height: primary-line-text.preferred-height;
-                background: primary-hit.has-hover ? #8de3d11c : transparent;
+                background: primary-hit.has-hover ? EchoTheme.subtitle-primary-hover : transparent;
                 primary-line-text := Text {
                     x: 0; y: 0; width: parent.width; height: parent.height;
                     text: line;
                     color: primary-hit.has-hover ? EchoTheme.accent-ready : EchoTheme.text-primary;
-                    stroke: root.subtitle-backdrop ? transparent : #080b11bf;
+                    stroke: root.subtitle-backdrop ? transparent : EchoTheme.subtitle-stroke;
                     stroke-width: 2px;
                     font-size: EchoTheme.font-subtitle-primary;
                     font-weight: 650;
@@ -91,12 +91,12 @@ export component EchoSubtitleOverlay inherits Rectangle {
             for line in root.secondary-subtitle-lines : Rectangle {
                 width: parent.width;
                 height: secondary-line-text.preferred-height;
-                background: secondary-hit.has-hover ? #91b9ff18 : transparent;
+                background: secondary-hit.has-hover ? EchoTheme.subtitle-secondary-hover : transparent;
                 secondary-line-text := Text {
                     x: 0; y: 0; width: parent.width; height: parent.height;
                     text: line;
                     color: secondary-hit.has-hover ? EchoTheme.text-primary : EchoTheme.text-secondary;
-                    stroke: root.subtitle-backdrop ? transparent : #080b11bf;
+                    stroke: root.subtitle-backdrop ? transparent : EchoTheme.subtitle-stroke;
                     stroke-width: 2px;
                     font-size: EchoTheme.font-subtitle-secondary;
                     font-weight: 500;

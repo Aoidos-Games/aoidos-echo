@@ -1,5 +1,7 @@
 //! 需要真实窗口系统的桌面回归，覆盖控件命中、像素呈现和自动回退。
 
+mod theme;
+
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -68,6 +70,57 @@ fn desktop_welcome_smoke() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn progress_ranges() -> ModelRc<ui::TimelineRange> {
+    ModelRc::new(VecModel::from(vec![
+        ui::TimelineRange {
+            start: 0.05,
+            end: 0.25,
+            kind: 0,
+        },
+        ui::TimelineRange {
+            start: 0.30,
+            end: 0.55,
+            kind: 1,
+        },
+        ui::TimelineRange {
+            start: 0.65,
+            end: 0.90,
+            kind: 2,
+        },
+    ]))
+}
+
+fn progress_colors(window: &ui::EchoMainWindow) -> [slint::Color; 3] {
+    let theme = window.global::<ui::EchoTheme>();
+    [
+        theme.get_subtitle_cache_color(),
+        theme.get_subtitle_recognition_color(),
+        theme.get_subtitle_translation_color(),
+    ]
+}
+
+fn has_progress_track(
+    snapshot: &slint::SharedPixelBuffer<slint::Rgba8Pixel>,
+    progress_colors: [slint::Color; 3],
+) -> bool {
+    let width = snapshot.width() as usize;
+    let height = snapshot.height() as usize;
+    // 三个独立区段应在字幕轨的同一行出现，而不是只画出图例色标。
+    (height * 3 / 4..height).any(|y| {
+        [width / 6, width * 2 / 5, width * 3 / 4]
+            .into_iter()
+            .zip(progress_colors)
+            .all(|(x, color)| {
+                let i = (y * width + x) * 4;
+                let expected = [color.red(), color.green(), color.blue()];
+                snapshot.as_bytes()[i..i + 3]
+                    .iter()
+                    .zip(expected)
+                    .all(|(&actual, channel)| actual.abs_diff(channel) <= 3)
+            })
+    })
+}
+
 /// 读取视频和字幕轨的实际像素。失败时让下一次绘制重试，超时保留最后的回读信息。
 fn verify_video_snapshot(
     window: &slint::Window,
@@ -95,20 +148,7 @@ fn verify_video_snapshot(
         .iter()
         .zip([[29, 54, 79], [53, 54, 114]])
         .all(|(pixel, expected)| pixel.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 4));
-    // 三个独立区段应在字幕轨的同一行出现，而不是只画出图例色标。
-    let has_progress_track = (height * 3 / 4..height).any(|y| {
-        [width / 6, width * 2 / 5, width * 3 / 4]
-            .into_iter()
-            .zip(progress_colors)
-            .all(|(x, color)| {
-                let i = (y * width + x) * 4;
-                let expected = [color.red(), color.green(), color.blue()];
-                snapshot.as_bytes()[i..i + 3]
-                    .iter()
-                    .zip(expected)
-                    .all(|(&actual, channel)| actual.abs_diff(channel) <= 3)
-            })
-    });
+    let has_progress_track = has_progress_track(&snapshot, progress_colors);
     if has_video && has_progress_track {
         Ok(())
     } else {
@@ -130,33 +170,13 @@ fn desktop_slint_smoke() -> Result<(), Box<dyn std::error::Error>> {
     window.set_is_playing(true);
     window.set_has_media(true);
     super::apply_locale(&window, super::Locale::En);
-    window.set_timeline_ranges(ModelRc::new(VecModel::from(vec![
-        ui::TimelineRange {
-            start: 0.05,
-            end: 0.25,
-            kind: 0,
-        },
-        ui::TimelineRange {
-            start: 0.30,
-            end: 0.55,
-            kind: 1,
-        },
-        ui::TimelineRange {
-            start: 0.65,
-            end: 0.90,
-            kind: 2,
-        },
-    ])));
+    window.set_timeline_ranges(progress_ranges());
     let theme = window.global::<ui::EchoTheme>();
     window.window().set_size(LogicalSize::new(
         theme.get_window_min_width(),
         theme.get_window_min_height(),
     ));
-    let progress_colors = [
-        theme.get_subtitle_cache_color(),
-        theme.get_subtitle_recognition_color(),
-        theme.get_subtitle_translation_color(),
-    ];
+    let progress_colors = progress_colors(&window);
     let failure = Rc::new(RefCell::new(Some("窗口提前退出".to_owned())));
     let outcome = Rc::clone(&failure);
     let renderer_for_timer = renderer.clone();
