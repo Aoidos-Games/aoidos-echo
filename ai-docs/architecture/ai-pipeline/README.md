@@ -4,8 +4,10 @@
 
 - 主进程分别启动并托管 **`aoidos-asr-worker`**（Silero VAD + `whisper.cpp`）与 **`aoidos-llm-worker`**（`llama.cpp` / 轻量 NMT）。
 - **传输通道**：采用父子进程 **`stdin` / `stdout` 管道**传递二进制帧，**`stderr`** 专用于结构化日志（JSON Lines）。
+  - 每个 Worker 的日志快照保留最近 128 行。单行内容最多 16 KiB，行尾的 LF 或 CRLF 不计入上限。持续排空超长行，跳过无效 UTF-8 行并继续接收后续记录。
   - 16kHz `f32` 单声道音频码率仅约 64 KB/s，管道吞吐充裕；无临时 Socket 文件或端口冲突；主进程异常退出时操作系统自动通过管道 EOF 触发子进程回收。
 - **帧结构**：`[u32_le payload_len][u8 frame_type][payload bytes]`
+  - 单帧载荷上限 16 MiB。发送前先检查字节数再复制请求或编码 PCM。超限请求留在本地，已握手会话仍可继续使用。接收时先校验帧头再分配正文。
   - `ControlHello`、`AsrSegment`、`TranslateBatch` 与 `TranslateResult` 使用 UTF-8 JSON。音频数据帧直接传输小端 `f32` PCM。
   - ASR 响应的时间戳相对于当前 PCM 窗口，宿主换算到媒体时间轴。`TranslateBatch` 带上最近三句原文和 JSON 术语表，返回行数漂移时逐句重试。
 - **Seek 抢占与异常恢复**：

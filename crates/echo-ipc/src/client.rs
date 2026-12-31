@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read as _};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::{
-    Frame, FrameType, IpcError, MAX_PAYLOAD_BYTES, WorkerKind, encode_pcm_f32_le, read_frame,
+    Frame, FrameType, IpcError, WorkerKind, encode_pcm_f32_le, read_frame, validate_payload_len,
     write_frame,
 };
 
@@ -33,6 +33,7 @@ pub const TRANSLATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_STDERR_LOG_LINES: usize = 128;
+const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
 
 enum WriterCommand {
     Write {
@@ -218,7 +219,7 @@ impl SidecarClient {
         }
     }
 
-    /// 返回当前已收集的最近 `stderr` JSONL 日志快照。
+    /// 返回最近 128 条有效 UTF-8 日志。单行超过 16 KiB（不含行尾）时跳过整行。
     #[must_use]
     pub fn recent_stderr_logs(&self) -> Vec<String> {
         self.stderr_logs
@@ -234,13 +235,13 @@ impl SidecarClient {
 
     /// 发送握手帧，并允许调用方覆盖默认期限。
     pub fn hello_with_timeout(&mut self, timeout: Duration) -> Result<String, IpcError> {
-        let reply = self.request(
+        self.request(
             FrameType::ControlHello,
             Vec::new(),
             FrameType::ControlHello,
             timeout,
-        )?;
-        Ok(String::from_utf8_lossy(&reply).into_owned())
+        )
+        .map(String::from_utf8_lossy_owned)
     }
 
     /// 发送心跳 `Ping` 帧并校验 `Pong` 载荷往返一致。
@@ -254,6 +255,7 @@ impl SidecarClient {
         nonce: &[u8],
         timeout: Duration,
     ) -> Result<Vec<u8>, IpcError> {
+        self.check_request(nonce.len())?;
         let reply = self.request(FrameType::Ping, nonce.to_vec(), FrameType::Pong, timeout)?;
         if reply != nonce {
             self.fail_session();
@@ -273,14 +275,15 @@ impl SidecarClient {
         samples: &[f32],
         timeout: Duration,
     ) -> Result<String, IpcError> {
+        self.check_request(std::mem::size_of_val(samples))?;
         let payload = encode_pcm_f32_le(samples);
-        let reply = self.request(
+        self.request(
             FrameType::AudioPcmChunk,
             payload,
             FrameType::AsrSegment,
             timeout,
-        )?;
-        Ok(String::from_utf8_lossy(&reply).into_owned())
+        )
+        .map(String::from_utf8_lossy_owned)
     }
 
     /// 向 `aoidos-llm-worker` 发送批译请求并读取 `TranslateResult` 响应。
@@ -294,13 +297,14 @@ impl SidecarClient {
         request_json: &[u8],
         timeout: Duration,
     ) -> Result<String, IpcError> {
-        let reply = self.request(
+        self.check_request(request_json.len())?;
+        self.request(
             FrameType::TranslateBatch,
             request_json.to_vec(),
             FrameType::TranslateResult,
             timeout,
-        )?;
-        Ok(String::from_utf8_lossy(&reply).into_owned())
+        )
+        .map(String::from_utf8_lossy_owned)
     }
 
     /// 发送 `CancelJob` 帧中断当前低优先级推理。
@@ -359,7 +363,6 @@ impl SidecarClient {
         timeout: Duration,
     ) -> Result<Vec<u8>, IpcError> {
         let started = Instant::now();
-        self.ensure_running()?;
         self.send_frame(
             Frame {
                 frame_type: req_type,
@@ -419,29 +422,27 @@ impl SidecarClient {
             }
         };
 
-        if reply.frame_type == FrameType::Error {
-            return Err(IpcError::UnexpectedReply {
-                expected: expected_reply,
-                actual: reply.frame_type,
-                detail: String::from_utf8_lossy(&reply.payload).into_owned(),
-            });
-        }
         if reply.frame_type != expected_reply {
-            self.fail_session();
+            if reply.frame_type != FrameType::Error {
+                self.fail_session();
+            }
             return Err(IpcError::UnexpectedReply {
                 expected: expected_reply,
                 actual: reply.frame_type,
-                detail: String::from_utf8_lossy(&reply.payload).into_owned(),
+                detail: String::from_utf8_lossy_owned(reply.payload),
             });
         }
         Ok(reply.payload)
     }
 
-    fn send_frame(&mut self, frame: Frame, timeout: Duration) -> Result<(), IpcError> {
-        if frame.payload.len() > MAX_PAYLOAD_BYTES {
-            return Err(IpcError::PayloadTooLarge(frame.payload.len()));
-        }
+    fn check_request(&self, bytes: usize) -> Result<(), IpcError> {
+        // 保持关闭会话的错误优先级。准备载荷时可能收到取消，实际入队前仍须检查。
         self.ensure_running()?;
+        validate_payload_len(bytes)
+    }
+
+    fn send_frame(&mut self, frame: Frame, timeout: Duration) -> Result<(), IpcError> {
+        self.check_request(frame.payload.len())?;
         let (completed_tx, completed_rx) = mpsc::sync_channel(1);
         let command = WriterCommand::Write {
             frame,
@@ -625,14 +626,79 @@ fn stdout_loop(mut stdout: ChildStdout, frames: SyncSender<Result<Option<Frame>,
 }
 
 fn stderr_loop(stderr: std::process::ChildStderr, logs: Arc<Mutex<VecDeque<String>>>) {
-    let reader = BufReader::new(stderr);
-    for line in reader.lines().map_while(Result::ok) {
-        if let Ok(mut guard) = logs.lock() {
-            if guard.len() >= MAX_STDERR_LOG_LINES {
+    read_stderr_lines(BufReader::new(stderr), &logs);
+}
+
+fn read_stderr_lines(mut reader: impl BufRead, logs: &Mutex<VecDeque<String>>) {
+    // 上限外只多读 CRLF 两字节。超长记录直接排空，避免阻塞 Worker 的下一次写入。
+    const LIMIT: usize = MAX_STDERR_LINE_BYTES + 2;
+    let mut line = Vec::with_capacity(LIMIT);
+    loop {
+        line.clear();
+        if matches!(
+            reader
+                .by_ref()
+                .take(LIMIT as u64)
+                .read_until(b'\n', &mut line),
+            Ok(0) | Err(_)
+        ) {
+            break;
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+        } else if line.len() == LIMIT {
+            if reader.skip_until(b'\n').is_err() {
+                break;
+            }
+            continue;
+        }
+        if line.len() <= MAX_STDERR_LINE_BYTES
+            && let Ok(text) = std::str::from_utf8(&line)
+            && let Ok(mut guard) = logs.lock()
+        {
+            if guard.len() == MAX_STDERR_LOG_LINES {
                 guard.pop_front();
             }
-            guard.push_back(line);
+            guard.push_back(text.to_owned());
         }
+    }
+}
+
+#[cfg(test)]
+mod stderr_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn capture(input: Vec<u8>) -> VecDeque<String> {
+        let logs = Mutex::new(VecDeque::new());
+        read_stderr_lines(BufReader::with_capacity(31, Cursor::new(input)), &logs);
+        logs.into_inner().unwrap_or_else(|_| panic!("日志锁异常"))
+    }
+
+    #[test]
+    fn skips_invalid_and_oversized_lines_without_losing_the_next_record() {
+        let mut input = b"first\r\n".to_vec();
+        input.extend(std::iter::repeat_n(b'x', MAX_STDERR_LINE_BYTES * 2 + 7));
+        input.extend_from_slice(b"\n\xffinvalid\nlast-without-newline");
+        assert_eq!(capture(input), ["first", "last-without-newline"]);
+    }
+
+    #[test]
+    fn retains_only_recent_stderr_records() {
+        let lines = (0..=MAX_STDERR_LOG_LINES)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(capture(lines.join("\n").into_bytes()), &lines[1..]);
+    }
+
+    #[test]
+    fn accepts_exact_limit_with_crlf_and_rejects_an_extra_byte() {
+        let exact = "a".repeat(MAX_STDERR_LINE_BYTES);
+        let input = format!("{exact}\r\n{exact}b\n{exact}c");
+        assert_eq!(capture(input.into_bytes()), [exact]);
     }
 }
 
@@ -671,6 +737,31 @@ mod tests {
         );
         let pong = worker.ping_with_timeout(b"", Duration::from_secs(1));
         assert!(matches!(pong, Ok(payload) if payload.is_empty()));
+        assert!(worker.shutdown().is_ok());
+    }
+
+    #[test]
+    fn error_reply_keeps_session_alive_and_replaces_invalid_utf8() {
+        let mut worker = shell_worker(
+            "dd bs=5 count=1 of=/dev/null 2>/dev/null; printf '\\003\\000\\000\\000\\377a\\377b'; dd bs=5 count=1 of=/dev/null 2>/dev/null; printf '\\000\\000\\000\\000\\003'",
+        );
+        let reply = worker.hello_with_timeout(Duration::from_secs(2));
+        assert!(
+            matches!(
+                reply,
+                Err(crate::IpcError::UnexpectedReply {
+                    expected: FrameType::ControlHello,
+                    actual: FrameType::Error,
+                    ref detail,
+                }) if detail == "a\u{fffd}b"
+            ),
+            "{reply:?}"
+        );
+        let pong = worker.ping_with_timeout(b"", Duration::from_secs(2));
+        assert!(
+            matches!(pong, Ok(ref payload) if payload.is_empty()),
+            "{pong:?}"
+        );
         assert!(worker.shutdown().is_ok());
     }
 

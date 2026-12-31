@@ -26,6 +26,14 @@ pub const IPC_ABI_MAJOR: u32 = 1;
 /// 单帧最大载荷长度（16 MiB），防止损坏流触发内存溢出。
 pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 
+fn validate_payload_len(len: usize) -> Result<(), IpcError> {
+    if len > MAX_PAYLOAD_BYTES {
+        Err(IpcError::PayloadTooLarge(len))
+    } else {
+        Ok(())
+    }
+}
+
 /// 独立 AI Sidecar 类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkerKind {
@@ -149,11 +157,9 @@ impl From<io::Error> for IpcError {
 
 /// 将二进制帧写入输出流并立即刷新。
 pub fn write_frame<W: Write>(writer: &mut W, frame: &Frame) -> Result<(), IpcError> {
-    if frame.payload.len() > MAX_PAYLOAD_BYTES {
-        return Err(IpcError::PayloadTooLarge(frame.payload.len()));
-    }
-    let len = u32::try_from(frame.payload.len())
-        .map_err(|_| IpcError::PayloadTooLarge(frame.payload.len()))?;
+    validate_payload_len(frame.payload.len())?;
+    // 长度已由协议上限约束，必然可表示为 u32。
+    let len = frame.payload.len() as u32;
     let mut header = [0_u8; 5];
     header[0..4].copy_from_slice(&len.to_le_bytes());
     header[4] = frame.frame_type as u8;
@@ -185,9 +191,7 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Option<Frame>, IpcError> {
     }
 
     let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-    if len > MAX_PAYLOAD_BYTES {
-        return Err(IpcError::PayloadTooLarge(len));
-    }
+    validate_payload_len(len)?;
     let frame_type = FrameType::try_from(header[4])?;
     let mut payload = vec![0_u8; len];
     if len > 0 {
@@ -202,11 +206,11 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Option<Frame>, IpcError> {
 /// 将 16kHz Mono `f32` PCM 采样编码为小端字节数组供 `AudioPcmChunk` 帧直接透传。
 #[must_use]
 pub fn encode_pcm_f32_le(samples: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(samples.len() * 4);
-    for &sample in samples {
-        bytes.extend_from_slice(&sample.to_le_bytes());
-    }
-    bytes
+    samples
+        .iter()
+        .map(|sample| sample.to_le_bytes())
+        .collect::<Vec<_>>()
+        .into_flattened()
 }
 
 /// 将小端字节数组解码为 `f32` PCM 采样切片。
@@ -270,5 +274,58 @@ mod tests {
         let llm = WorkerKind::Llm.binary_filename();
         assert!(asr.starts_with("aoidos-asr-worker"));
         assert!(llm.starts_with("aoidos-llm-worker"));
+    }
+
+    #[test]
+    fn payload_length_validation_reports_exact_boundary_size() {
+        assert!(validate_payload_len(MAX_PAYLOAD_BYTES).is_ok());
+        assert!(matches!(
+            validate_payload_len(MAX_PAYLOAD_BYTES + 1),
+            Err(IpcError::PayloadTooLarge(len)) if len == MAX_PAYLOAD_BYTES + 1
+        ));
+    }
+
+    #[test]
+    fn wire_round_trip_accepts_the_limit_and_rejects_the_next_byte() -> Result<(), IpcError> {
+        let mut frame = Frame {
+            frame_type: FrameType::Ping,
+            payload: vec![0x5a; MAX_PAYLOAD_BYTES],
+        };
+        let mut bytes = Vec::with_capacity(5 + MAX_PAYLOAD_BYTES);
+        write_frame(&mut bytes, &frame)?;
+        assert_eq!(bytes.len(), 5 + MAX_PAYLOAD_BYTES);
+        let Some(decoded) = read_frame(&mut bytes.as_slice())? else {
+            panic!("最大载荷的帧不能被读成 EOF");
+        };
+        assert_eq!(decoded.frame_type, frame.frame_type);
+        assert_eq!(decoded.payload.len(), frame.payload.len());
+        assert!(decoded.payload == frame.payload, "最大载荷应逐字节往返");
+        bytes.clear();
+        frame.payload.push(0);
+        assert!(
+            matches!(write_frame(&mut bytes, &frame), Err(IpcError::PayloadTooLarge(n)) if n == MAX_PAYLOAD_BYTES + 1)
+        );
+        assert!(bytes.is_empty(), "拒绝超限帧前不可写入帧头");
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_header_is_rejected_before_reading_the_body() {
+        let mut header = (MAX_PAYLOAD_BYTES as u32 + 1).to_le_bytes().to_vec();
+        header.push(FrameType::AudioPcmChunk as u8);
+        assert!(matches!(
+            read_frame(&mut Cursor::new(header)),
+            Err(IpcError::PayloadTooLarge(len)) if len == MAX_PAYLOAD_BYTES + 1
+        ));
+    }
+
+    #[test]
+    fn pcm_encoding_preserves_bits_in_little_endian_order() {
+        let samples = [f32::from_bits(0x7fc0_1234), -0.0, f32::NEG_INFINITY];
+        let encoded = encode_pcm_f32_le(&samples);
+        assert_eq!(
+            encoded,
+            [0x34, 0x12, 0xc0, 0x7f, 0, 0, 0, 0x80, 0, 0, 0x80, 0xff]
+        );
     }
 }
