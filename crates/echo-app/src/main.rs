@@ -86,10 +86,12 @@ fn run_desktop_gui_with_fallback(
             eprintln!("wgpu 桌面后端启动失败，尝试软件后端：{error}");
             let executable = std::env::current_exe()
                 .map_err(|err| slint::PlatformError::Other(err.to_string()))?;
-            let status = std::process::Command::new(executable)
+            let mut fallback = std::process::Command::new(executable);
+            fallback
                 .args(std::env::args_os().skip(1))
-                .env("SLINT_BACKEND", "winit-software")
-                .status()
+                .env("SLINT_BACKEND", "winit-software");
+            let status = aoidos_platform::spawn_background(&mut fallback)
+                .and_then(|mut child| child.wait())
                 .map_err(|err| slint::PlatformError::Other(err.to_string()))?;
             if status.success() {
                 Ok(())

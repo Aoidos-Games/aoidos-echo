@@ -193,52 +193,19 @@ jobs:
       - name: Build release staging trees
         run: cargo xtask package --target win-x64
       - name: Assemble MSI and CLI archive
+        timeout-minutes: 15
         shell: pwsh
         run: |
-          dotnet tool install --global wix --version 5.0.2
-          $env:PATH += ";$env:USERPROFILE\.dotnet\tools"
-          @'
-          <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-            <Package Name="Aoidos Echo" Manufacturer="Aoidos-Games" Version="__VERSION__" UpgradeCode="7BC5A1D8-0B39-4CA3-89B8-8CEEF8B10B4F" Scope="perMachine">
-              <MajorUpgrade DowngradeErrorMessage="A newer Aoidos Echo is already installed." />
-              <MediaTemplate EmbedCab="yes" />
-              <StandardDirectory Id="ProgramFiles64Folder"><Directory Id="INSTALLFOLDER" Name="Aoidos Echo" /></StandardDirectory>
-            </Package>
-            <Fragment><DirectoryRef Id="INSTALLFOLDER"><Files Include="target\release-package\aoidos-echo\**" /></DirectoryRef></Fragment>
-          </Wix>
-          '@ | Set-Content product.wxs
-          $releaseVersion = $env:GITHUB_REF_NAME -replace '^v',''
-          if ($releaseVersion -notmatch '^\d+\.\d+\.\d+$') { throw "Expected a numeric release tag" }
-          (Get-Content product.wxs -Raw).Replace('__VERSION__',$releaseVersion) | Set-Content product.wxs
-          wix build product.wxs -arch x64 -o Aoidos-Echo-windows-x64.msi
-          Compress-Archive -Path target/release-package/aoidos-echo-cli -DestinationPath Aoidos-Echo-CLI-windows-x64.zip
-          $msiInput = Join-Path $env:RUNNER_TEMP "echo-msi-input"
-          New-Item -ItemType Directory -Path $msiInput -Force | Out-Null
-          Copy-Item Aoidos-Echo-windows-x64.msi -Destination $msiInput
-          $msi = Join-Path $msiInput "Aoidos-Echo-windows-x64.msi"
-          $msiSmoke = Join-Path $env:RUNNER_TEMP "echo-msi-smoke"
-          $extract = Start-Process msiexec.exe -ArgumentList "/a `"$msi`" /qn TARGETDIR=`"$msiSmoke`"" -Wait -PassThru
-          if ($extract.ExitCode -ne 0) { throw "MSI administrative extraction failed: $($extract.ExitCode)" }
-          $app = Get-ChildItem -LiteralPath $msiSmoke -Recurse -Filter aoidos-echo.exe | Select-Object -First 1
-          if (!$app) { throw "MSI does not contain the desktop launcher" }
-          $started = Start-Process $app.FullName -ArgumentList "--version" -Wait -PassThru
-          if ($started.ExitCode -ne 0) { throw "MSI launcher failed: $($started.ExitCode)" }
-          $cliSmoke = Join-Path $env:RUNNER_TEMP "echo-cli-smoke"
-          Expand-Archive -LiteralPath Aoidos-Echo-CLI-windows-x64.zip -DestinationPath $cliSmoke
-          & (Join-Path $cliSmoke "aoidos-echo-cli\aoidos-echo-cli.exe") models
-          if ($LASTEXITCODE -ne 0) { throw "Portable CLI failed: $LASTEXITCODE" }
-          foreach ($artifact in @("Aoidos-Echo-windows-x64.msi","Aoidos-Echo-CLI-windows-x64.zip")) {
-            $bytes = (Get-Item $artifact).Length
-            Write-Host "$artifact`: $([math]::Round($bytes / 1MB, 1)) MiB compressed"
-            if ($bytes -gt 150MB) { throw "$artifact exceeds 150 MiB compressed artifact budget" }
-            if ($bytes -lt 50MB) { Write-Host "Notice: below 50 MiB target; no padding is added" }
-          }
+          $tools = Join-Path $env:RUNNER_TEMP 'echo-wix'
+          dotnet tool install --tool-path $tools wix --version 5.0.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./.github/ci/windows-package.ps1 -Tag $env:GITHUB_REF_NAME -WixPath (Join-Path $tools 'wix.exe')
       - uses: actions/upload-artifact@v7
         with:
           name: release-windows-x64
           path: |
-            Aoidos-Echo-windows-x64.msi
-            Aoidos-Echo-CLI-windows-x64.zip
+            target/windows-release/Aoidos-Echo-windows-x64.msi
+            target/windows-release/Aoidos-Echo-CLI-windows-x64.zip
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')

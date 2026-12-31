@@ -313,7 +313,8 @@ fn write_launcher(directory: &Path, name: &str, target: SdkTarget, scratch: &Pat
         let build = Staging::create(scratch, "launcher")?;
         let wrapper_source = build.path().join("aoidos_launcher.rs");
         let compiled = build.path().join(executable_name(name));
-        let subsystem = if name == "aoidos-echo" {
+        let desktop = name == "aoidos-echo";
+        let subsystem = if desktop {
             "#![windows_subsystem = \"windows\"]\n"
         } else {
             ""
@@ -330,7 +331,14 @@ fn launch() -> Result<i32, Box<dyn std::error::Error>> {{
     let binary = media.join("{target_name}");
     let inherited = env::var_os("PATH").unwrap_or_default();
     let paths = std::iter::once(media.clone()).chain(env::split_paths(&inherited));
-    let status = Command::new(binary)
+    let mut command = Command::new(binary);
+    if {desktop} {{
+        // 桌面程序兼作无头入口，双击启动时避免它额外打开一个控制台。
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }}
+    let status = command
         .args(env::args_os().skip(1))
         .env("AOIDOS_SDK_DIR", sdk)
         .env("AOIDOS_SDK_MEDIA_LIB_DIR", media)
