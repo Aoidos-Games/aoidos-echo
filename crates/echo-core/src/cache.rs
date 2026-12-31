@@ -21,24 +21,23 @@ pub struct MediaFingerprint {
 impl MediaFingerprint {
     /// 从支持 `Read + Seek` 的媒体源计算“头 64KB + 尾 64KB + 文件大小”快速指纹。
     pub fn compute<R: Read + Seek>(reader: &mut R) -> io::Result<Self> {
+        Self::compute_with_window(reader, FINGERPRINT_WINDOW_BYTES)
+    }
+
+    fn compute_with_window<R: Read + Seek>(reader: &mut R, window: usize) -> io::Result<Self> {
         let file_size = reader.seek(SeekFrom::End(0))?;
-        reader.seek(SeekFrom::Start(0))?;
-
-        let head_len = usize::try_from(file_size)
-            .unwrap_or(FINGERPRINT_WINDOW_BYTES)
-            .min(FINGERPRINT_WINDOW_BYTES);
-        let mut head = vec![0_u8; head_len];
-        reader.read_exact(&mut head)?;
-
-        let mut tail = Vec::new();
-        if file_size > FINGERPRINT_WINDOW_BYTES as u64 {
-            let tail_start = file_size - (FINGERPRINT_WINDOW_BYTES as u64);
-            reader.seek(SeekFrom::Start(tail_start))?;
-            tail.resize(FINGERPRINT_WINDOW_BYTES, 0);
-            reader.read_exact(&mut tail)?;
+        reader.rewind()?;
+        let head_len = file_size.min(window as u64) as usize;
+        let tail_len = if file_size > window as u64 { window } else { 0 };
+        // 头尾复用一次分配。短于两个窗口的媒体仍按原有顺序对重叠部分采样两次。
+        let mut data = vec![0; head_len + tail_len];
+        let (head, tail) = data.split_at_mut(head_len);
+        reader.read_exact(head)?;
+        if !tail.is_empty() {
+            reader.seek(SeekFrom::Start(file_size - tail_len as u64))?;
+            reader.read_exact(tail)?;
         }
-
-        Ok(Self::from_slices(file_size, &head, &tail))
+        Ok(Self::from_slices(file_size, head, tail))
     }
 
     /// 基于文件大小与头/尾字节切片确定性构造指纹（便于纯内存单测）。
@@ -199,22 +198,50 @@ mod tests {
 
     #[test]
     fn fingerprint_distinguishes_tail_changes_on_large_streams() {
-        let buf_a = vec![0x11_u8; FINGERPRINT_WINDOW_BYTES * 2 + 100];
+        // 快速模式仍覆盖不相邻的头尾窗口，只缩短交给解释器的字节序列。
+        let window = if cfg!(miri) && option_env!("YUKI_MIRI_SMALL") == Some("1") {
+            128
+        } else {
+            FINGERPRINT_WINDOW_BYTES
+        };
+        let buf_a = vec![0x11_u8; window * 2 + 100];
         let mut buf_b = buf_a.clone();
         if let Some(last) = buf_b.last_mut() {
             *last = 0x22;
         }
 
-        let fp_a = match MediaFingerprint::compute(&mut Cursor::new(&buf_a)) {
+        let fp_a = match MediaFingerprint::compute_with_window(&mut Cursor::new(&buf_a), window) {
             Ok(v) => v,
             Err(err) => panic!("计算指纹 A 失败：{err}"),
         };
-        let fp_b = match MediaFingerprint::compute(&mut Cursor::new(&buf_b)) {
+        let fp_b = match MediaFingerprint::compute_with_window(&mut Cursor::new(&buf_b), window) {
             Ok(v) => v,
             Err(err) => panic!("计算指纹 B 失败：{err}"),
         };
         assert_eq!(fp_a.file_size, fp_b.file_size);
         assert_ne!(fp_a.digest_hex, fp_b.digest_hex);
+    }
+
+    #[test]
+    fn fingerprint_preserves_short_and_overlapping_windows() -> io::Result<()> {
+        for bytes in [&b""[..], b"abcd", b"abcde", b"abcdefgh", b"abcdefghi"] {
+            let actual = MediaFingerprint::compute_with_window(&mut Cursor::new(bytes), 4)?;
+            let head = &bytes[..bytes.len().min(4)];
+            let tail = if bytes.len() > 4 {
+                &bytes[bytes.len() - 4..]
+            } else {
+                &[]
+            };
+            assert_eq!(
+                actual,
+                MediaFingerprint::from_slices(bytes.len() as u64, head, tail)
+            );
+        }
+        assert_eq!(
+            MediaFingerprint::compute(&mut Cursor::new(b"abc"))?,
+            MediaFingerprint::from_slices(3, b"abc", &[])
+        );
+        Ok(())
     }
 
     #[test]

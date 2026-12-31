@@ -61,7 +61,7 @@ flowchart LR
 | 工作区成员 | 职责 | 对外边界 |
 | --- | --- | --- |
 | `crates/echo-core` | 核心状态机、音画时钟同步、混合字幕时间区间调度、`BLAKE3` 指纹、配置与术语表管理 | 纯 Rust 领域契约，无窗口、数据库或 FFmpeg/GPU 依赖 |
-| `crates/echo-ipc` | 双 Sidecar 生命周期托管、心跳检测与 `stdin`/`stdout` 长度前缀二进制帧协议（`postcard`/`MessagePack` + 原始 `f32` PCM） | 进程托管与纯 Rust 帧编解码（成熟后可评估迁入 `aoidos-kit`） |
+| `crates/echo-ipc` | 双 Sidecar 生命周期托管、心跳检测与 `stdin`/`stdout` 长度前缀二进制帧协议（UTF-8 JSON + 原始 `f32` PCM） | 进程托管与纯 Rust 帧编解码（成熟后可评估迁入 `aoidos-kit`） |
 | `crates/echo-media` | 基于 `aoidos-kit` 的 `aoidos-media` 安全封装实现播放解复用、硬解降级、AI 预读 16kHz Mono 音轨抽取与 ASS 字幕光栅化调度（本仓零裸 FFI） | 仅使用 Safe Rust，输出托管视频帧、RGBA 字幕位图与音频缓冲 |
 | `crates/echo-audio` | `cpal` + `ringbuf` 音频输出、重采样消费与主同步时钟维护 | 音频设备控制与当前播放 PTS 查询 |
 | `crates/echo-render` | `wgpu` 视频与 ASS RGBA 纹理合成管线、NV12/P010 WGSL 着色器、Slint 纹理桥接 | 接收视频帧与 ASS 叠加位图并桥接至 Slint 图像控件 |
@@ -70,6 +70,6 @@ flowchart LR
 | `crates/echo-cli` | 共享无头批处理引擎（命令行参数解析、队列调度、进度条、`.srt` 自动落盘），无 GUI 依赖 | 同时供 `echo-app`（内置 `sub` 子命令）与 `echo-cli-bin` 消费 |
 | `crates/echo-app` | 主桌面端二进制 `aoidos-echo`（终端传 `sub` 子命令时在 Slint 初始化前直接分发至 `echo-cli`；无参数启动 Slint GUI 与无边框窗口适配） | 桌面端组合根装配 |
 | `crates/echo-cli-bin` | 极薄独立无头二进制 `aoidos-echo-cli`（零 Slint/GUI/窗口系统依赖），供 Linux 服务器、Docker 与 NAS 使用 | 独立命令行入口 |
-| `xtask` | 自动化工具：`fetch-sdk`（按 `sdk-lock.toml` 拉取校验）、分层检查、质量验证与打包（复用 `aoidos-kit` 的 `aoidos-xtask`） | 统一开发与 CI 命令行入口 |
+| `xtask` | 自动化工具：`fetch-sdk`（按 `sdk-lock.toml` 拉取校验）、分层检查、质量验证与打包（复用 `yuki-kit` 的 `yuki-xtask`） | 统一开发与 CI 命令行入口 |
 
 跨平台路径、目录边界、后台进程启动（Windows `CREATE_NO_WINDOW`）、防覆盖发布（`file-publication`）与崩溃日志（`crash-reporting`）统一复用 `aoidos-kit` 的 `aoidos-platform`；FFmpeg 与 `libass` 的纯 C FFI 与 `unsafe` 边界（预生成 `bindgen` / 薄 `extern "C"`，不使用 `cxx`）收敛在 `aoidos-kit` 的 `aoidos-media` 中，保证 `aoidos-echo` 保持纯安全 Rust、零裸 FFI。详细依赖边与白名单见[分级依赖规范](../../standards/layering.md)。

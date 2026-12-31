@@ -724,14 +724,15 @@ impl PlayerController {
         let had_ass = self.wants_ass();
         self.invalidate_full_translation();
         self.subtitle_track = track;
-        if had_live != self.wants_live_subtitles() {
+        let use_live = self.wants_live_subtitles();
+        if had_live != use_live {
             self.retire_live_inference();
             self.inference_status = None;
-            self.reset_subtitles(self.clock.generation());
-        } else if !had_live {
+        }
+        if !had_live || !use_live {
             self.reset_subtitles(self.clock.generation());
         }
-        if self.wants_live_subtitles()
+        if use_live
             && self.live_inference.is_none()
             && let Some(path) = self.current_video.clone()
         {

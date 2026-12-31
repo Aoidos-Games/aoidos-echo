@@ -1,137 +1,23 @@
-//! `aoidos-echo` 工作区开发调度入口（复用 `aoidos-xtask` 核心，并扩展 `fetch-sdk`）。
+//! `aoidos-echo` 工作区开发调度入口（复用 `yuki-xtask` 核心，并扩展 `fetch-sdk`）。
 
 mod checks;
 mod desktop;
 mod fetch_sdk;
+mod miri;
 mod package;
+mod policy;
+mod publish;
 
-use checks::Checks;
 use std::env;
-use std::io::{self, Read};
+use std::io;
 use std::process::ExitCode;
 
-use aoidos_xtask::diagnostics::{self, MiriSpec};
-use aoidos_xtask::layering::{self, LayerSpec, LayeringPolicy};
-use aoidos_xtask::paths::Project;
-use aoidos_xtask::{Result, hooks, report_exit, run_format, test_scope};
+use checks::Checks;
+use policy::{HOOK_BINARY, XTASK_PACKAGE, validate_packages};
+use yuki_xtask::paths::Project;
+use yuki_xtask::{Result, diagnostics, hooks, report_exit, run_format};
 
-const XTASK_PACKAGE: &str = "xtask";
-const HOOK_BINARY: &str = "echo-git-hook";
 const COVERAGE_BASELINE_PCT: f64 = 80.0;
-
-// 与 ai-docs/standards/layering.md 的允许边一同维护。
-const LAYERING_POLICY: LayeringPolicy = LayeringPolicy {
-    layers: &[
-        LayerSpec {
-            package: "echo-core",
-            rank: 1,
-            allowed: &[],
-            zero_required_dependencies: false,
-        },
-        LayerSpec {
-            package: "echo-ipc",
-            rank: 1,
-            allowed: &[],
-            zero_required_dependencies: false,
-        },
-        LayerSpec {
-            package: "echo-media",
-            rank: 2,
-            allowed: &["echo-core"],
-            zero_required_dependencies: false,
-        },
-        LayerSpec {
-            package: "echo-audio",
-            rank: 2,
-            allowed: &["echo-core"],
-            zero_required_dependencies: false,
-        },
-        LayerSpec {
-            package: "echo-render",
-            rank: 2,
-            allowed: &["echo-core"],
-            zero_required_dependencies: false,
-        },
-        LayerSpec {
-            package: "echo-models",
-            rank: 2,
-            allowed: &["echo-core"],
-            zero_required_dependencies: false,
-        },
-        LayerSpec {
-            package: "echo-inference",
-            rank: 3,
-            allowed: &["echo-core", "echo-ipc", "echo-models"],
-            zero_required_dependencies: false,
-        },
-        LayerSpec {
-            package: "echo-cli",
-            rank: 4,
-            allowed: &[
-                "echo-core",
-                "echo-ipc",
-                "echo-inference",
-                "echo-media",
-                "echo-models",
-            ],
-            zero_required_dependencies: false,
-        },
-        LayerSpec {
-            package: "echo-app",
-            rank: 6,
-            allowed: &[
-                "echo-core",
-                "echo-ipc",
-                "echo-inference",
-                "echo-media",
-                "echo-audio",
-                "echo-render",
-                "echo-models",
-                "echo-cli",
-            ],
-            zero_required_dependencies: false,
-        },
-        LayerSpec {
-            package: "echo-cli-bin",
-            rank: 5,
-            allowed: &["echo-cli"],
-            zero_required_dependencies: false,
-        },
-        LayerSpec {
-            package: "xtask",
-            rank: 6,
-            allowed: &[],
-            zero_required_dependencies: false,
-        },
-    ],
-    // L1–L5（含独立无头入口）严禁引入 GUI 引擎、裸 C/C++ FFI 和静态 AI 推理库。
-    forbidden_engine_prefixes: &[
-        "slint",
-        "wgpu",
-        "ffmpeg-next",
-        "cxx",
-        "ggml",
-        "whisper-rs",
-        "llama-cpp",
-    ],
-    max_engine_free_rank: 5,
-    engine_adapters: &["echo-app"],
-    forbidden_product_prefixes: &["historia-"],
-};
-
-const MIRI_SPEC: MiriSpec<'static> = MiriSpec {
-    lib_packages: &[
-        "echo-core",
-        "echo-ipc",
-        "echo-media",
-        "echo-audio",
-        "echo-render",
-        "echo-models",
-        "echo-inference",
-        "echo-cli",
-    ],
-    bin_targets: &[],
-};
 
 fn main() -> ExitCode {
     report_exit(dispatch())
@@ -153,12 +39,9 @@ fn dispatch() -> Result {
             other => Err(format!("未知 format 参数：{other:?}\n{}", usage()).into()),
         },
         Some("lint") => match &args[1..] {
-            [flag] if flag == "--check" => {
-                layering::check_locked(&project, &LAYERING_POLICY)?;
-                Checks::load(&project)?.clippy(&project, &[])
-            }
+            [flag] if flag == "--check" => Checks::validated(&project)?.clippy(&project, &[]),
             [scope, flag] if scope == "layering" && flag == "--check" => {
-                layering::check_locked(&project, &LAYERING_POLICY)
+                Checks::validated(&project).map(|_| ())
             }
             [scope, flag] if scope == "clippy" && flag == "--check" => {
                 Checks::load(&project)?.clippy(&project, &[])
@@ -174,37 +57,23 @@ fn dispatch() -> Result {
         },
         Some("quality") => {
             reject_extra_args("quality", &args[1..])?;
-            checks::verify(&project, None)
+            checks::verify(&project)
         }
         Some("fetch-sdk") => fetch_sdk::run(&project, &args[1..]),
         Some("package") => package::run(&project, &args[1..]),
-        Some("ub-check") => {
-            reject_extra_args("ub-check", &args[1..])?;
-            diagnostics::miri_locked(&project, &MIRI_SPEC)
-        }
+        Some("ub-check") => miri::run(&project, &args[1..]),
+        Some("provision") => miri::provision(&project, &args[1..]),
         Some("coverage") => {
             reject_extra_args("coverage", &args[1..])?;
             diagnostics::coverage(&project, COVERAGE_BASELINE_PCT)
         }
         Some("dependency-audit") => {
             reject_extra_args("dependency-audit", &args[1..])?;
-            diagnostics::dependency_audit_locked(&project, "deny.toml")
+            diagnostics::dependency_audit(&project, "deny.toml")
         }
         Some("test-plan") => match &args[1..] {
-            [flag] if flag == "--ci" => {
-                let mut input = String::new();
-                io::stdin().read_to_string(&mut input)?;
-                let paths = input
-                    .lines()
-                    .filter(|line| !line.is_empty())
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>();
-                test_scope::write_ci_plan(&project, &paths, false, io::stdout().lock())?;
-                Ok(())
-            }
-            [flag, force] if flag == "--ci" && force == "--force-full" => {
-                test_scope::write_ci_plan(&project, &[], true, io::stdout().lock())?;
-                Ok(())
+            [flag, rest @ ..] if flag == "--ci" => {
+                checks::print_ci(&project, rest, io::stdin().lock(), io::stdout().lock())
             }
             [flag, rest @ ..] if flag == "--json" => {
                 checks::print_local(&project, parse_base_flag(rest)?, true)
@@ -231,31 +100,19 @@ fn dispatch() -> Result {
     }
 }
 
-fn validate_packages(packages: &[String]) -> Result {
-    for package in packages {
-        if !LAYERING_POLICY
-            .layers
-            .iter()
-            .any(|layer| layer.package == package)
-        {
-            return Err(format!("未知工作区包：{package}").into());
-        }
-    }
-    Ok(())
-}
-
 fn usage() -> &'static str {
-    "用法：cargo <format|lint|quality|ub-check|coverage|dependency-audit|test-plan|test-rust|verify-changed|hooks|xtask fetch-sdk|package>\n\
+    "用法：cargo <format|lint|quality|provision|ub-check|coverage|dependency-audit|test-plan|test-rust|verify-changed|hooks|xtask fetch-sdk|package>\n\
      - cargo format [--check]\n\
      - cargo lint [layering|clippy [--package <pkg>]] --check\n\
      - cargo quality\n\
      - cargo echo [视频路径 | sub … | models … | --version]\n\
      - cargo xtask fetch-sdk [--target <win-x64|linux-x64|macos-arm64>] [--package <media|ggml|asr-worker|llm-worker|ggml-cuda>] [--from-file <path>|--base-url <url>] [--cache-dir <dir>]\n\
      - cargo xtask package [--target <win-x64|linux-x64|macos-arm64>] [--out-dir <path>]\n\
-     - cargo ub-check\n\
+     - cargo provision --miri [--cache-info]\n\
+     - cargo ub-check [--quick] [--isolated] [--packages=<pkg,...>]\n\
      - cargo coverage\n\
      - cargo dependency-audit\n\
-     - cargo test-plan [--ci [--force-full] | [--json] [--base <ref>]]\n\
+     - cargo test-plan [--ci [--force-full | --base <ref>] | [--json] [--base <ref>]]\n\
      - cargo test-rust <--workspace | package ...>\n\
      - cargo verify-changed [--base <ref>]\n\
      - cargo hooks <install|check>"
@@ -272,7 +129,11 @@ fn reject_extra_args(name: &str, args: &[String]) -> Result {
 fn parse_base_flag(args: &[String]) -> Result<Option<&str>> {
     match args {
         [] => Ok(None),
-        [flag, reference] if flag == "--base" => Ok(Some(reference.as_str())),
+        [flag, reference]
+            if flag == "--base" && !reference.trim().is_empty() && !reference.starts_with('-') =>
+        {
+            Ok(Some(reference.as_str()))
+        }
         _ => Err(format!("未知参数：{args:?}\n{}", usage()).into()),
     }
 }

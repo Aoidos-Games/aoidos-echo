@@ -1,0 +1,40 @@
+name: Run Echo Miri tests
+description: Restore the isolated nightly and run the selected Echo library tests.
+inputs:
+  packages:
+    description: Comma-separated Miri libraries, empty for all supported libraries.
+    default: ""
+  quick:
+    description: Use smaller fixtures with the same test targets on ordinary PRs.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/setup-rust
+    - id: nightly
+      shell: bash
+      run: cargo provision --miri --cache-info >> "$GITHUB_OUTPUT"
+    - id: restore
+      uses: Yuki-Nagori/yuki-kit/.github/actions/path-cache@062d71e5af5fd088141829ed5a54e9a0571c85ff
+      with:
+        key: ${{ steps.nightly.outputs.key }}
+        path: ${{ steps.nightly.outputs.path }}
+    - name: Check selected Rust libraries
+      shell: bash
+      env:
+        QUICK: ${{ inputs.quick }}
+        PACKAGES: ${{ inputs.packages }}
+      run: |
+        set -euo pipefail
+        flags=(--isolated)
+        if [[ -n "$PACKAGES" ]]; then flags+=("--packages=$PACKAGES"); fi
+        if [[ "$QUICK" == true ]]; then flags+=(--quick); fi
+        cargo ub-check "${flags[@]}"
+    - if: success() && steps.restore.outputs.cache-hit != 'true'
+      uses: Yuki-Nagori/yuki-kit/.github/actions/path-cache@062d71e5af5fd088141829ed5a54e9a0571c85ff
+      continue-on-error: true
+      with:
+        mode: save
+        cache-hit: ${{ steps.restore.outputs.cache-hit }}
+        key: ${{ steps.nightly.outputs.key }}
+        path: ${{ steps.nightly.outputs.path }}

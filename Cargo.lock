@@ -138,29 +138,17 @@ checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 [[package]]
 name = "aoidos-media"
 version = "0.1.0"
-source = "git+https://github.com/Aoidos-Games/aoidos-kit?rev=3f533369b355716f67163d22db8f3137b558adc5#3f533369b355716f67163d22db8f3137b558adc5"
+source = "git+https://github.com/Aoidos-Games/aoidos-kit?rev=e0ba4793778c3f6b6a14eab987b8ae8ceb36058d#e0ba4793778c3f6b6a14eab987b8ae8ceb36058d"
 dependencies = [
- "aoidos-platform",
+ "yuki-platform",
 ]
 
 [[package]]
 name = "aoidos-platform"
 version = "0.1.0"
-source = "git+https://github.com/Aoidos-Games/aoidos-kit?rev=3f533369b355716f67163d22db8f3137b558adc5#3f533369b355716f67163d22db8f3137b558adc5"
+source = "git+https://github.com/Aoidos-Games/aoidos-kit?rev=e0ba4793778c3f6b6a14eab987b8ae8ceb36058d#e0ba4793778c3f6b6a14eab987b8ae8ceb36058d"
 dependencies = [
- "libc",
- "rustix 1.1.6",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "aoidos-xtask"
-version = "0.1.0"
-source = "git+https://github.com/Aoidos-Games/aoidos-kit?rev=3f533369b355716f67163d22db8f3137b558adc5#3f533369b355716f67163d22db8f3137b558adc5"
-dependencies = [
- "aoidos-platform",
- "serde_json",
- "sha2",
+ "yuki-platform",
 ]
 
 [[package]]
@@ -1310,12 +1298,11 @@ dependencies = [
 
 [[package]]
 name = "field-offset"
-version = "0.3.6"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38e2275cc4e4fc009b0669731a1e5ab7ebf11f469eaede2bab9309a5b4d6057f"
+checksum = "ad8997c5852f91b33ca373ba3682ce7bb3f17e42f92b801a138cd9ecec0b596c"
 dependencies = [
  "memoffset",
- "rustc_version",
 ]
 
 [[package]]
@@ -5928,8 +5915,9 @@ version = "0.1.0"
 dependencies = [
  "aoidos-media",
  "aoidos-platform",
- "aoidos-xtask",
+ "serde_json",
  "toml",
+ "yuki-xtask",
 ]
 
 [[package]]
@@ -5970,6 +5958,28 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
+]
+
+[[package]]
+name = "yuki-platform"
+version = "0.1.0"
+source = "git+https://github.com/Yuki-Nagori/yuki-kit?rev=062d71e5af5fd088141829ed5a54e9a0571c85ff#062d71e5af5fd088141829ed5a54e9a0571c85ff"
+dependencies = [
+ "libc",
+ "rustix 1.1.6",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "yuki-xtask"
+version = "0.1.0"
+source = "git+https://github.com/Yuki-Nagori/yuki-kit?rev=062d71e5af5fd088141829ed5a54e9a0571c85ff#062d71e5af5fd088141829ed5a54e9a0571c85ff"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "shlex",
+ "yuki-platform",
 ]
 
 [[package]]

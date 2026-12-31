@@ -63,19 +63,20 @@ pub(crate) fn refresh(window: &EchoMainWindow, controller: &PlayerController) {
         .iter()
         .position(|track| *track == controller.subtitle_track());
     window.set_selected_subtitle_track(selected.map_or(-1, |index| index as i32));
-    window.set_recognition_audio(controller.recognition_audio().map_or_else(
-        || labels.no_audio,
-        |track| {
-            let summary = format!(
-                "#{} · {} · {} Hz / {} ch",
-                track.stream_index, track.codec_name, track.sample_rate, track.channels
-            );
-            match &track.language {
-                Some(language) => format!("{summary} · {language}").into(),
-                None => summary.into(),
-            }
-        },
-    ));
+    window.set_recognition_audio(
+        controller
+            .recognition_audio()
+            .map_or(labels.no_audio, |track| {
+                let summary = format!(
+                    "#{} · {} · {} Hz / {} ch",
+                    track.stream_index, track.codec_name, track.sample_rate, track.channels
+                );
+                match &track.language {
+                    Some(language) => format!("{summary} · {language}").into(),
+                    None => summary.into(),
+                }
+            }),
+    );
     window.set_decoder_backend(match controller.active_backend() {
         HwAccelBackend::D3d11Va => "D3D11VA".into(),
         HwAccelBackend::VaApi => "VA-API".into(),
