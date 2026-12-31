@@ -18,7 +18,7 @@ Linux 仅接受绝对路径的 XDG 目录变量。未设置或设置为相对路
 | 播放列表 | 缓存根下的 `playlist.json` | 原子替换保存媒体路径和队列顺序。启动和查看列表时移除已不存在的文件路径。多个实例分别维护各自的队列，重启后恢复最近一次成功保存的队列。 |
 | 最近播放 | 数据根下的 `recent-media.json` 及 `recent-media.lock` | 保存最多五个媒体路径，后台写入使用独立锁文件。 |
 | 原生崩溃日志 | 缓存根下的 `crash-logs/aoidos-echo-crash-<pid>.log` | 桌面进程崩溃时由 Kit 写入本地文件。Sidecar 日志经 `stderr` 传回宿主，IPC 层保留最近的日志行供诊断。 |
-| 生成的 SRT | 输入视频的同级目录 | CLI 默认生成 `<视频名>.srt`。桌面完整任务的导出使用 `<视频名>.<语言>.srt`。已有文件时依次尝试 `.aoidos.srt`、`.aoidos.2.srt` 等名称。媒体目录无法写入时，已提交的字幕仍可从数据库恢复。 |
+| 生成的 SRT | 输入视频的同级目录 | CLI 默认输出与[桌面整片手动导出](../ai-pipeline/README.md#桌面整片翻译导出)使用 `<视频名>.srt`。桌面实时字幕连续处理完音轨后自动发布为 `<视频名>.<语言>.srt`。重名时在 `.srt` 前依次加 `.aoidos`、`.aoidos.2` 等后缀。目录无法写入时，已提交的字幕仍可从数据库恢复。 |
 | 开发用 SDK | 工作区的 `.toolchain/sdk/<target>/` | `cargo xtask fetch-sdk` 校验并解压锁定产物。运行时可用 `AOIDOS_SDK_DIR` 指定 SDK 目录，或用 `AOIDOS_ASR_WORKER`、`AOIDOS_LLM_WORKER` 指定单个 Worker。 |
 
 测试媒体和临时缓存位于仓库外。Linux 本地测试可通过 `XDG_CONFIG_HOME`、`XDG_CACHE_HOME` 和 `XDG_DATA_HOME` 使用独立目录。

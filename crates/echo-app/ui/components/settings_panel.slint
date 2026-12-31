@@ -324,9 +324,16 @@ export struct TracksLabels {
     software: string,
     inactive: string,
     full-translation: string,
+    export-srt: string,
+    export-hint: string,
+    export-busy: string,
+    export-waiting: string,
+    export-saved: string,
+    export-failed: string,
 }
 
 export enum SettingsPage { general, offline-ai, tracks }
+export enum ExportActivity { idle, saving, waiting }
 
 export component EchoSettingsPanel inherits FocusScope {
     in property <SettingsLabels> labels;
@@ -357,6 +364,10 @@ export component EchoSettingsPanel inherits FocusScope {
     in property <string> recognition-audio;
     in property <string> decoder-backend;
     in property <string> ai-backends;
+    in property <bool> export-available;
+    in property <ExportActivity> export-activity;
+    in property <string> export-feedback;
+    in property <bool> export-error;
     in-out property <SettingsPage> page: SettingsPage.general;
 
     callback dismiss();
@@ -366,6 +377,7 @@ export component EchoSettingsPanel inherits FocusScope {
     callback select-target-language(int);
     callback toggle-vad();
     callback select-subtitle-track(int);
+    callback export-full-translation();
     callback toggle-auto-hide();
     callback download-model(string);
     callback select-model(string);
@@ -945,6 +957,27 @@ export component EchoSettingsPanel inherits FocusScope {
                         if root.has-media : TrackStatus {
                             label: root.tracks-labels.ai;
                             value: root.ai-backends;
+                        }
+                        if root.has-media && root.export-available : HorizontalLayout {
+                            height: EchoTheme.control-size;
+                            spacing: EchoTheme.space-md;
+
+                            EchoTextButton {
+                                enabled: root.export-activity == ExportActivity.idle;
+                                primary: true;
+                                label: root.export-activity == ExportActivity.saving ? root.tracks-labels.export-busy : root.tracks-labels.export-srt;
+                                clicked => { root.export-full-translation(); }
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.export-feedback;
+                                vertical-alignment: center;
+                                color: root.export-error ? EchoTheme.accent-warning : EchoTheme.text-secondary;
+                                font-size: EchoTheme.font-caption;
+                                overflow: elide;
+                                accessible-label: self.text;
+                                Tooltip { text: @markdown("\{parent.text}"); }
+                            }
                         }
 
                         Rectangle { vertical-stretch: 1; }

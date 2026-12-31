@@ -232,6 +232,28 @@ fn native_full_translation_survives_seeks() -> Result {
     let last = lines[lines.len() - 1].clone();
     assert!(first.start_ms < last.start_ms, "首尾应为不同时间的字幕");
     assert!(player.apply_full_translation(epoch, lines));
+    let exported = player
+        .full_translation_export()
+        .ok_or("缺少已应用的双语字幕")?
+        .publish()?;
+    let expected_name = if std::env::var_os(CACHE_ONLY).is_some() {
+        "aoidos.srt"
+    } else {
+        "srt"
+    };
+    assert_eq!(
+        exported,
+        player
+            .current_video()
+            .ok_or("缺少视频路径")?
+            .with_extension(expected_name)
+    );
+    let content = std::fs::read_to_string(exported)?;
+    assert!(content.contains(&first.source_text), "缺少首句原文");
+    assert!(
+        content.contains(last.translated_text.as_deref().ok_or("缺少末句译文")?),
+        "缺少末句翻译"
+    );
     for expected in [&first, &last, &first] {
         let generation = player.seek_ms(expected.start_ms.midpoint(expected.end_ms));
         assert_eq!(player.state(), PlaybackState::Paused);

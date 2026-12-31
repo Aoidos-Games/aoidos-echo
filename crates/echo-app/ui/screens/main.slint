@@ -14,8 +14,8 @@ import { EchoSubtitleOverlay } from "../components/subtitle_overlay.slint";
 import { EchoControlBar } from "../components/control_bar.slint";
 import { TimelineRange, PlaybackLabels } from "../components/control_bar.slint";
 import { WelcomePanel, RecentMediaRow } from "../components/welcome.slint";
-import { EchoSettingsPanel, SettingsLabels, SettingsModelRow, SettingsPage, SettingsSummary, TracksLabels } from "../components/settings_panel.slint";
-export { SettingsLabels, SettingsModelRow, SettingsSummary, TracksLabels } from "../components/settings_panel.slint";
+import { EchoSettingsPanel, ExportActivity, SettingsLabels, SettingsModelRow, SettingsPage, SettingsSummary, TracksLabels } from "../components/settings_panel.slint";
+export { ExportActivity, SettingsLabels, SettingsModelRow, SettingsSummary, TracksLabels } from "../components/settings_panel.slint";
 export { RecentMediaRow } from "../components/welcome.slint";
 export { TimelineRange, PlaybackLabels } from "../components/control_bar.slint";
 
@@ -116,6 +116,14 @@ export component EchoMainWindow inherits EchoPlatformWindow {
     in property <string> recognition-audio;
     in property <string> decoder-backend;
     in property <string> ai-backends;
+    in property <bool> export-available;
+    in property <ExportActivity> export-activity;
+    in property <string> export-file;
+    in property <bool> export-error;
+    out property <string> export-feedback: root.export-activity == ExportActivity.waiting ? root.tracks-labels.export-waiting
+        : root.export-error ? root.tracks-labels.export-failed
+        : root.export-file != "" ? root.tracks-labels.export-saved + " · " + root.export-file
+        : root.tracks-labels.export-hint;
     out property <bool> playlist-open: root.dialog == DesktopDialog.playlist;
     in property <[PlaylistRow]> playlist-rows;
     in property <PlaylistLabels> playlist-labels;
@@ -184,6 +192,7 @@ export component EchoMainWindow inherits EchoPlatformWindow {
     callback export-glossary();
     callback refresh-tracks();
     callback select-subtitle-track(int);
+    callback export-full-translation();
     callback open-playlist();
     callback dismiss-playlist();
     callback add-playlist-files();
@@ -469,6 +478,11 @@ export component EchoMainWindow inherits EchoPlatformWindow {
             recognition-audio: root.recognition-audio;
             decoder-backend: root.decoder-backend;
             ai-backends: root.ai-backends;
+            export-available: root.export-available && !root.full-translation-running;
+            export-activity: root.export-activity;
+            export-feedback: root.export-feedback;
+            export-error: root.export-error;
+            export-full-translation => { root.export-full-translation(); }
             select-subtitle-track(index) => { root.select-subtitle-track(index); }
             source-languages: root.source-languages;
             target-languages: root.target-languages;

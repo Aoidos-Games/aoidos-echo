@@ -1,5 +1,9 @@
 //! 将当前媒体的字幕来源和解码状态呈现给设置中的轨道页。
 
+mod export;
+
+pub(crate) use export::Export;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -41,6 +45,7 @@ pub(crate) fn bind(window: &EchoMainWindow, controller: &Rc<RefCell<PlayerContro
 pub(crate) fn refresh(window: &EchoMainWindow, controller: &PlayerController) {
     let labels = window.get_tracks_labels();
     let tracks = controller.subtitle_tracks();
+    window.set_export_available(tracks.contains(&SubtitleTrack::FullTranslation));
     let names: Vec<SharedString> = tracks
         .iter()
         .map(|track| match track {
@@ -113,5 +118,11 @@ pub(crate) fn set_labels(window: &EchoMainWindow, labels: &UiStrings) {
         software: labels.tracks_software.as_str().into(),
         inactive: labels.tracks_inactive.as_str().into(),
         full_translation: labels.tracks_full_translation.as_str().into(),
+        export_srt: labels.tracks_export_srt.as_str().into(),
+        export_hint: labels.tracks_export_hint.as_str().into(),
+        export_busy: labels.tracks_export_busy.as_str().into(),
+        export_waiting: labels.tracks_export_waiting.as_str().into(),
+        export_saved: labels.tracks_export_saved.as_str().into(),
+        export_failed: labels.tracks_export_failed.as_str().into(),
     });
 }

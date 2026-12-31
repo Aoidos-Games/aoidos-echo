@@ -240,35 +240,45 @@ impl SubtitleIndex {
     /// 导出标准 `.srt` 文本（`bilingual = true` 时输出双语：译文在上、原文在下）。
     #[must_use]
     pub fn export_srt(&self, bilingual: bool) -> String {
-        let mut out = String::new();
-        let mut seq = 1_usize;
-        for segments in self.by_start.values() {
-            for seg in segments {
-                let _ = writeln!(out, "{seq}");
-                let _ = writeln!(
-                    out,
-                    "{} --> {}",
-                    format_srt_ms(seg.start_ms),
-                    format_srt_ms(seg.end_ms)
-                );
-                match (&seg.translated_text, bilingual) {
-                    (Some(trans), true) if !trans.is_empty() => {
-                        let _ = writeln!(out, "{trans}");
-                        let _ = writeln!(out, "{}", seg.source_text);
-                    }
-                    (Some(trans), false) if !trans.is_empty() => {
-                        let _ = writeln!(out, "{trans}");
-                    }
-                    _ => {
-                        let _ = writeln!(out, "{}", seg.source_text);
-                    }
-                }
-                out.push('\n');
-                seq += 1;
+        export_ordered_srt(self.by_start.values().flatten(), bilingual)
+    }
+}
+
+/// 从按时间顺序排列的片段输出 SRT。跳过无效区间，保留同一时间点各句的先后顺序。
+#[must_use]
+pub fn export_ordered_srt<'a>(
+    segments: impl IntoIterator<Item = &'a SubtitleSegment>,
+    bilingual: bool,
+) -> String {
+    let mut out = String::new();
+    for (index, seg) in segments
+        .into_iter()
+        .filter(|s| s.start_ms < s.end_ms)
+        .enumerate()
+    {
+        let seq = index + 1;
+        let _ = writeln!(out, "{seq}");
+        let _ = writeln!(
+            out,
+            "{} --> {}",
+            format_srt_ms(seg.start_ms),
+            format_srt_ms(seg.end_ms)
+        );
+        match (&seg.translated_text, bilingual) {
+            (Some(trans), true) if !trans.is_empty() => {
+                let _ = writeln!(out, "{trans}");
+                let _ = writeln!(out, "{}", seg.source_text);
+            }
+            (Some(trans), false) if !trans.is_empty() => {
+                let _ = writeln!(out, "{trans}");
+            }
+            _ => {
+                let _ = writeln!(out, "{}", seg.source_text);
             }
         }
-        out
+        out.push('\n');
     }
+    out
 }
 
 /// 格式化毫秒时间戳为标准 `.srt` 时间码（`HH:MM:SS,mmm`）。
@@ -496,6 +506,30 @@ mod tests {
                 .any(|segment| { segment.source_text == "long interval" })
         );
         assert!(index.active_at(i64::MAX).is_empty());
+    }
+
+    #[test]
+    fn ordered_srt_preserves_ties_and_skips_invalid_ranges_without_numbering_gaps() {
+        let line = |end_ms, text: &str, translated: Option<&str>| SubtitleSegment {
+            start_ms: 500,
+            end_ms,
+            source_text: text.to_owned(),
+            translated_text: translated.map(str::to_owned),
+            generation: 1,
+        };
+        let lines = [
+            line(970, "one", Some("一")),
+            line(500, "skip", None),
+            line(990, "two", None),
+        ];
+        assert_eq!(
+            export_ordered_srt(&lines, true),
+            "1\n00:00:00,500 --> 00:00:00,970\n一\none\n\n2\n00:00:00,500 --> 00:00:00,990\ntwo\n\n"
+        );
+        assert_eq!(
+            export_ordered_srt(&lines, false),
+            "1\n00:00:00,500 --> 00:00:00,970\n一\n\n2\n00:00:00,500 --> 00:00:00,990\ntwo\n\n"
+        );
     }
 
     #[test]
