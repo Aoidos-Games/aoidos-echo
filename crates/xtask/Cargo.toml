@@ -2,6 +2,7 @@
 name = "xtask"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
@@ -19,8 +20,9 @@ path = "../../.githooks/hooks.rs"
 [dependencies]
 aoidos-media.workspace = true
 aoidos-platform.workspace = true
-aoidos-xtask = { workspace = true, features = ["download"] }
+yuki-xtask = { workspace = true, features = ["download"] }
 toml = "1.2.3"
+serde_json = "1.0"
 
 [lints]
 workspace = true

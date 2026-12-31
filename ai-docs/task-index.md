@@ -43,3 +43,4 @@
 | 019 | [SDK v1 组件安装与 Kit 分级测试](task/019-sdk-v1-and-layered-tests.md) | `implemented` | 001、018 | 运行时组合安装、缓存时间基准迁移与 L1/L2 测试 |
 | 020 | [复用 Kit 的后台启动与文件锁](task/020-platform-reuse.md) | `implemented` | 019 | 复用进程、非阻塞锁、字幕换行和宿主打包接口 |
 | 021 | [合并 Dependabot 更新并修复审计](task/021-dependabot-updates.md) | `implemented` | 020 | 发布工件、SDK 缓存、音频队列和 D-Bus 间接依赖 |
+| 022 | [同步双 Kit、Rust 1.101 与分级 CI](task/022-kit-sync-and-performance.md) | `implemented` | 021 | 路径选测、Miri 快速模式、编译缓存和目录替换 |

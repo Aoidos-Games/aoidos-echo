@@ -8,11 +8,11 @@
 | --- | --- | --- | --- |
 | `Aoidos-Games/aoidos-echo` | **GPLv3**（`GPL-3.0-only`） | 播放器主应用、Slint UI、音视频与 `libass` 管线编排、混合字幕调度与双形态 CLI。 | 桌面端安装包（`aoidos-echo`）+ 独立无头工具（`aoidos-echo-cli`） |
 | `Aoidos-Games/aoidos-sdk` | **Apache-2.0**（FFmpeg LGPL / `libass` ISC） | 跨平台原生多媒体（FFmpeg + `libass`）、`ggml` 动态后端与双独立 AI Worker（`aoidos-asr-worker`、`aoidos-llm-worker`）预编译分发。 | GitHub Release 模块化压缩包 + `manifest.json` + `SHA256SUMS` |
-| `Aoidos-Games/aoidos-kit` | **Apache-2.0** | 组织级纯 Rust 公共基础设施（当前已提供 `aoidos-platform`、`aoidos-foundation`、`aoidos-xtask`；硬件探测、SDK 管理、IPC 与模型下载待成熟后按需迁入）。 | Cargo Workspace（`aoidos-*` crate） |
+| `Aoidos-Games/aoidos-kit` | **Apache-2.0** | 为 Echo 提供 `aoidos-platform` 和 `aoidos-media`，封装平台能力、媒体类型与原生 SDK 接口。 | Cargo Workspace（`aoidos-*` crate） |
 
 ### 版本联动与防破坏机制
 
-- **`aoidos-echo` -> `aoidos-kit`**：通过固定 Git Tag 或锁定提交引入，避免主干开发期互相破坏。
+- Echo 锁定 `aoidos-kit` 提交，平台层间接复用 `yuki-platform`。工程工具和共享 Actions 直接复用外部的 `Yuki-Nagori/yuki-kit`。版本与许可见[依赖管理](../../standards/dependencies.md)。
 - **`aoidos-echo` -> `aoidos-sdk`**：在主仓根目录维护 `sdk-lock.toml`，锁定 `aoidos-sdk` 的 Release 版本号、ABI 主版本号及各平台压缩包 SHA-256 哈希；开发与 CI 阶段通过 `cargo xtask fetch-sdk` 自动拉取并校验。
 
 ## 完整功能清单（规划）

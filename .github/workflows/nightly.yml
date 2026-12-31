@@ -55,16 +55,25 @@ jobs:
         with:
           profile: nightly
 
+      - id: sccache
+        uses: Yuki-Nagori/yuki-kit/.github/actions/rust-sccache@062d71e5af5fd088141829ed5a54e9a0571c85ff
+        with:
+          profile: debug
+          selection: workspace
+          pool: workspace
+          size: 256M
+
       - name: Run workspace unit and doc tests
         run: cargo test-rust --workspace
 
-      - name: Cache locked SDK archives for the runner
-        uses: actions/cache@v6
+      - name: Restore locked SDK archives for the runner
+        id: sdk-cache
+        uses: Yuki-Nagori/yuki-kit/.github/actions/path-cache@062d71e5af5fd088141829ed5a54e9a0571c85ff
         with:
-          path: |
+          path: &sdk-archives |
             .toolchain/sdk-archives/*.tar.gz
             .toolchain/sdk-archives/*.zip
-          key: sdk-archives-v2-${{ matrix.platform }}-${{ hashFiles('sdk-lock.toml') }}
+          key: &sdk-key sdk-archives-v2-${{ matrix.platform }}-${{ hashFiles('sdk-lock.toml') }}
 
       - name: Verify SDK archives, worker IPC and native playback
         shell: bash
@@ -85,7 +94,23 @@ jobs:
           env -u SLINT_BACKEND AOIDOS_TEST_GPU_FAILURE=1 xvfb-run -a cargo test --locked -p echo-app --bin aoidos-echo desktop_automatic_fallback_smoke -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/desktop-fallback.log"
           grep -F 'wgpu 桌面后端启动失败，尝试软件后端' "$RUNNER_TEMP/desktop-fallback.log"
 
-      - uses: Aoidos-Games/aoidos-kit/.github/actions/rust-deps-cache@3f533369b355716f67163d22db8f3137b558adc5
+      - if: success() && steps.sdk-cache.outputs.cache-hit != 'true'
+        uses: Yuki-Nagori/yuki-kit/.github/actions/path-cache@062d71e5af5fd088141829ed5a54e9a0571c85ff
+        with:
+          mode: save
+          path: *sdk-archives
+          key: *sdk-key
+          cache-hit: ${{ steps.sdk-cache.outputs.cache-hit }}
+
+      - if: success()
+        uses: Yuki-Nagori/yuki-kit/.github/actions/rust-sccache@062d71e5af5fd088141829ed5a54e9a0571c85ff
+        with:
+          mode: save
+          key: ${{ steps.sccache.outputs.key }}
+          cache-hit: ${{ steps.sccache.outputs.cache-hit }}
+
+      - if: success()
+        uses: Yuki-Nagori/yuki-kit/.github/actions/rust-deps-cache@062d71e5af5fd088141829ed5a54e9a0571c85ff
         with:
           profile: nightly
           mode: save
@@ -105,7 +130,4 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-rust
-
-      - name: Run Miri on pure Rust workspace crates
-        run: cargo ub-check
+      - uses: ./.github/actions/run-miri

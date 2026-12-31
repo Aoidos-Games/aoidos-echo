@@ -5,8 +5,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use aoidos_media::SdkTarget;
-use aoidos_xtask::paths::Project;
-use aoidos_xtask::{Result, command};
+use yuki_xtask::paths::Project;
+use yuki_xtask::{Result, command};
 
 pub(crate) fn run(project: &Project, args: impl Iterator<Item = OsString>) -> Result {
     let mut args = args.peekable();

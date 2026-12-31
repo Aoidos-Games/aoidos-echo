@@ -16,7 +16,7 @@
 - 优先按平台顺序探测硬解后端：Windows `D3D11VA`、Linux `VAAPI` / `Vulkan Video`、macOS `VideoToolbox`。
 - 任一硬解初始化失败、不支持当前编码格式/色深或运行期设备丢失时，自动回退至 FFmpeg CPU 软解，并向状态层上报降级诊断，不中断播放。
 - 原生媒体打开失败或解码、Seek 最终返回错误时，桌面停止播放、释放该媒体的解码与音频输出，并显示错误。打开新媒体时清除故障状态。
-- 运行时链接的 FFmpeg（LGPL）与 `libass`（ISC）动态库严格来自 `aoidos-sdk-media-<target>`，所有纯 C FFI 与 `unsafe` 边界统一收口在 `aoidos-kit::aoidos-media`（零 `cxx`，零编译期 `libclang` 依赖），`echo-media` 仅以纯安全 Rust 消费其 `MediaDecoder`、`AssRenderer` 与 `AudioPcmChunk::to_asr_pcm_16k_mono()` 抽象。
+- 运行时链接的 FFmpeg（LGPL）与 `libass`（ISC）动态库严格来自 `aoidos-sdk-media-<target>`，所有纯 C FFI 与 `unsafe` 边界统一收口在 `aoidos-kit::aoidos-media`（零 `cxx`，零编译期 `libclang` 依赖），`echo-media` 仅以纯安全 Rust 消费其 `MediaDecoder`、`AssRenderer` 与 `AudioPcmChunk::into_asr_pcm_16k_mono()` 抽象。
 
 ## 音频输出与主同步时钟
 

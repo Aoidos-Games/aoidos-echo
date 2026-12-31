@@ -1,5 +1,5 @@
 name: Set up Linux APT packages
-description: Install the Echo build and optional desktop dependencies with Kit.
+description: Install Echo's build and optional desktop dependencies using Kit's Ubuntu package action.
 
 inputs:
   desktop-smoke:
@@ -21,6 +21,6 @@ runs:
         fi
         packages="$(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' "${manifests[@]}" | LC_ALL=C sort -u | paste -sd ' ' -)"
         echo "packages=$packages" >> "$GITHUB_OUTPUT"
-    - uses: Aoidos-Games/aoidos-kit/.github/actions/linux-apt-install@3f533369b355716f67163d22db8f3137b558adc5
+    - uses: Yuki-Nagori/yuki-kit/.github/actions/linux-apt-install@062d71e5af5fd088141829ed5a54e9a0571c85ff
       with:
         packages: ${{ steps.plan.outputs.packages }}

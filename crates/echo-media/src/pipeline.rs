@@ -296,8 +296,7 @@ impl PlaybackPipeline {
 
     /// 使用原生媒体解码器打开真实文件；失败时将具体原因交给调用方展示。
     pub fn open_playback(path: &Path, config: DualDemuxConfig) -> Result<Self, MediaError> {
-        let playback =
-            FfmpegDecoder::open(path, DemuxRole::Playback, config.playback_hw_policy.clone())?;
+        let playback = FfmpegDecoder::open(path, DemuxRole::Playback, config.playback_hw_policy)?;
         Ok(Self::from_decoders(Box::new(playback), None, config))
     }
 
@@ -315,17 +314,17 @@ impl PlaybackPipeline {
     }
 
     #[must_use]
-    pub fn video_queue_len(&self) -> usize {
+    pub const fn video_queue_len(&self) -> usize {
         self.video_queue.len()
     }
 
     #[must_use]
-    pub fn audio_queue_len(&self) -> usize {
+    pub const fn audio_queue_len(&self) -> usize {
         self.audio_queue.len()
     }
 
     #[must_use]
-    pub fn asr_queue_len(&self) -> usize {
+    pub const fn asr_queue_len(&self) -> usize {
         self.asr_queue.len()
     }
 
@@ -514,13 +513,13 @@ impl PlaybackPipeline {
 
     /// 视频解码已结束，预取的视频帧已全部取出。
     #[must_use]
-    pub fn video_finished(&self) -> bool {
+    pub const fn video_finished(&self) -> bool {
         self.video_eof && self.video_queue.is_empty()
     }
 
     /// 音频解码已结束，预取的音频块已全部取出。
     #[must_use]
-    pub fn audio_finished(&self) -> bool {
+    pub const fn audio_finished(&self) -> bool {
         self.audio_eof && self.audio_queue.is_empty()
     }
 
@@ -530,7 +529,7 @@ impl PlaybackPipeline {
 
     /// 返回 AI 音轨的最后一包是否已出队。
     #[must_use]
-    pub fn asr_finished(&self) -> bool {
+    pub const fn asr_finished(&self) -> bool {
         (self.asr_eof || self.prefetch_decoder.is_none()) && self.asr_queue.is_empty()
     }
 
@@ -855,21 +854,17 @@ mod tests {
 
     #[test]
     fn injected_synthetic_decoder_pumps_bounded_queues() {
-        // 通过显式注入合成解码器验证完整队列管线。
-        // 使用紧凑 8x8 合成帧验证完整队列拉取、AI 预读与 Seek（确保 Miri 下毫秒级完成）
+        let decoder = |role| {
+            let mut decoder = SyntheticMediaDecoder::new(role, 8, 8, 180_000);
+            // 快速 Miri 缩短每包音频，仍然填满三条队列，并经过重采样和定位。
+            if cfg!(miri) && option_env!("YUKI_MIRI_SMALL") == Some("1") {
+                decoder.audio_step_ms = 1;
+            }
+            Box::new(decoder)
+        };
         let mut pipe = PlaybackPipeline::from_decoders(
-            Box::new(SyntheticMediaDecoder::new(
-                DemuxRole::Playback,
-                8,
-                8,
-                180_000,
-            )),
-            Some(Box::new(SyntheticMediaDecoder::new(
-                DemuxRole::AiPrefetch,
-                8,
-                8,
-                180_000,
-            ))),
+            decoder(DemuxRole::Playback),
+            Some(decoder(DemuxRole::AiPrefetch)),
             DualDemuxConfig::default(),
         );
 

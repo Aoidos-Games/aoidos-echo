@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use aoidos_media::{LockedArtifact, SdkLock, SdkPackage as MediaComponent, SdkTarget};
 use aoidos_platform::FileLock;
-use aoidos_xtask::paths::Project;
-use aoidos_xtask::tools::{Staging, download_and_verify, verify_sha256};
-use aoidos_xtask::{Result, command};
+use yuki_xtask::paths::Project;
+use yuki_xtask::tools::{Staging, download_and_verify, verify_sha256};
+use yuki_xtask::{Result, command};
 
 const SDK_OPERATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -298,33 +298,8 @@ fn publish(unpacked_root: &Path, sdk_root: &Path, expected_root: &str) -> Result
             fs::rename(&backup, &target)?;
         }
     }
-    let had_target = target.exists();
-    if had_target {
-        fs::rename(&target, &backup)
-            .map_err(|err| format!("备份现有 SDK package {} 失败：{err}", target.display()))?;
-    }
-    if let Err(err) = fs::rename(unpacked_root, &target) {
-        let rollback = if had_target {
-            fs::rename(&backup, &target).err()
-        } else {
-            None
-        };
-
-        if let Some(rollback_error) = rollback {
-            return Err(format!(
-                "发布 SDK package {} 失败：{err}；恢复原 package 失败：{rollback_error}（原目录保留在 {}）",
-                target.display(),
-                backup.display()
-            )
-            .into());
-        }
-        return Err(format!("发布 SDK package {} 失败：{err}", target.display()).into());
-    }
-
-    if had_target {
-        let _ = fs::remove_dir_all(&backup);
-    }
-    Ok(())
+    crate::publish::replace_tree(unpacked_root, &target, &backup)
+        .map_err(|error| format!("发布 SDK 组件 {expected_root} 失败：{error}").into())
 }
 
 fn unpack_archive(archive: &Path, staging: &Path, is_zip: bool) -> Result {
