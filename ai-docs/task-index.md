@@ -44,3 +44,4 @@
 | 020 | [复用 Kit 的后台启动与文件锁](task/020-platform-reuse.md) | `implemented` | 019 | 复用进程、非阻塞锁、字幕换行和宿主打包接口 |
 | 021 | [合并 Dependabot 更新并修复审计](task/021-dependabot-updates.md) | `implemented` | 020 | 发布工件、SDK 缓存、音频队列和 D-Bus 间接依赖 |
 | 022 | [同步双 Kit、Rust 1.101 与分级 CI](task/022-kit-sync-and-performance.md) | `implemented` | 021 | 路径选测、Miri 快速模式、编译缓存和目录替换 |
+| 023 | [复用发行包运行库和许可证，合并目录遍历](task/023-shared-package-runtime.md) | `implemented` | 022 | 独立入口、并行清单与失败恢复 |
