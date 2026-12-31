@@ -64,7 +64,9 @@ pub struct AsrAudioBatch {
 }
 
 impl AsrAudioBatch {
-    const SAMPLE_RATE: u32 = 16_000;
+    const SAMPLE_RATE: u32 = AudioPcmChunk::ASR_TARGET_SAMPLE_RATE;
+    const WINDOW_SAMPLES: usize = Self::SAMPLE_RATE as usize * 10;
+    const MAX_GAP_SAMPLES: u128 = Self::SAMPLE_RATE as u128 * 120 / 1_000;
 
     /// 返回窗口的最后一个音频毫秒，用于持久化闭区间。
     #[must_use]
@@ -96,51 +98,34 @@ impl AsrAudioBatcher {
     /// 追加一个已重采样的 PCM 包。
     /// 120ms 内的间隙按 16kHz 样本补静音，重叠部分裁去，较大的 PTS 断点提交前一窗口。
     pub fn push(&mut self, chunk: AudioPcmChunk) -> Option<AsrAudioBatch> {
-        if chunk.samples.is_empty() {
-            return None;
-        }
-        let mut start_us = chunk.pts.as_micros();
-        let mut samples = chunk.samples;
-        if start_us < 0 {
-            let sample_rate = i128::from(AsrAudioBatch::SAMPLE_RATE);
-            let negative_samples = ((-i128::from(start_us) * sample_rate) + 999_999) / 1_000_000;
-            if negative_samples >= samples.len() as i128 {
-                return None;
-            }
-            let discarded_us = (negative_samples * 1_000_000 + sample_rate - 1) / sample_rate;
-            start_us = (i128::from(start_us) + discarded_us) as i64;
-            samples.drain(..negative_samples as usize);
-        }
-        let batch = PendingAsrAudioBatch { start_us, samples };
-        if let Some(pending) = &mut self.pending {
-            let sample_delta = batch.start_us as i128 * i128::from(AsrAudioBatch::SAMPLE_RATE)
-                - pending.start_us as i128 * i128::from(AsrAudioBatch::SAMPLE_RATE)
-                - pending.samples.len() as i128 * 1_000_000;
-            let gap_samples = round_sample_delta(sample_delta);
-            if gap_samples.unsigned_abs() > 1_920 {
-                let completed = self.pending.replace(batch);
-                return completed.map(PendingAsrAudioBatch::into_public);
-            }
+        self.push_prepared(PendingAsrAudioBatch::from_chunk(chunk, 0)?)
+    }
 
-            if gap_samples > 0 {
-                pending.samples.resize(
-                    pending.samples.len().saturating_add(gap_samples as usize),
-                    0.0,
-                );
-                pending.samples.extend(batch.samples);
-            } else if gap_samples < 0 {
-                let overlap = gap_samples.unsigned_abs().min(batch.samples.len() as u128) as usize;
-                pending.samples.extend_from_slice(&batch.samples[overlap..]);
-            } else {
-                pending.samples.extend(batch.samples);
+    fn push_prepared(&mut self, batch: PendingAsrAudioBatch) -> Option<AsrAudioBatch> {
+        if let Some(pending) = &mut self.pending {
+            let gap_samples = pending.gap_samples(batch.start_us);
+            if gap_samples.unsigned_abs() > AsrAudioBatch::MAX_GAP_SAMPLES {
+                return self
+                    .pending
+                    .replace(batch)
+                    .map(PendingAsrAudioBatch::into_public);
             }
+            if gap_samples > 0 {
+                pending
+                    .samples
+                    .resize(pending.samples.len() + gap_samples as usize, 0.0);
+            }
+            let skip = (-gap_samples).max(0) as usize;
+            pending
+                .samples
+                .extend_from_slice(&batch.samples[skip.min(batch.samples.len())..]);
         } else {
             self.pending = Some(batch);
         }
         if self
             .pending
             .as_ref()
-            .is_some_and(|batch| batch.samples.len() >= 160_000)
+            .is_some_and(|batch| batch.samples.len() >= AsrAudioBatch::WINDOW_SAMPLES)
         {
             return self.finish();
         }
@@ -152,14 +137,11 @@ impl AsrAudioBatcher {
         self.pending.take().map(PendingAsrAudioBatch::into_public)
     }
 
-    /// 下一包位于当前聚合窗口 120ms 以外时，先提交已有样本。
+    /// 下一有效包的首个保留样本距当前窗口末端超过 120 ms 时，先提交已有样本。
     pub fn finish_before_discontinuity(&mut self, next_pts: Pts) -> Option<AsrAudioBatch> {
         let pending = self.pending.as_ref()?;
-        let sample_rate = i128::from(AsrAudioBatch::SAMPLE_RATE);
-        let sample_delta = i128::from(next_pts.as_micros()) * sample_rate
-            - i128::from(pending.start_us) * sample_rate
-            - pending.samples.len() as i128 * 1_000_000;
-        if round_sample_delta(sample_delta).unsigned_abs() > 1_920 {
+        if pending.gap_samples(next_pts.as_micros()).unsigned_abs() > AsrAudioBatch::MAX_GAP_SAMPLES
+        {
             self.finish()
         } else {
             None
@@ -168,6 +150,40 @@ impl AsrAudioBatcher {
 }
 
 impl PendingAsrAudioBatch {
+    // 时间差用微秒计算，避免毫秒截断吞掉零点或 Seek 目标前的短前缀。
+    fn prefix_us(pts: Pts, start_ms: i64) -> u128 {
+        let cutoff = i128::from(start_ms.max(0)) * 1_000;
+        (cutoff - i128::from(pts.as_micros())).max(0) as u128
+    }
+
+    fn from_chunk(chunk: AudioPcmChunk, start_ms: i64) -> Option<Self> {
+        let mut samples = chunk.samples;
+        if samples.is_empty() {
+            return None;
+        }
+        let mut start_us = chunk.pts.as_micros();
+        let delta = Self::prefix_us(chunk.pts, start_ms);
+        if delta > 0 {
+            let rate = u128::from(AsrAudioBatch::SAMPLE_RATE);
+            let skip = (delta * rate).div_ceil(1_000_000);
+            if skip >= samples.len() as u128 {
+                return None;
+            }
+            let skipped_us = (skip * 1_000_000).div_ceil(rate);
+            start_us = i64::try_from(i128::from(start_us) + skipped_us as i128).ok()?;
+            samples.drain(..skip as usize);
+        }
+        Some(Self { start_us, samples })
+    }
+
+    fn gap_samples(&self, next_us: i64) -> i128 {
+        let elapsed_us = i128::from(next_us) - i128::from(self.start_us);
+        round_sample_delta(
+            elapsed_us * i128::from(AsrAudioBatch::SAMPLE_RATE)
+                - self.samples.len() as i128 * 1_000_000,
+        )
+    }
+
     fn into_public(self) -> AsrAudioBatch {
         AsrAudioBatch {
             start_ms: self.start_us / 1_000,
@@ -394,6 +410,40 @@ mod tests {
     }
 
     #[test]
+    fn asr_preview_and_push_use_the_same_discontinuity_boundary() {
+        // 首包从 200 ms 播放至 201 ms。两侧恰好 120 ms 时继续聚合，多一个样本即断开。
+        for (next_us, split) in [
+            (321_000, false),
+            (321_063, true),
+            (81_000, false),
+            (80_937, true),
+        ] {
+            let start = || {
+                let mut batcher = AsrAudioBatcher::default();
+                assert!(batcher.push(asr_chunk(200_000, &[1.0; 16])).is_none());
+                batcher
+            };
+            let preview = start().finish_before_discontinuity(Pts::from_micros(next_us));
+            let mut actual = start();
+            let completed = actual.push(asr_chunk(next_us, &[2.0; 16]));
+            assert_eq!(preview.is_some(), split, "预读 PTS {next_us}");
+            assert_eq!(completed.is_some(), split, "追加 PTS {next_us}");
+            let Some(batch) = actual.finish() else {
+                panic!("PTS {next_us} 应有待提交的窗口");
+            };
+            if split {
+                assert_eq!(batch.samples, [2.0; 16]);
+            } else if next_us < 200_000 {
+                assert_eq!(batch.samples, [1.0; 16]);
+            } else {
+                assert_eq!(batch.samples.len(), 16 + 1_920 + 16);
+                assert!(batch.samples[16..1_936].iter().all(|&v| v == 0.0));
+                assert_eq!(&batch.samples[1_936..], &[2.0; 16]);
+            }
+        }
+    }
+
+    #[test]
     fn asr_batcher_ignores_empty_pcm_chunks() {
         let mut batcher = AsrAudioBatcher::default();
         assert!(batcher.push(asr_chunk(0, &[])).is_none());
@@ -403,6 +453,7 @@ mod tests {
     #[test]
     fn asr_batcher_discards_fully_negative_audio_without_dropping_zero_pts_audio() {
         let mut batcher = AsrAudioBatcher::default();
+        assert!(batcher.push(asr_chunk(i64::MIN, &[1.0; 160])).is_none());
         assert!(batcher.push(asr_chunk(-10_000, &[1.0; 160])).is_none());
         assert!(batcher.push(asr_chunk(0, &[2.0; 160])).is_none());
 
@@ -412,6 +463,23 @@ mod tests {
         };
         assert_eq!(batch.start_ms, 0);
         assert_eq!(batch.samples, [2.0; 160]);
+    }
+
+    #[test]
+    fn submillisecond_prefix_is_not_lost_when_previewing_or_seeking() {
+        for start_ms in [0, 5_000] {
+            let first = start_ms * 1_000 - 1;
+            let chunk = asr_chunk(first, &[1.0]);
+            assert_eq!(PendingAsrAudioBatch::prefix_us(chunk.pts, start_ms), 1);
+            assert!(PendingAsrAudioBatch::from_chunk(chunk, start_ms).is_none());
+            let Some(kept) =
+                PendingAsrAudioBatch::from_chunk(asr_chunk(first, &[1.0, 2.0]), start_ms)
+            else {
+                panic!("应保留目标后的样本");
+            };
+            assert_eq!(kept.samples, [2.0]);
+            assert_eq!(kept.start_us, start_ms * 1_000 + 62);
+        }
     }
 
     #[test]

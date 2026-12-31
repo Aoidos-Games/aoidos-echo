@@ -8,7 +8,7 @@ use aoidos_media::{
     AudioPcmChunk, DemuxRole, FfmpegDecoder, HwAccelPolicy, MediaDecoder, MediaError, Pts,
 };
 
-use crate::{AsrAudioBatch, AsrAudioBatcher, prepare_asr_audio};
+use crate::{AsrAudioBatch, AsrAudioBatcher, PendingAsrAudioBatch, prepare_asr_audio};
 
 struct ControlState {
     generation: u64,
@@ -211,7 +211,10 @@ fn run_worker(
             continue;
         };
         if chunk.pts.as_millis() >= target_ms {
-            if let Some(batch) = batcher.finish_before_discontinuity(chunk.pts)
+            // 空包仍要挡住预读，但不能凭时间戳提交当前窗口。仅预览无需裁剪的非空包，格式校验仍由 Kit 完成。
+            if !chunk.samples.is_empty()
+                && PendingAsrAudioBatch::prefix_us(chunk.pts, generation_start_ms) == 0
+                && let Some(batch) = batcher.finish_before_discontinuity(chunk.pts)
                 && !publish(&control, generation, Ok(batch))
             {
                 return;
@@ -222,10 +225,8 @@ fn run_worker(
         }
         match prepare_asr_audio(chunk) {
             Ok(chunk) => {
-                let Some(chunk) = trim_audio_before(chunk, generation_start_ms) else {
-                    continue;
-                };
-                if let Some(batch) = batcher.push(chunk)
+                if let Some(chunk) = PendingAsrAudioBatch::from_chunk(chunk, generation_start_ms)
+                    && let Some(batch) = batcher.push_prepared(chunk)
                     && !publish(&control, generation, Ok(batch))
                 {
                     return;
@@ -238,31 +239,6 @@ fn run_worker(
             }
         }
     }
-}
-
-/// 解码器可能回退到 Seek 目标之前；裁掉回退产生的前缀，避免把未识别区间标为完成。
-fn trim_audio_before(mut chunk: AudioPcmChunk, start_ms: i64) -> Option<AudioPcmChunk> {
-    if chunk.samples.is_empty() || chunk.pts.as_millis() >= start_ms {
-        return (!chunk.samples.is_empty()).then_some(chunk);
-    }
-    let sample_rate = u64::from(chunk.sample_rate);
-    if sample_rate == 0 {
-        return None;
-    }
-    let delta_us = i128::from(start_ms)
-        .saturating_mul(1_000)
-        .saturating_sub(i128::from(chunk.pts.as_micros()));
-    let samples_numerator = delta_us * i128::from(sample_rate);
-    let samples_to_drop = (samples_numerator + 999_999) / 1_000_000;
-    let samples_to_drop = usize::try_from(samples_to_drop).ok()?;
-    if samples_to_drop >= chunk.samples.len() {
-        return None;
-    }
-    chunk.samples.drain(..samples_to_drop);
-    let elapsed_us = (samples_to_drop as i128 * 1_000_000) / i128::from(sample_rate);
-    let pts_us = i128::from(chunk.pts.as_micros()).saturating_add(elapsed_us);
-    chunk.pts = Pts::from_micros(i64::try_from(pts_us).ok()?);
-    Some(chunk)
 }
 
 fn publish(control: &Control, generation: u64, result: Result<AsrAudioBatch, MediaError>) -> bool {
@@ -336,6 +312,7 @@ mod tests {
     }
 
     struct SparseDecoder {
+        reads: std::sync::mpsc::Sender<Option<i64>>,
         chunks: VecDeque<AudioPcmChunk>,
     }
 
@@ -359,7 +336,11 @@ mod tests {
         }
 
         fn next_audio_chunk(&mut self) -> Result<Option<AudioPcmChunk>, MediaError> {
-            Ok(self.chunks.pop_front())
+            let chunk = self.chunks.pop_front();
+            let _ = self
+                .reads
+                .send(chunk.as_ref().map(|chunk| chunk.pts.as_millis()));
+            Ok(chunk)
         }
 
         fn seek(&mut self, _target: Pts) -> Result<(), MediaError> {
@@ -470,11 +451,11 @@ mod tests {
             samples: (0..320).map(|sample| sample as f32).collect(),
         };
 
-        let Some(trimmed) = trim_audio_before(chunk, 5_000) else {
+        let Some(trimmed) = PendingAsrAudioBatch::from_chunk(chunk, 5_000) else {
             panic!("目标后仍有采样");
         };
 
-        assert_eq!(trimmed.pts.as_micros(), 5_000_000);
+        assert_eq!(trimmed.start_us, 5_000_000);
         assert_eq!(
             trimmed.samples,
             (160..320).map(|sample| sample as f32).collect::<Vec<_>>()
@@ -527,8 +508,20 @@ mod tests {
 
     #[test]
     fn sparse_pts_flush_partial_window_and_eof_is_reported_once() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        let (reads, observed) = mpsc::channel();
+        let empty = |ms| AudioPcmChunk {
+            samples: Vec::new(),
+            ..sparse_chunk(ms, 0.0)
+        };
         let chunks = Arc::new(SyncMutex::new(VecDeque::from([
             sparse_chunk(0, 1.0),
+            AudioPcmChunk {
+                samples: vec![1.0; 1_936 + 320],
+                ..sparse_chunk(-121, 1.0)
+            },
+            empty(30_000),
+            empty(40_000),
             sparse_chunk(60_000, 2.0),
         ])));
         let factory_chunks = Arc::clone(&chunks);
@@ -537,13 +530,40 @@ mod tests {
                 .lock()
                 .map(|mut chunks| std::mem::take(&mut *chunks))
                 .unwrap_or_default();
-            Ok(Box::new(SparseDecoder { chunks }) as Box<dyn MediaDecoder + Send>)
+            Ok(Box::new(SparseDecoder {
+                chunks,
+                reads: reads.clone(),
+            }) as Box<dyn MediaDecoder + Send>)
         })
         .unwrap_or_else(|error| panic!("稀疏时间轴解码器应启动：{error}"));
 
+        assert!(prefetch.poll(20_000).is_none());
+        for pts in [0, -121, 30_000] {
+            assert_eq!(observed.recv_timeout(Duration::from_secs(2)), Ok(Some(pts)));
+        }
+        for target in [20_000, 35_000] {
+            assert!(prefetch.poll(target).is_none(), "空包不能触发交付");
+            if target == 35_000 {
+                assert_eq!(
+                    observed.recv_timeout(Duration::from_secs(2)),
+                    Ok(Some(40_000))
+                );
+            }
+            assert_eq!(
+                observed.recv_timeout(Duration::from_millis(100)),
+                Err(RecvTimeoutError::Timeout),
+                "不可越过截止后的空包继续解码"
+            );
+            assert!(
+                prefetch.poll(target).is_none(),
+                "目标 {target} ms 仍应等待有效包"
+            );
+            assert!(!prefetch.reached_eof());
+        }
+
         let deadline = Instant::now() + Duration::from_secs(1);
         let first = loop {
-            if let Some(result) = prefetch.poll(20_000) {
+            if let Some(result) = prefetch.poll(50_000) {
                 break result;
             }
             assert!(Instant::now() < deadline, "固定 horizon 内应发出首个短窗口");
@@ -554,7 +574,7 @@ mod tests {
             Err(error) => panic!("首个稀疏窗口应成功：{error}"),
         };
         assert_eq!(first.start_ms, 0);
-        assert_eq!(first.samples, vec![1.0; 160]);
+        assert_eq!(first.samples, vec![1.0; 320]);
 
         let deadline = Instant::now() + Duration::from_secs(1);
         let last = loop {
