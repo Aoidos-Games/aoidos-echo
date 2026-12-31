@@ -42,3 +42,4 @@
 | 018 | [统一委派职责与独立评审条件](task/018-review-routing.md) | `done` | 无 | 区分验证与评审，明确子代理权限和豁免依据 |
 | 019 | [SDK v1 组件安装与 Kit 分级测试](task/019-sdk-v1-and-layered-tests.md) | `implemented` | 001、018 | 运行时组合安装、缓存时间基准迁移与 L1/L2 测试 |
 | 020 | [复用 Kit 的后台启动与文件锁](task/020-platform-reuse.md) | `implemented` | 019 | 复用进程、非阻塞锁、字幕换行和宿主打包接口 |
+| 021 | [合并 Dependabot 更新并修复审计](task/021-dependabot-updates.md) | `implemented` | 020 | 发布工件、SDK 缓存、音频队列和 D-Bus 间接依赖 |
