@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use echo_core::{MediaFingerprint, SubtitleSegment};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 
 use crate::{InferenceError, WorkerConfig};
 
@@ -152,6 +152,69 @@ fn storage_error(error: impl std::fmt::Display) -> InferenceError {
     InferenceError::new(format!("字幕缓存失败：{error}"))
 }
 
+const CACHE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 多个连接同时切换 WAL 时会竞争锁升级，SQLite 为避免死锁可能直接返回 SQLITE_BUSY。
+/// 仅在切换期间由调用方退避，避免每次重试都叠加 SQLite 自身的等待。
+fn request_wal(
+    connection: &Connection,
+    budget: Duration,
+    mut pause: impl FnMut(Duration),
+) -> rusqlite::Result<String> {
+    connection.busy_timeout(Duration::ZERO)?;
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(2);
+    let mode = loop {
+        // 首行给出日志模式后，仍需把语句推进至结束才能收到隐式提交的错误。
+        match connection.query_one("PRAGMA journal_mode=WAL", [], |row| row.get(0)) {
+            Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+                if budget.saturating_sub(start.elapsed()) <= delay {
+                    break Err(error);
+                }
+                pause(delay);
+                if start.elapsed() >= budget {
+                    break Err(error);
+                }
+                delay = (delay * 2).min(Duration::from_millis(64));
+            }
+            result => break result,
+        }
+    };
+    connection.busy_timeout(CACHE_BUSY_TIMEOUT)?;
+    mode
+}
+
+fn needs_schema(connection: &Connection) -> Result<bool, InferenceError> {
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(storage_error)?;
+    match version {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => Err(InferenceError::new(format!(
+            "不支持的字幕缓存版本：{version}"
+        ))),
+    }
+}
+
+fn initialize_schema(connection: &mut Connection) -> Result<(), InferenceError> {
+    // 等待期间另一个连接可能已经建表，持有写锁后按最新版本决定是否初始化。
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    if needs_schema(&tx)? {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS media_fingerprints (id TEXT PRIMARY KEY, file_size TEXT NOT NULL, digest TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS subtitle_jobs (id TEXT PRIMARY KEY, media_id TEXT NOT NULL REFERENCES media_fingerprints(id), audio_track INTEGER NOT NULL, profile TEXT NOT NULL, finished INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS subtitle_segments (job TEXT NOT NULL REFERENCES subtitle_jobs(id) ON DELETE CASCADE, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, source TEXT NOT NULL, translation TEXT, PRIMARY KEY(job,start_ms,end_ms,source));
+             CREATE TABLE IF NOT EXISTS completed_windows (job TEXT NOT NULL REFERENCES subtitle_jobs(id) ON DELETE CASCADE, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, PRIMARY KEY(job,start_ms,end_ms));
+             CREATE INDEX IF NOT EXISTS subtitle_segments_time ON subtitle_segments(job,start_ms,end_ms);
+             PRAGMA user_version=1;"
+        ).map_err(storage_error)?;
+    }
+    tx.commit().map_err(storage_error)
+}
+
 /// 单个线程拥有的 SQLite 连接；独立连接通过 WAL 与忙等待协调。
 pub struct SubtitleCache {
     connection: Connection,
@@ -165,18 +228,11 @@ impl SubtitleCache {
         {
             std::fs::create_dir_all(parent).map_err(storage_error)?;
         }
-        let connection = Connection::open(path).map_err(storage_error)?;
+        let mut connection = Connection::open(path).map_err(storage_error)?;
         connection
-            .busy_timeout(Duration::from_secs(5))
+            .busy_timeout(CACHE_BUSY_TIMEOUT)
             .map_err(storage_error)?;
-        let version: i64 = connection
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(storage_error)?;
-        if version != 0 && version != 1 {
-            return Err(InferenceError::new(format!(
-                "不支持的字幕缓存版本：{version}"
-            )));
-        }
+        let initialize = needs_schema(&connection)?;
         connection
             .execute_batch("PRAGMA foreign_keys=ON;")
             .map_err(storage_error)?;
@@ -184,8 +240,7 @@ impl SubtitleCache {
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
             .map_err(storage_error)?;
         if !journal_mode.eq_ignore_ascii_case("wal") {
-            let actual: String = connection
-                .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            let actual = request_wal(&connection, CACHE_BUSY_TIMEOUT, std::thread::sleep)
                 .map_err(storage_error)?;
             if !actual.eq_ignore_ascii_case("wal") {
                 return Err(InferenceError::new(format!(
@@ -193,13 +248,8 @@ impl SubtitleCache {
                 )));
             }
         }
-        if version == 0 {
-            connection.execute_batch("BEGIN IMMEDIATE;
-            CREATE TABLE IF NOT EXISTS media_fingerprints (id TEXT PRIMARY KEY, file_size TEXT NOT NULL, digest TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS subtitle_jobs (id TEXT PRIMARY KEY, media_id TEXT NOT NULL REFERENCES media_fingerprints(id), audio_track INTEGER NOT NULL, profile TEXT NOT NULL, finished INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS subtitle_segments (job TEXT NOT NULL REFERENCES subtitle_jobs(id) ON DELETE CASCADE, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, source TEXT NOT NULL, translation TEXT, PRIMARY KEY(job,start_ms,end_ms,source));
-            CREATE TABLE IF NOT EXISTS completed_windows (job TEXT NOT NULL REFERENCES subtitle_jobs(id) ON DELETE CASCADE, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, PRIMARY KEY(job,start_ms,end_ms));
-            CREATE INDEX IF NOT EXISTS subtitle_segments_time ON subtitle_segments(job,start_ms,end_ms); PRAGMA user_version=1; COMMIT;") .map_err(storage_error)?;
+        if initialize {
+            initialize_schema(&mut connection)?;
         }
         Ok(Self { connection })
     }
@@ -419,11 +469,11 @@ mod tests {
         let translated = segment(10, 90, "hello", Some("你好"));
         cache.save_translations(&key, std::slice::from_ref(&translated))?;
         cache.save_window(&key, 0, 100, std::slice::from_ref(&source))?;
-        assert!(
-            cache
-                .save_window(&key, 200, 300, &[segment(250, 302, "invalid", None)])
-                .is_err()
-        );
+        let error = cache
+            .save_window(&key, 200, 300, &[segment(250, 302, "invalid", None)])
+            .err()
+            .ok_or_else(|| InferenceError::new("不应写入超过窗口的字幕"))?;
+        assert_eq!(error.to_string(), "字幕缓存区间或字幕时间无效");
         cache.mark_complete(&key)?;
         drop(cache);
         let cache = SubtitleCache::open(&path)?;
@@ -449,6 +499,140 @@ mod tests {
             )?,
             CacheSnapshot::default()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_first_opens_keep_every_window() -> Result<(), InferenceError> {
+        let dir = tempfile::tempdir().map_err(storage_error)?;
+        let path = dir.path().join("cold.sqlite");
+        let gate = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            let workers = (0..6)
+                .map(|i| {
+                    let gate = &gate;
+                    let path = &path;
+                    scope.spawn(move || {
+                        gate.wait();
+                        let mut cache = SubtitleCache::open(path)?;
+                        let timeout: i64 = cache
+                            .connection
+                            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+                            .map_err(storage_error)?;
+                        assert_eq!(timeout, 5_000, "首开后的正常读写仍应保留忙等待");
+                        let start = i * 100;
+                        cache.save_window(
+                            &key(),
+                            start,
+                            start + 99,
+                            &[segment(start + 1, start + 90, "speech", None)],
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            for worker in workers {
+                worker
+                    .join()
+                    .map_err(|_| InferenceError::new("打开缓存的线程异常退出"))??;
+            }
+            Ok::<_, InferenceError>(())
+        })?;
+        let cache = SubtitleCache::open(&path)?;
+        let snapshot = cache.load(&key(), 9)?;
+        assert_eq!(
+            snapshot.completed,
+            (0..6).map(|i| (i * 100, i * 100 + 99)).collect::<Vec<_>>()
+        );
+        assert_eq!(snapshot.segments.len(), 6);
+        for (line, &(start, _)) in snapshot.segments.iter().zip(&snapshot.completed) {
+            assert_eq!(
+                (line.start_ms, line.end_ms, line.generation),
+                (start + 1, start + 90, 9)
+            );
+        }
+        assert!(!needs_schema(&cache.connection)?);
+        Ok(())
+    }
+
+    #[test]
+    fn wal_contention_respects_the_budget_and_retries_after_unlock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("busy.sqlite");
+        let mut writer = Connection::open(&path)?;
+        let mut blocker = Some(writer.transaction_with_behavior(TransactionBehavior::Immediate)?);
+        let other = Connection::open(&path)?;
+        let error = request_wal(&other, Duration::from_millis(20), std::thread::sleep)
+            .err()
+            .ok_or("另一个连接持有写锁时不应切换 WAL")?;
+        assert_eq!(error.sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+        let timeout: i64 = other.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        assert_eq!(timeout, 5_000);
+
+        // 首次遇到忙状态才释放写锁，确保在同一个连接上覆盖重试成功路径。
+        let mode = request_wal(&other, CACHE_BUSY_TIMEOUT, |delay| {
+            assert!(!delay.is_zero());
+            drop(blocker.take());
+        })?;
+        assert!(blocker.is_none());
+        assert_eq!(mode, "wal");
+        let timeout: i64 = other.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        assert_eq!(timeout, 5_000);
+        Ok(())
+    }
+
+    #[test]
+    fn initialization_rechecks_the_version_after_acquiring_the_write_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("upgraded.sqlite");
+        let mut first = Connection::open(&path)?;
+        assert!(needs_schema(&first)?);
+        let other = Connection::open(&path)?;
+        other.execute_batch("PRAGMA user_version=23;")?;
+        let error = initialize_schema(&mut first)
+            .err()
+            .ok_or("不能覆盖初次读取后由其他连接写入的版本")?;
+        assert_eq!(error.to_string(), "不支持的字幕缓存版本：23");
+        let version: i64 = other.query_one("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(version, 23);
+        let tables: i64 = other.query_one(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(tables, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_versions_remain_untouched_and_failed_schema_creation_is_atomic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("unsupported.sqlite");
+        let connection = Connection::open(&path)?;
+        connection.execute_batch("PRAGMA user_version=23;")?;
+        let error = SubtitleCache::open(&path).err().ok_or("不应打开更高版本")?;
+        assert_eq!(error.to_string(), "不支持的字幕缓存版本：23");
+        let version = || connection.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+        assert_eq!(version()?, 23);
+        connection.execute_batch(
+            "PRAGMA user_version=0; CREATE TABLE subtitle_segments(broken INTEGER);",
+        )?;
+        let error = SubtitleCache::open(&path)
+            .err()
+            .ok_or("冲突的旧表结构不应建表成功")?;
+        assert!(
+            error.to_string().contains("no such column"),
+            "应在创建索引时失败：{error}"
+        );
+        assert_eq!(version()?, 0);
+        let count: i64 = connection.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 1, "初始化失败后应只留下原表");
         Ok(())
     }
 
